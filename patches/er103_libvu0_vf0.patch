@@ -1,0 +1,160 @@
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index 4b9242c..7200421 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -150,6 +150,10 @@ struct alignas(16) R5900Context
+ 
+         // Initialize VU0 registers
+         vu0_q = 1.0f; // Q register usually initialized to 1.0
++        // Ringsmith ER-103: vf0 is the constant (0, 0, 0, 1) on the VU; pin it here so every context gets it,
++        // including the ones StartThread builds (EeScheduler::startThread assigns R5900Context{}). VU0 macro
++        // code reads vf0.w as 1.0 (e.g. vdiv Q, vf0w, ... reciprocals and vmaddw ..., vf0w products).
++        vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
+ 
+         // Reset COP0 registers
+         cop0_random = 47; // Start at maximum value
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/VU.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/VU.cpp
+index b7840d4..fa702fa 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/VU.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/VU.cpp
+@@ -168,21 +168,36 @@ namespace ps2_stubs
+             out[3] = fullFtoi4 ? static_cast<int32_t>(t[3] * 16.0f) : static_cast<int32_t>(t[3]);
+         }
+ 
+-        // Guard-band proxy for the COP2 sticky clip flags: nonzero => the
+-        // vertex is offscreen. Not the hardware per-plane flag layout.
+-        constexpr float kScreenClipGuard = 4096.0f;
+-        int32_t screenClipCode(const float (&v)[4])
++        // Ringsmith ER-103: the shipped sceVu0ClipScreen / ClipScreen3 / ClipAll (Eternal Ring 0x001D7EB8,
++        // 0x001D7F00, 0x001D7F60) clear the VU0 status flag (ctc2 $0, vi16), run a few vsub, and read the
++        // sticky zero / sign bits back (cfc2 vi16, andi 0xC0). This returns the sticky bits one vsub lane
++        // would set: ZS (0x40) when the result is zero (exponent 0, as the VU flushes denormals), SS (0x80)
++        // when its sign bit is set.
++        uint32_t vuSubStickyFlags(float a, float b)
+         {
+-            int32_t code = 0;
+-            if (v[0] > kScreenClipGuard)
+-                code |= 0x1;
+-            if (v[0] < -kScreenClipGuard)
+-                code |= 0x2;
+-            if (v[1] > kScreenClipGuard)
+-                code |= 0x4;
+-            if (v[1] < -kScreenClipGuard)
+-                code |= 0x8;
+-            return code;
++            const float r = a - b;
++            uint32_t bits = 0u;
++            std::memcpy(&bits, &r, sizeof(bits));
++            uint32_t flags = 0u;
++            if ((bits & 0x7F800000u) == 0u)
++                flags |= 0x40u;
++            if ((bits & 0x80000000u) != 0u)
++                flags |= 0x80u;
++            return flags;
++        }
++
++        // vsub.xyw v - 0 and vsub.xy (4096, 4096) - v of the shipped ClipScreen: nonzero unless
++        // 0 < x < 4096, 0 < y < 4096 and w > 0.
++        uint32_t screenClipFlags(const float (&v)[4])
++        {
++            constexpr float kScreenLimit = 4096.0f; // 0x45800000 in both lanes
++            uint32_t flags = 0u;
++            flags |= vuSubStickyFlags(v[0], 0.0f);
++            flags |= vuSubStickyFlags(v[1], 0.0f);
++            flags |= vuSubStickyFlags(v[3], 0.0f);
++            flags |= vuSubStickyFlags(kScreenLimit, v[0]);
++            flags |= vuSubStickyFlags(kScreenLimit, v[1]);
++            return flags;
+         }
+     }
+ 
+@@ -307,11 +322,15 @@ namespace ps2_stubs
+         uint32_t vAddr = getRegU32(ctx, 7);
+         const int32_t count = static_cast<int32_t>(getRegU32(ctx, 8));
+         float lo[4]{}, hi[4]{}, m[16]{};
+-        int32_t result = 0;
++        int32_t result = 1;
++        // Ringsmith ER-103: as the shipped 0x001D7F60. Per vertex t = M v; inside (return 0) when every
++        // lane of t - lo * t.w (x, y), t.w - lo.w, hi * t.w - t (x, y) and hi.w - t.w is above zero
++        // (strict: a zero result sets ZS). After `count` vertices all outside, return 1. The shipped loop is
++        // a do-while on the 32-bit count (0 means 2^32 vertices); a vertex that cannot be read ends it here.
+         if (readVuVec4f(rdram, loAddr, lo) && readVuVec4f(rdram, hiAddr, hi) && readVuMatrix4f(rdram, matAddr, m))
+         {
+-            result = 1;
+-            for (int32_t i = 0; i < count; ++i)
++            uint32_t remaining = static_cast<uint32_t>(count);
++            do
+             {
+                 float v[4]{};
+                 if (!readVuVec4f(rdram, vAddr, v))
+@@ -319,51 +338,58 @@ namespace ps2_stubs
+                 const float tx = (m[0] * v[0]) + (m[4] * v[1]) + (m[8] * v[2]) + (m[12] * v[3]);
+                 const float ty = (m[1] * v[0]) + (m[5] * v[1]) + (m[9] * v[2]) + (m[13] * v[3]);
+                 const float tw = (m[3] * v[0]) + (m[7] * v[1]) + (m[11] * v[2]) + (m[15] * v[3]);
+-                const bool outsideX = (tx < lo[0] * tw) || (tx > hi[0] * tw);
+-                const bool outsideY = (ty < lo[1] * tw) || (ty > hi[1] * tw);
+-                if (!outsideX && !outsideY)
++                uint32_t flags = 0u;
++                flags |= vuSubStickyFlags(tx, lo[0] * tw);
++                flags |= vuSubStickyFlags(ty, lo[1] * tw);
++                flags |= vuSubStickyFlags(tw, lo[3]);
++                flags |= vuSubStickyFlags(hi[0] * tw, tx);
++                flags |= vuSubStickyFlags(hi[1] * tw, ty);
++                flags |= vuSubStickyFlags(hi[3], tw);
++                if (flags == 0u)
+                 {
+                     result = 0;
+                     break;
+                 }
+                 vAddr += 16u;
+-            }
++            } while (--remaining != 0u);
+         }
+         setReturnS32(ctx, result);
+     }
+ 
+     void sceVu0ClipScreen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        // Ringsmith ER-103: as the shipped 0x001D7EB8 (sticky ZS / SS bits, 0 when on screen).
+         const uint32_t vAddr = getRegU32(ctx, 4);
+         float v[4]{};
+-        int32_t code = 0;
++        uint32_t flags = 0u;
+         if (readVuVec4f(rdram, vAddr, v))
+         {
+-            code = screenClipCode(v);
++            flags = screenClipFlags(v);
+         }
+-        setReturnS32(ctx, code);
++        setReturnS32(ctx, static_cast<int32_t>(flags));
+     }
+ 
+     void sceVu0ClipScreen3(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        // Ringsmith ER-103: as the shipped 0x001D7F00 (the three vertices' sticky bits together).
+         const uint32_t v0Addr = getRegU32(ctx, 4);
+         const uint32_t v1Addr = getRegU32(ctx, 5);
+         const uint32_t v2Addr = getRegU32(ctx, 6);
+         float v0[4]{}, v1[4]{}, v2[4]{};
+-        int32_t code = 0;
++        uint32_t flags = 0u;
+         if (readVuVec4f(rdram, v0Addr, v0))
+         {
+-            code |= screenClipCode(v0);
++            flags |= screenClipFlags(v0);
+         }
+         if (readVuVec4f(rdram, v1Addr, v1))
+         {
+-            code |= screenClipCode(v1);
++            flags |= screenClipFlags(v1);
+         }
+         if (readVuVec4f(rdram, v2Addr, v2))
+         {
+-            code |= screenClipCode(v2);
++            flags |= screenClipFlags(v2);
+         }
+-        setReturnS32(ctx, code);
++        setReturnS32(ctx, static_cast<int32_t>(flags));
+     }
+ 
+     void sceVu0CopyMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

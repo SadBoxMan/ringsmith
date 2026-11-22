@@ -20,9 +20,28 @@ EXTRA_STUBS = [
 # vsub vf6=0, vmulq.xyz, sqc2; our reading of the encodings, docs/recomp_spike.md section 13). The game calls it
 # from 20+ sites. Until ER-074 it had no function boundary at all (a data-labelled block, syms_to_csv.py), so
 # this binding was never used.
+#
+# ER-103 (libvu0 HLE audit, docs/recomp_spike.md section 15): every analyzer binding in 0x001D7310-0x001D7FF0
+# compared with the shipped code. These differ from it beyond rounding and are recompiled from the shipped code
+# (analyzer names, Unconfirmed; the game's own direct calls in brackets):
 DROP_STUBS = [
-    'sceVu0Normalize@0x001D73D0',
+    'sceVu0Normalize@0x001D73D0',          # (38) see above
+    'sceVu0MulMatrix@0x001D7340',          # (5) shipped out = a2 . a1 (each row of a2 times a1); HLE out = a1 . a2
+    'sceVu0InnerProduct@0x001D73A8',       # (0) shipped xyz dot product; HLE adds w * w
+    'sceVu0CameraMatrix@0x001D7940',       # (0) shipped normalises xyz and zeroes w (via 0x001D73D0); HLE 4-component
+    'sceVu0NormalLightMatrix@0x001D79F0',  # (0) same 4-component normalise; HLE also leaves -w terms in row 3
+    'sceVu0RotTransPersN@0x001D7DB0',      # (0) shipped: flag 0 = vftoi4 on all four, flag != 0 = vftoi0 on zw;
+    'sceVu0RotTransPers@0x001D7E08',       # (0)   the HLE has the flag the other way round
+    '_sceVu0ecossin@0x001D7658',           # (0, called by the RotMatrix family) register helper: angle in vf6.x,
+                                           #   returns vf4 = (sin, cos, 0, 0), vf5 = 0; HLE reads $f12, writes *$a0
+    'sceVu0RotMatrixZ@0x001D76D0',         # (23) same matrices as the HLE, but sin / cos come from the shipped
+    'sceVu0RotMatrixX@0x001D7778',         # (25)   9th-order sine series on pi/2 -+ angle and sqrt(1 - sin^2), valid
+    'sceVu0RotMatrixY@0x001D7820',         # (27)   for |angle| <= pi; the HLE uses std::cos / std::sin
+    'sceVu0RotMatrix@0x001D78C8',          # (0) Z, then Y, then X through the three above
 ]
+# The three clip functions (sceVu0ClipScreen / ClipScreen3 / ClipAll) also differ, but their shipped code reads
+# the VU0 sticky status flags, which PS2Recomp's macro-mode vsub never sets; they stay bound to handlers rewritten
+# to the shipped logic in the local patch er103_libvu0_vf0.patch.
 
 src, work, csv = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
 t = open(src, encoding='utf-8').read()

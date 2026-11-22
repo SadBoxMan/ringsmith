@@ -14,11 +14,11 @@ executable, module, asset, capture or audio is in this repository or its history
 ## Status (Sun 22 Nov 2026)
 
 The main executable's 3,609 functions (our decomp's split) go through PS2Recomp with 0 unhandled instructions:
-3,359 recompiled, 250 bound to the runtime's HLE stubs (ER-074's count); they link into a native Windows
+3,370 recompiled, 239 bound to the runtime's HLE stubs (ER-103's count); they link into a native Windows
 executable. It boots both movies, the FromSoftware logo and the title screen (as on PCSX2), runs the attract loop,
-and runs past NEWGAME into the opening cutscene. Not yet: movie pictures (invisible), 3D models (missing), speed
-(single-digit FPS), sound. PCSX2 memory cards can be imported as read-only copies (optional). Details and every
-measurement: `docs/recomp_spike.md`.
+runs past NEWGAME into the opening cutscene and draws its 3D models (ER-102 / ER-103). Not yet: movie pictures
+(invisible), speed (single-digit FPS), sound. PCSX2 memory cards can be imported as read-only copies (optional).
+Details and every measurement: `docs/recomp_spike.md`.
 
 ## Layout
 

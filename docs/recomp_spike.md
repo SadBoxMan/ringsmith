@@ -975,3 +975,121 @@ of the pause menu is in the session only); logs `C:\rs\recomp\er099_r*_*.txt`; b
 - The text spacing LuciDin saw in the menus (not chased: expected at this stage, his word).
 - The runtime's card model itself, unchanged: fixed attributes and created = modified in GetDir, name order instead
   of card order, constant free space in GetInfo, `mc0:` file I/O not redirected (Eternal Ring does not use it).
+
+## 15. ER-103 / ER-102: the libvu0 HLE audit and the 3D models (Sun 22 Nov 2026)
+
+Written by ER-102 + ER-103 (Opus 5.5, high), work 17:08 to about 18:10 Eastern. Questions: which of the analyzer's
+libvu0 HLE bindings are right for this game (ER-103), and why the opening cutscene and gameplay draw only the sky
+(ER-102)? **Short answer: 14 of the 28 bound libvu0 functions match the shipped code, 14 do not. With the wrong ones
+recompiled from the shipped code (11) or rewritten to it (3), the models draw: the opening cutscene shows the sea,
+the coast, the cliffs and the boat with its sail (run 1). An A/B run with the old bindings (runs 2b, 3) shows the
+cause: the game's model path (VIF1 DMA, the VU1 microprograms, XGKICK into PATH1) worked all along, and the geometry
+reached the GS, transformed by wrong matrices, so nothing landed on screen.** Changes: `tools/recomp/make_configs.py`
+(`DROP_STUBS`), tenth local patch (a fix) `patches/er103_libvu0_vf0.patch` (vf0 in every context, the three clip handlers);
+described in `tools/recomp/ER-103_libvu0_vf0.md`.
+
+### 15.1 The audit (ER-103)
+
+Each bound function's shipped code (the decomp's `asm/nonmatchings/sdk/libvu0/`, read only) against its handler
+in `ps2xRuntime/src/lib/Kernel/Stubs/VU.cpp`. Names are the analyzer's (**Unconfirmed**); "game calls" counts the
+direct `jal` / `j` sites outside libvu0 in the generated code (indirect calls not counted). Readings of the
+VU0 macro code are ours. "match" allows last-bit rounding differences and the divide-by-zero edge (the HLE, like
+PS2Recomp's `vdiv`, returns 0 where the VU returns the signed maximum; `docs/recomp_opcodes.md` F5).
+
+| Address | Analyzer name (Unconfirmed) | Game calls | Shipped code (our reading) | HLE handler | Verdict | Now |
+|---|---|---|---|---|---|---|
+| 0x001D7310 | sceVu0ApplyMatrix | 0 | out = v.x row0 + v.y row1 + v.z row2 + v.w row3 | same | match | HLE |
+| 0x001D7340 | sceVu0MulMatrix | 5 | each row of a2 times a1: out = a2 . a1 | out = a1 . a2 | **differs** (order) | recompiled |
+| 0x001D73A8 | sceVu0InnerProduct | 0 | xyz dot product, in $f0 | 4-component dot | **differs** | recompiled |
+| 0x001D73D0 | sceVu0Normalize | 38 | xyz / xyz length, w = 0 | 4-component | differs (ER-074) | recompiled (ER-074) |
+| 0x001D7408 | sceVu0TransposeMatrix | 0 (1 in libvu0) | MMI transpose | same | match | HLE |
+| 0x001D7450 | sceVu0InversMatrix | 11 | transpose 3x3, column 3 = 0, row 3 = -(t . row j), w kept | same | match | HLE |
+| 0x001D74C0 | sceVu0DivVector | 0 | v * (1 / $f12), four lanes | same (0 for a zero divisor) | match (zero divisor aside) | HLE |
+| 0x001D74E0 | sceVu0DivVectorXYZ | 10 | xyz * (1 / $f12), w kept | same | match (zero divisor aside) | HLE |
+| 0x001D7500 | sceVu0InterVector | 0 | a * t + b * (1 - t), four lanes | same | match | HLE |
+| 0x001D7588 | sceVu0TransMatrix | 13 | copy, row 3 xyz += v | same | match | HLE |
+| 0x001D75C8 | sceVu0CopyMatrix | 29 | 4 x lq / sq | memcpy | match | HLE |
+| 0x001D7630 | sceVu0UnitMatrix | 0 (3 in libvu0) | identity | same | match | HLE |
+| 0x001D7658 | _sceVu0ecossin | 0 (3 in libvu0) | register helper: vf6.x angle, a3 sign flag; vf4 = (sin, cos, 0, 0), vf5 = 0 | reads $f12, writes *$a0 | **differs** (ABI) | recompiled |
+| 0x001D76D0 / 7778 / 7820 | sceVu0RotMatrixZ / X / Y | 23 / 25 / 27 | out = src . R, R from the helper | same R from std::cos / std::sin | **differs** (precision, range) | recompiled |
+| 0x001D78C8 | sceVu0RotMatrix | 0 | Z (v.z), Y (v.y), X (v.x) | same order | differs via the three | recompiled |
+| 0x001D7918 | sceVu0ClampVector | 0 | max($f12), min($f13), four lanes | same | match | HLE |
+| 0x001D7940 | sceVu0CameraMatrix | 0 | rows: N(up x fwd), fwd x .., N(fwd); trans eye; invert | 4-component normalise | **differs** (fwd.w != 0) | recompiled |
+| 0x001D79F0 | sceVu0NormalLightMatrix | 0 | rows N(-l) (xyz, w = 0), row 3 = (0,0,0,1), transpose | 4-component, w kept | **differs** (l.w != 0) | recompiled |
+| 0x001D7AB0 | sceVu0LightColorMatrix | 0 | four rows copied | same | match | HLE |
+| 0x001D7B18 | sceVu0ViewScreenMatrix | 2 | as the HLE (scale . proj, 9th float at 0(sp)) | same | match | HLE |
+| 0x001D7C20 | sceVu0DropShadowMatrix | 0 | two modes, EE FPU | same terms | match (rounding of 1 - d - 1, -1/d . -d) | HLE |
+| 0x001D7DB0 / 7E08 | sceVu0RotTransPersN / RotTransPers | 0 | flag 0: vftoi4 xyzw; flag != 0: vftoi0 zw | flag reversed | **differs** | recompiled |
+| 0x001D7E70 | sceVu0InterVectorXYZ | 0 | xyz lerp, w = a.w | same | match | HLE |
+| 0x001D7EB8 / 7F00 | sceVu0ClipScreen / ClipScreen3 | 0 | sticky ZS / SS of v.xyw - 0 and 4096 - v.xy | |x|, |y| > 4096 codes 1-15 | **differs** | handler fixed |
+| 0x001D7F60 | sceVu0ClipAll | 0 | per vertex t = M v; inside when t - lo t.w, t.w - lo.w, hi t.w - t, hi.w - t.w all > 0 | x, y only, inclusive | **differs** | handler fixed |
+
+The functions the game calls are MulMatrix, Normalize, InversMatrix, DivVectorXYZ, TransMatrix, CopyMatrix, the
+RotMatrix X / Y / Z trio and ViewScreenMatrix. Of these, MulMatrix (reversed operands; upstream reports the same,
+#361 / #363) and the RotMatrix trio were wrong; Normalize was already recompiled by ER-074. The libvu0 functions
+outside the bindings (0x001D7388 OuterProduct, 0x001D7528 / 7540 / 7558 / 7570 Add / Sub / Mul / Scale, 0x001D75B8,
+0x001D75F0-7620 FTOI / ITOF, 0x001D7E50, 0x001D7EA0, 0x001D7FF0) were recompiled all along. The sdk-vudev stubs at
+0x001D5230-0x001D5868 (`sceDevVu0*`, `sceVu0MemWriteQ` / `ReadQ`, `sceDevVu1*`) are outside this audit.
+
+**vf0.** `R5900Context`'s constructor zeroed vf0 and `EeScheduler::startThread` builds each thread's context
+with it (`docs/recomp_opcodes.md` F3, planned for ER-036), so recompiled VU0 code on a created thread read vf0.w = 0.
+The patch pins (0, 0, 0, 1) in the constructor. Run 1 showed that the game drives VU1 from the main thread (EE thread
+1, whose context always had vf0 set) and starts six threads at boot (entries 0x001C5798 and 0x001C8B48, three times
+each; what they run is not read), so this fix is not what brought the models back (15.3); it protects any VU0 code
+those threads run.
+
+### 15.2 Runs (Sun 22 Nov 2026; console hidden, killed by PID or closed by LuciDin; **sound on and the window on the main monitor at LuciDin's request**; card 2 = `p.ps2`; LuciDin drove)
+
+Builds: 1 = the ER-103 changes plus temporary counters (`PS2X_ER102_DIAG=1`: DMA starts per channel and mode,
+VIF1 opcodes, MPG / MSCAL, VU1 runs, XGKICK packets, GIF packets per path, StartThread); 2 = the same with the ER-074
+libvu0 bindings put back (the vf0 fix and the clip handlers kept), so only the bindings differ; 3 = final, no counters.
+
+| Run | Start | Build | What LuciDin did / saw | Counters at the end |
+|---|---|---|---|---|
+| 1 | 17:28:39, about 140 s (window closed) | 1 | NEWGAME (he meant CONTINUE): **the cutscene shows the models**: sea, coast, cliffs, boat and sail; "there WAS a flicker but it's stable now, albeit slow and no sound" | VIF1 chain DMAs 2,648; VU1 microprogram starts 32,505 (all at 0x1000, every run ended by its E bit, none hit the 65,536-cycle budget); XGKICK 1,678,528 packets / 649 MB into PATH1; PATH3 114,038 packets; no fault |
+| 2 | 17:36:28 to 17:40:30 | 2 | missed the title screen; the attract loop came back; no VU1 work (0 MSCAL) | not a comparison (no NEWGAME) |
+| 2b | 17:44:59 | 2 | NEWGAME: **only the sky, no models** (as ER-074) | VU1 starts 285, XGKICK 55,252 packets / 27 MB into PATH1: the models are sent and kicked |
+| 3 | 17:46:18 | 2 | CONTINUE, loaded the Waterfall Cavern save: **no models**; the pause menu draws ("a bit off", as ER-099) | VU1 starts 4,062 (3,789 at 0x1000, 273 at 0x2000), XGKICK 357,720 packets / 115 MB |
+| 4 | 17:52:57, about 4 min (window closed) | 3 | CONTINUE, loaded a save (a beach area): **gameplay draws in 3D**: sand, sea, cliff, sky, HUD (HP 865, MP 947) (LuciDin's screenshot `C:\rs\captures\er102\luci_r4_gameplay_beach.png`); "It runs extremely slow, but it does indeed run" | no counters; no fault in the logs |
+
+At boot the game uploads its microprograms by VIF1 MPG (seven uploads: 167, 148, 148, 220, 167, 148 and 146
+instructions to VU1 addresses 0x1000, 0x0000, 0x0000, 0x2000, 0x1000, 0x0000 and 0x3000) through four chain DMAs
+(CHCR 0x1C5: chain, TTE, TIE). In the scenes it sends chain DMAs with UNPACK (V4-32, 0x6C), MSCAL 0x1000 and MSCNT
+(0x17), and the microprogram kicks its GIF packets. D_CTRL = 3 (no MFIFO). Captures `C:\rs\recomp\shots\er102_r*`,
+logs `C:\rs\recomp\er102_r*_*.txt`.
+
+### 15.3 Cause of the missing models
+
+Runs 2b and 3 against run 1: the same VIF1 / VU1 / XGKICK traffic reaches the GS in both builds, and only the
+libvu0 bindings differ. So the break was in the matrices the game builds on the EE with libvu0, which the
+microprograms then apply: with the HLE `sceVu0MulMatrix` the product came out in the other order (and the HLE
+rotation matrices from `std::cos` / `std::sin` instead of the shipped series), and the vertices ended up off
+screen or degenerate. Which of the eleven changes matters most (MulMatrix alone or with the RotMatrix trio) was not
+isolated; the reading that it is MulMatrix is **Unconfirmed**. The sky is drawn without these matrices (PATH3).
+
+### 15.4 Files (outside git)
+
+| File | What |
+|---|---|
+| `C:\rs\recomp\patches\er103_libvu0_vf0.patch` | the runtime change (copy in `patches/`) |
+| `C:\rs\recomp\work_er102\` | `cfg_split.toml`, `out_split` (generated, 11 changed functions), `pre_er102\` (the two runtime files before the patch), `pre_er102_gen\` (the ER-074 generated files used for the A/B build), `pre_diag\` (runtime files before the temporary counters) |
+| `C:\rs\recomp\scripts\er102_diag.py` | inserts / removes the temporary counters (`include/er102_diag.h`, deleted after the runs) |
+| `C:\rs\recomp\scripts\er102_run.ps1` | run script: `er099_run.ps1` plus `-Diag` and `-MainMonitor` |
+| `C:\rs\recomp\er102_build1_diag.txt`, `er102_build2_ab.txt`, `er102_build3_final.txt`, `er102_r*_*.txt` | build and run logs (0 errors) |
+| `C:\rs\captures\er102\` | LuciDin's run 4 screenshot |
+
+### 15.5 Not verified / Unconfirmed
+
+- The analyzer's names for all libvu0 functions; the readings of the shipped VU0 code (cross-checked against the
+  generated C++ for the eleven recompiled ones only).
+- The models compared with PCSX2 by eye, one cutscene frame (LuciDin's screenshot of 13.4, the recomp's at 80 s);
+  not pixel by pixel; the character models were not checked separately; gameplay (run 4) by LuciDin's eye and one
+  screenshot, no PCSX2 frame of the same place.
+- The flicker at the start of run 1 (models blinking on and off, then steady: LuciDin) was not traced.
+- Speed (still slow: ER-104) and sound (none, with `PS2X_AUDIO=1`: ER-105), the invisible movies (ER-030): not
+  touched.
+- The rewritten clip handlers and the recompiled InnerProduct, CameraMatrix, NormalLightMatrix, RotTransPers / N and
+  RotMatrix are not called by the game directly, so not exercised. ClipAll with a count of 0 loops 2^32 times on the
+  console (by the shipped code); the handler stops at the first unreadable vertex instead.
+- The vf0 fix: only that the six created threads exist; whether they run VU0 code was not checked.
+- `ps2x_tests` not run.
