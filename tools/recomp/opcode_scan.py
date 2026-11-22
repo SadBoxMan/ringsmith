@@ -21,7 +21,11 @@ Also counts VU0 macro reads of vf0.w (the constant 1.0), which depend on vf0 bei
 Output: a markdown table on stdout (--md) and build/recomp/opcode_sites.csv (addresses only, gitignored).
 No game code is written anywhere: only opcode names, counts and addresses.
 
-    .venv/Scripts/python.exe tools/recomp/opcode_scan.py --md --cfg C:/rs/recomp/work/cfg_split.toml
+ER-110: since the repo split this script lives in the port repository and reads the decomp repository (its
+tools/census.py, tools/elfutil.py and build/SLUS_200.15.syms.elf): --decomp DIR, else RINGSMITH_DECOMP, else the
+sibling folder ../Decomp. Run it with the decomp's venv (rabbitizer), from the port repository's root:
+
+    ../Decomp/.venv/Scripts/python.exe tools/recomp/opcode_scan.py --md --cfg C:/rs/recomp/work/cfg_split.toml
 
 Note: rabbitizer 1.16.2 names the EE `sqrt.s` (COP1 fmt S, funct 4) only "c1"; it is renamed here.
 """
@@ -34,14 +38,18 @@ import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.path.join(ROOT, "tools"))
+ROOT = os.path.dirname(os.path.dirname(HERE))      # the port repository
+_pre = argparse.ArgumentParser(add_help=False)
+_pre.add_argument("--decomp", default=os.environ.get("RINGSMITH_DECOMP",
+                                                     os.path.join(os.path.dirname(ROOT), "Decomp")))
+DECOMP = os.path.abspath(_pre.parse_known_args()[0].decomp)   # the decomp repository (ER-110)
+sys.path.insert(0, os.path.join(DECOMP, "tools"))
 from elfutil import Elf  # noqa: E402
 from census import REGIONS, DATA_BLOCKS, region_of  # noqa: E402
 
 import rabbitizer as rz  # noqa: E402
 
-SYMS_ELF = os.path.join(ROOT, "build", "SLUS_200.15.syms.elf")
+SYMS_ELF = os.path.join(DECOMP, "build", "SLUS_200.15.syms.elf")
 OUT_DIR = os.path.join(ROOT, "build", "recomp")
 
 EE_EXTRA = {"lq", "sq", "mfsa", "mtsa", "mtsab", "mtsah"}
@@ -100,6 +108,7 @@ def reads_vf0w(op: str, w: int) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--md", action="store_true", help="print the markdown tables")
+    ap.add_argument("--decomp", default=DECOMP, help="the decomp repository (default: RINGSMITH_DECOMP or ../Decomp)")
     ap.add_argument("--elf", default=SYMS_ELF)
     ap.add_argument("--cfg", help="PS2Recomp config TOML: count sites in HLE-stubbed functions apart")
     args = ap.parse_args()

@@ -10,6 +10,12 @@ into the first movie before it stalls.
 No game data and no generated code is in git: the recompiled C++, the configs (they point at game files), the
 logs and the disc copy all stay under `C:\rs\recomp\`. Only our helper scripts are in `tools/recomp/`.
 
+**Since ER-110 (Sun 22 Nov 2026) this file lives in the port repository** (`...\Project Ringsmith\Recomp`, remote
+ringsmith); the decomp is the sibling repository `..\Decomp` (eternal-ring-decomp). Paths below such as
+`build/SLUS_200.15.syms.elf`, `disc/`, `tools/census.py` and `docs/toolchain.md` are the decomp repository's;
+`tools/recomp/`, `docs/recomp_opcodes.md` and `patches/` are this one's. The local patches named
+`C:\rs\recomp\patches\...` below are also committed in `patches/` (order and apply method in `patches/README.md`).
+
 ## 1. Version and licence
 
 | Item | Value |
@@ -203,8 +209,9 @@ rem 1. clone (source only; deps come from FetchContent)
 git clone https://github.com/ran-j/PS2Recomp C:\rs\recomp\PS2Recomp
 rem 2. build tools (MSVC 2022 + bundled CMake/Ninja, -j 4)
 cmd.exe /c C:\rs\recomp\build_ps2recomp.bat          (copy of tools\recomp\build_ps2recomp.bat)
-rem 3. function map from our split (needs make build/SLUS_200.15.syms.elf)
-python -I tools\recomp\syms_to_csv.py build\SLUS_200.15.syms.elf C:\rs\recomp\work\split_functions.csv
+rem 3. function map from our split (needs make build/SLUS_200.15.syms.elf in ..\Decomp); since ER-110, from the
+rem    port repository's root:
+..\Decomp\.venv\Scripts\python.exe -I tools\recomp\syms_to_csv.py ..\Decomp\build\SLUS_200.15.syms.elf C:\rs\recomp\work\split_functions.csv
 rem 4. analyzer on a read-only copy of the ELF, then the two configs
 ps2_analyzer.exe C:\rs\recomp\work\SLUS_200.15 C:\rs\recomp\work\analyzer_stripped.toml
 python -I tools\recomp\make_configs.py C:\rs\recomp\work\analyzer_stripped.toml C:\rs\recomp\work C:/rs/recomp/work/split_functions.csv

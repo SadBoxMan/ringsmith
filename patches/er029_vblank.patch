@@ -1,0 +1,237 @@
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -9,6 +9,7 @@
+ #include <cstdint>
+ #include <deque>
+ #include <functional>
++#include <limits>
+ #include <mutex>
+ #include <optional>
+ #include <thread>
+@@ -394,6 +395,12 @@
+     void updateNextDeadline();
+     [[nodiscard]] bool hasReadyAtOrAbovePriority(int priority) const;
+     void renewTimeSlice();
++    // ER-029: guest time follows host time. The EE cycle counter is the guest
++    // clock; m_hostAnchor is the host instant of EE cycle 0, so the host time
++    // of any cycle is m_hostAnchor + cycle / kEeClockHz.
++    [[nodiscard]] std::chrono::steady_clock::time_point hostDeadlineForCycle(uint64_t cycle) const;
++    void syncCycleToHostTime();
++    void shiftHostAnchor(std::chrono::nanoseconds delta);
+     void copyMainContextToRuntime();
+     void publishDebugContext(const R5900Context &context);
+     void publishIdleDebugContext();
+@@ -449,6 +456,9 @@
+     uint32_t m_gsVSyncCallbackSp = 0;
+     std::unordered_map<uint64_t, uint32_t> m_invocationStackTops;
+     std::atomic<uint64_t> m_nextDeadlineCycle{0};
++    std::chrono::steady_clock::time_point m_hostAnchor{};
++    std::atomic<std::chrono::steady_clock::rep> m_nextDeadlineHostTicks{std::numeric_limits<std::chrono::steady_clock::rep>::max()};
++    uint32_t m_hostPollCountdown = 1u;
+ 
+     mutable std::mutex m_snapshotMutex;
+     EeKernelSnapshot m_snapshot;
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -31,8 +31,6 @@
+     constexpr uint32_t WEF_OR = 0x01u;
+     constexpr uint32_t WEF_CLEAR = 0x10u;
+     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
+-    constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
+-    constexpr auto kVBlankDuration = std::chrono::microseconds(500);
+     constexpr uint64_t kAlarmTickMicroseconds = 64u;
+     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
+ 
+@@ -50,8 +48,38 @@
+         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
+     }
+ 
+-    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
++    uint64_t hostDurationToEeCycles(std::chrono::steady_clock::duration duration)
++    {
++        constexpr uint64_t kNanosecondsPerSecond = 1000000000ull;
++        const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
++        if (nanoseconds <= 0)
++        {
++            return 0u;
++        }
++        const uint64_t ns = static_cast<uint64_t>(nanoseconds);
++        return (ns / kNanosecondsPerSecond) * EeScheduler::kEeClockHz +
++               ((ns % kNanosecondsPerSecond) * EeScheduler::kEeClockHz) / kNanosecondsPerSecond;
++    }
++
++    // ER-029: NTSC field (VBlank) rate is 60000/1001 Hz (59.94), the rate the
++    // IOP side (kVblankPeriodCycles) and the CD stream clock already use; the
++    // old 16667 us period (60.00 Hz) drifted 0.1% against both. Field n starts
++    // at EE cycle floor(n * 294912000 * 1001 / 60000), computed exactly so
++    // the period never accumulates rounding.
++    constexpr uint64_t vblankStartCycle(uint64_t field)
++    {
++        return field * (EeScheduler::kEeClockHz / 1000ull) * 1001ull / 60ull;
++    }
++
+     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
++    // Host time is polled every this many checkpoints, so a host deadline
++    // that passes while generated code charges few cycles is still noticed.
++    constexpr uint32_t kHostPollCheckpoints = 64u;
++    // When the host stalls inside one guest step (debugger, window drag, a
++    // long HLE call) the guest clock catches up by at most this much; the
++    // rest of the stall is skipped (guest time pauses), so no storm of
++    // VBlanks follows a long pause. 250 ms = 15 fields. Unofficial choice.
++    constexpr uint64_t kMaxHostCatchUpCycles = EeScheduler::kEeClockHz / 4ull;
+     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
+ 
+     template <typename Map>
+@@ -146,9 +174,12 @@
+     main.status = EeThreadStatus::Ready;
+     m_threads.emplace(main.id, std::move(main));
+     m_readyQueues[0].push_back(kMainThreadId);
+-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
+-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+-                  EeEvent{EeEventType::VBlankStart, 0, 0});
++    m_hostAnchor = std::chrono::steady_clock::now();
++    m_hostPollCountdown = kHostPollCheckpoints;
++    // VBlankStart events carry their field number in value.
++    scheduleEvent(vblankStartCycle(1u),
++                  hostDeadlineForCycle(vblankStartCycle(1u)),
++                  EeEvent{EeEventType::VBlankStart, 0, 1u});
+     publishSnapshot();
+ }
+ 
+@@ -371,6 +402,22 @@
+         return true;
+     }
+ 
++    // ER-029: generated code charges a fixed 32 cycles per loop back-edge and
++    // 8 per dispatch, far fewer than the console spends (yield loops above
++    // all), so a host deadline can pass long before the cycle deadline.
++    // Return to the dispatcher then; processDueDeadlines() pulls the cycle
++    // counter up to host time and raises the event.
++    if (--m_hostPollCountdown == 0u)
++    {
++        m_hostPollCountdown = kHostPollCheckpoints;
++        const auto nextHostTicks = m_nextDeadlineHostTicks.load(std::memory_order_acquire);
++        if (std::chrono::steady_clock::now().time_since_epoch().count() >= nextHostTicks)
++        {
++            m_checkpointPending.store(true, std::memory_order_release);
++            return true;
++        }
++    }
++
+     if (m_eeCycle < m_sliceEndCycle)
+     {
+         return false;
+@@ -1078,7 +1125,7 @@
+     m_alarms.emplace(id, EeAlarm{id, ticks, handler, argument, gp, sp});
+     const uint64_t tickCount = ticks == 0u ? 1u : static_cast<uint64_t>(ticks);
+     scheduleEvent(m_eeCycle + tickCount * kAlarmTickCycles,
+-                  std::chrono::steady_clock::now() + std::chrono::microseconds(tickCount * kAlarmTickMicroseconds),
++                  hostDeadlineForCycle(m_eeCycle + tickCount * kAlarmTickCycles),
+                   EeEvent{EeEventType::Alarm, static_cast<uint32_t>(id), 0});
+     return id;
+ }
+@@ -1779,6 +1826,11 @@
+ {
+     for (;;)
+     {
++        // ER-029: the guest clock never falls behind host time. After this,
++        // every event whose host deadline has passed is also cycle-due; an
++        // event that is cycle-due but not yet host-due still waits below (the
++        // guest never runs ahead of the console's real-time rate).
++        syncCycleToHostTime();
+         std::vector<ScheduledEvent> due;
+         std::chrono::steady_clock::time_point pacingDeadline{};
+         {
+@@ -1849,12 +1901,13 @@
+         {
+             if (scheduled.event.type == EeEventType::VBlankStart)
+             {
++                const uint64_t nextField = scheduled.event.value + 1u;
+                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
+-                              scheduled.hostDeadline + kVBlankDuration,
++                              hostDeadlineForCycle(scheduled.deadlineCycle + kVBlankDurationCycles),
+                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
+-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
+-                              scheduled.hostDeadline + kVBlankPeriod,
+-                              EeEvent{EeEventType::VBlankStart, 0, 0});
++                scheduleEvent(vblankStartCycle(nextField),
++                              hostDeadlineForCycle(vblankStartCycle(nextField)),
++                              EeEvent{EeEventType::VBlankStart, 0, nextField});
+             }
+             processEvent(scheduled.event);
+         }
+@@ -2030,7 +2083,7 @@
+     }
+     if (hasTimerDeadline)
+     {
+-        const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
++        const auto timerHostDeadline = hostDeadlineForCycle(m_eeCycle + timerCycles);
+         if (timerHostDeadline < hostDeadline)
+         {
+             deadlineCycle = m_eeCycle + timerCycles;
+@@ -2073,8 +2126,13 @@
+     if (m_deadlines.empty())
+     {
+         m_nextDeadlineCycle.store(0u, std::memory_order_release);
++        m_nextDeadlineHostTicks.store(std::numeric_limits<std::chrono::steady_clock::rep>::max(), std::memory_order_release);
+         return;
+     }
++    const auto earliestHost = std::min_element(m_deadlines.begin(), m_deadlines.end(),
++                                               [](const ScheduledEvent &left, const ScheduledEvent &right)
++                                               { return left.hostDeadline < right.hostDeadline; });
++    m_nextDeadlineHostTicks.store(earliestHost->hostDeadline.time_since_epoch().count(), std::memory_order_release);
+     const auto it = std::min_element(m_deadlines.begin(), m_deadlines.end(),
+                                      [](const ScheduledEvent &left, const ScheduledEvent &right)
+                                      {
+@@ -2106,6 +2164,51 @@
+     m_timeSliceExpired = false;
+ }
+ 
++std::chrono::steady_clock::time_point EeScheduler::hostDeadlineForCycle(uint64_t cycle) const
++{
++    return m_hostAnchor + std::chrono::duration_cast<std::chrono::steady_clock::duration>(eeCyclesToHostDuration(cycle));
++}
++
++void EeScheduler::syncCycleToHostTime()
++{
++    const auto now = std::chrono::steady_clock::now();
++    if (now <= m_hostAnchor)
++    {
++        return;
++    }
++    const uint64_t target = hostDurationToEeCycles(now - m_hostAnchor);
++    if (target <= m_eeCycle)
++    {
++        return;
++    }
++    uint64_t behind = target - m_eeCycle;
++    if (behind > kMaxHostCatchUpCycles)
++    {
++        shiftHostAnchor(eeCyclesToHostDuration(behind - kMaxHostCatchUpCycles));
++        behind = kMaxHostCatchUpCycles;
++    }
++    // accountCycles also advances the EE timers and the IOP by the same
++    // amount, so they run at the console rate in host time as well.
++    while (behind > 0u)
++    {
++        const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(behind, std::numeric_limits<uint32_t>::max()));
++        accountCycles(step);
++        behind -= step;
++    }
++}
++
++void EeScheduler::shiftHostAnchor(std::chrono::nanoseconds delta)
++{
++    const auto shift = std::chrono::duration_cast<std::chrono::steady_clock::duration>(delta);
++    std::lock_guard lock(m_eventMutex);
++    m_hostAnchor += shift;
++    for (ScheduledEvent &item : m_deadlines)
++    {
++        item.hostDeadline += shift;
++    }
++    updateNextDeadline();
++}
++
+ void EeScheduler::copyMainContextToRuntime()
+ {
+     const GuestThread *main = thread(kMainThreadId);

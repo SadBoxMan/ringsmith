@@ -1,0 +1,22 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+index dd92767..22b05c5 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+@@ -2529,9 +2529,15 @@ namespace ps2_stubs
+         // Only the producer/demux EOF is authoritative. A sequence_end_code can
+         // be observed while more PSS data is still buffered, and a decoder
+         // failure before producer EOF may still recover on a later sequence.
++        // ER-043 local: a game that reads its movie with sceRead (file I/O) never starts a sceCdSt
++        // stream, so no producer EOF is ever raised for it; then the program end code that the demuxer
++        // has seen (streamEnded) is the end of input. Games that stream with sceCdSt keep the old gate.
++        const bool noCdStream =
++            g_mpeg_stub_state.cdStreamGeneration == 0u && playback.cdStreamGeneration == 0u;
+         const bool producerEnded =
+-            g_mpeg_stub_state.currentCdStreamEofSeen &&
+-            playback.cdStreamGeneration == g_mpeg_stub_state.cdStreamGeneration;
++            (g_mpeg_stub_state.currentCdStreamEofSeen &&
++             playback.cdStreamGeneration == g_mpeg_stub_state.cdStreamGeneration) ||
++            (noCdStream && playback.streamEnded);
+         const bool ended = producerEnded &&
+                            (playback.streamEnded || (playback.decoderFailed && playback.sawInput));
+         const uint64_t presentationEnd = playback.presentationEndTickQ32;

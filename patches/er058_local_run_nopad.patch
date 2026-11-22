@@ -1,0 +1,26 @@
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -1,5 +1,6 @@
+ #include "runtime/ps2_pad.h"
+ #include "ps2_host_backend.h"
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace
+@@ -37,6 +38,16 @@
+     data[3] = 0xFF;
+     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+ 
++    // ER-058 local run convenience: PS2X_NO_PAD_INPUT=1 ignores the host controller and keyboard (no button
++    // pressed, sticks centred), so scripted runs are not steered by whoever is at the desk.
++    static const bool s_noPadInput = []()
++    {
++        const char *v = std::getenv("PS2X_NO_PAD_INPUT");
++        return v != nullptr && v[0] != 0 && v[0] != '0';
++    }();
++    if (s_noPadInput)
++        return true;
++
+     uint16_t btns = 0xFFFFu;
+     constexpr int kGamepad = 0;
+     const bool useGamepad = IsGamepadAvailable(kGamepad);

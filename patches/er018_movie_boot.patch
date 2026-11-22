@@ -1,0 +1,213 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index c5e31c4..47294ab 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -423,7 +423,9 @@ void EeScheduler::setupCurrentThread(uint32_t stack, uint32_t stackSize, uint32_
+ int EeScheduler::createThread(const EeThreadCreateParams &params)
+ {
+     assertExecutor();
+-    if (params.priority < 1 || params.priority >= kPriorityCount)
++    // ER-018 local: priority 0 is a valid user priority (the main thread runs
++    // at 0, and Eternal Ring creates its movie decoder thread at 0).
++    if (params.priority < 0 || params.priority >= kPriorityCount)
+     {
+         return KE_ILLEGAL_PRIORITY;
+     }
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
+index aed4cb5..bfdc9bc 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
+@@ -996,26 +996,68 @@ namespace ps2_stubs
+         setReturnS32(ctx, 0);
+     }
+ 
++    // ER-018 local: follow the shipped libgraph code (SLUS_200.15 0x001CE2E8, libgraph 1.6x)
++    // instead of filling only DISPFB / DISPLAY. The original also sets PMODE (0x66: EN2,
++    // CRTMD, MMOD, AMOD), SMODE2 from the GS params, DISPLAY with the NTSC / PAL origin and
++    // MAGH, and BGCOLOR 0. Leaving PMODE 0 made sceGsPutDispEnv switch both circuits off.
++    // Arguments are 16-bit signed, as the original truncates them. One deviation: w == 0
++    // traps on hardware (div by zero, break 7); here DISPLAY is left unchanged instead.
+     void sceGsSetDefDispEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        uint32_t envAddr = getRegU32(ctx, 4);
+-        uint32_t psm = getRegU32(ctx, 5);
+-        uint32_t w = getRegU32(ctx, 6);
+-        uint32_t h = getRegU32(ctx, 7);
+-        const GsTrailingArgs2 trailing = decodeGsTrailingArgs2(rdram, ctx);
+-        uint32_t dx = trailing.arg0;
+-        uint32_t dy = trailing.arg1;
+-
+-        if (w == 0)
+-            w = 640;
+-        if (h == 0)
+-            h = 448;
++        (void)runtime;
++        const uint32_t envAddr = getRegU32(ctx, 4);
++        const int64_t psm = static_cast<int16_t>(getRegU32(ctx, 5) & 0xFFFFu);
++        const int64_t w = static_cast<int16_t>(getRegU32(ctx, 6) & 0xFFFFu);
++        const int64_t h = static_cast<int16_t>(getRegU32(ctx, 7) & 0xFFFFu);
++        // EABI: arguments 5 and 6 are in $t0 / $t1, which the original reads directly.
++        const int64_t dx = static_cast<int16_t>(getRegU32(ctx, 8) & 0xFFFFu);
++        const int64_t dy = static_cast<int16_t>(getRegU32(ctx, 9) & 0xFFFFu);
++
++        uint8_t *ptr = getMemPtr(rdram, envAddr);
++        if (!ptr)
++        {
++            setReturnS32(ctx, -1);
++            return;
++        }
++        GsDispEnvMem env{};
++        std::memcpy(&env, ptr, sizeof(env));
+ 
+-        uint32_t fbw = (w + 63) / 64;
+-        uint64_t dispfb = makeDispFb(0, fbw, psm, 0, 0);
+-        uint64_t display = makeDisplay(dx, dy, 0, 0, w - 1, h - 1);
++        env.pmode = 0x66u;
++        if (g_gparam.interlace == 0u)
++            env.smode2 = 2u;
++        else
++            env.smode2 = (g_gparam.ffmode != 0u) ? 3u : 1u;
++        env.dispfb = (static_cast<uint64_t>(psm & 0xF) << 15) |
++                     (static_cast<uint64_t>(((w + 0x3F) >> 6) & 0x3F) << 9);
++
++        const bool ntsc = (g_gparam.omode == 2u);
++        const bool pal = (g_gparam.omode == 3u);
++        if ((ntsc || pal) && w != 0)
++        {
++            const int64_t magh1 = static_cast<int32_t>((w + 0x9FF) / w);
++            const int64_t dxField = (dx * magh1 + (ntsc ? 0x27C : 0x290)) & 0xFFF;
++            int64_t dyField = 0;
++            int64_t dhField = 0;
++            if (g_gparam.interlace == 1u)
++            {
++                dyField = (dy + (ntsc ? 0x32 : 0x48)) & 0xFFF;
++                dhField = (g_gparam.ffmode == 0u) ? (h - 1) : ((h << 1) - 1);
++            }
++            else
++            {
++                dyField = (dy + (ntsc ? 0x19 : 0x24)) & 0xFFF;
++                dhField = h - 1;
++            }
++            const int64_t dwField = static_cast<int32_t>(magh1 * w - 1);
++            env.display = static_cast<uint64_t>((magh1 - 1) << 23) |
++                          (static_cast<uint64_t>(dwField) << 32) |
++                          (static_cast<uint64_t>(dhField) << 44) |
++                          static_cast<uint64_t>(dxField) |
++                          (static_cast<uint64_t>(dyField) << 12);
++        }
++        env.bgcolor = 0u;
+ 
+-        writeGsDispEnv(rdram, envAddr, display, dispfb);
++        std::memcpy(ptr, &env, sizeof(env));
+         setReturnS32(ctx, 0);
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+index 44eaef4..dd92767 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+@@ -2280,7 +2280,9 @@ namespace ps2_stubs
+         setReturnU32(ctx, getPlaybackState(mpegAddr).decodeMode);
+     }
+ 
+-    void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    // ER-018 local: the original sceMpegGetPicture HLE body, unchanged except that its
++    // wait-resume paths re-enter here (not the callback step below).
++    static void mpegGetPictureBody(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         const uint32_t mpegAddr = getRegU32(ctx, 4);
+         const uint32_t imageAddr = getRegU32(ctx, 5);
+@@ -2318,7 +2320,7 @@ namespace ps2_stubs
+                         {
+                             return;
+                         }
+-                        sceMpegGetPicture(rdram, &resumeContext, runtime);
++                        mpegGetPictureBody(rdram, &resumeContext, runtime);
+                     });
+             }
+ 
+@@ -2354,7 +2356,7 @@ namespace ps2_stubs
+                             {
+                                 return;
+                             }
+-                            sceMpegGetPicture(rdram, &resumeContext, runtime);
++                            mpegGetPictureBody(rdram, &resumeContext, runtime);
+                         });
+                 }
+ 
+@@ -2418,6 +2420,75 @@ namespace ps2_stubs
+         setReturnS32(ctx, 0);
+     }
+ 
++    // ER-018 local: libmpeg calls the sceMpegCbBackground callback (type 4) from inside
++    // sceMpegGetPicture while it waits on the IPU. Games use it for work that must keep
++    // running during decode; Eternal Ring sends movie audio to the IOP from it, and its
++    // player does not start the display until that audio is preset. The HLE decodes on
++    // the host, so call each registered Background callback once per guest call, on the
++    // calling thread, before the picture step. (Nodata, type 1, refills the IPU input and
++    // is not called: the HLE does not use the guest IPU path.)
++    void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        constexpr uint32_t kMpegCbBackground = 4u;
++        const uint32_t mpegAddr = getRegU32(ctx, 4);
++        std::vector<MpegRegisteredCallback> background;
++        {
++            std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
++            auto it = g_mpeg_stub_state.callbacksByMpeg.find(mpegAddr);
++            if (it != g_mpeg_stub_state.callbacksByMpeg.end())
++            {
++                for (const MpegRegisteredCallback &callback : it->second)
++                {
++                    if (!callback.stream && callback.type == kMpegCbBackground &&
++                        callback.func != 0u && runtime->hasFunction(callback.func))
++                    {
++                        background.push_back(callback);
++                    }
++                }
++            }
++        }
++        if (background.empty())
++        {
++            mpegGetPictureBody(rdram, ctx, runtime);
++            return;
++        }
++
++        std::vector<GuestInvocation> invocations;
++        for (size_t i = 0; i < background.size(); ++i)
++        {
++            const MpegRegisteredCallback &callback = background[i];
++            const uint32_t cbDataAddr = runtime->guestMalloc(kMpegCallbackDataSize, 16u);
++            if (uint8_t *data = cbDataAddr ? getMemPtr(rdram, cbDataAddr) : nullptr)
++            {
++                std::memset(data, 0, kMpegCallbackDataSize);
++                *reinterpret_cast<uint32_t *>(data + 0x00u) = kMpegCbBackground;
++            }
++            GuestInvocation invocation{};
++            invocation.kind = GuestInvocationKind::HleCall;
++            invocation.context = *ctx;
++            invocation.context.pc = callback.func;
++            SET_GPR_U32(&invocation.context, 4, mpegAddr);
++            SET_GPR_U32(&invocation.context, 5, cbDataAddr);
++            SET_GPR_U32(&invocation.context, 6, callback.data);
++            SET_GPR_U32(&invocation.context, 29, 0u);
++            SET_GPR_U32(&invocation.context, 31, 0u);
++            const bool last = (i + 1u == background.size());
++            invocation.onComplete = [rdram, runtime, cbDataAddr, last](const R5900Context &, R5900Context &parent)
++            {
++                if (cbDataAddr != 0u)
++                {
++                    runtime->guestFree(cbDataAddr);
++                }
++                if (last)
++                {
++                    mpegGetPictureBody(rdram, &parent, runtime);
++                }
++            };
++            invocations.push_back(std::move(invocation));
++        }
++        runtime->eeScheduler().invokeCurrentSequence(std::move(invocations));
++    }
++
+     void sceMpegGetPictureRAW8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         TODO_NAMED("sceMpegGetPictureRAW8", rdram, ctx, runtime);

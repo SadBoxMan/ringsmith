@@ -1,0 +1,54 @@
+# Ringsmith: Eternal Ring recompilation and PC port
+
+Static recompilation and eventual PC port of **Eternal Ring** (FromSoftware, PlayStation 2, 2000), US release
+`SLUS_200.15`, built with [PS2Recomp](https://github.com/ran-j/PS2Recomp) plus our own patches and scripts.
+
+The decompilation (byte-matching C), the build, and the project's shared documents (handoff, roadmap, tracker,
+usage log, rules) live in the companion repository
+**[eternal-ring-decomp](https://github.com/SadBoxMan/eternal-ring-decomp)**. Both repositories share their history
+up to the split (ER-110, Sun 22 Nov 2026); from then on this one holds only the port.
+
+**No game data is included or ever will be.** You need your own copy of the US disc. Nothing from the disc, no
+executable, module, asset, capture or audio is in this repository or its history.
+
+## Status (Sun 22 Nov 2026)
+
+The main executable's 3,609 functions (our decomp's split) go through PS2Recomp with 0 unhandled instructions:
+3,359 recompiled, 250 bound to the runtime's HLE stubs (ER-074's count); they link into a native Windows
+executable. It boots both movies, the FromSoftware logo and the title screen (as on PCSX2), runs the attract loop,
+and runs past NEWGAME into the opening cutscene. Not yet: movie pictures (invisible), 3D models (missing), speed
+(single-digit FPS), sound. PCSX2 memory cards can be imported as read-only copies (optional). Details and every
+measurement: `docs/recomp_spike.md`.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `tools/recomp/` | our scripts (`syms_to_csv.py`, `make_configs.py`, `opcode_scan.py`, `ps2mc.py`, the two build `.bat` files) and one note per runtime patch (`ER-*.md`) |
+| `patches/` | the local PS2Recomp patches, apply order and method in `patches/README.md` |
+| `docs/recomp_spike.md` | the port's main record: the spike, every boot fix, runs, what is not verified |
+| `docs/recomp_opcodes.md` | the EE opcode audit (ER-020) |
+| `LICENSE` | GPL-3.0 |
+
+## What it needs from the decomp repository
+
+Clone both side by side (`...\Decomp` and `...\Recomp`; the scripts default to the sibling folder `..\Decomp`).
+
+| Port step | Reads from the decomp repository |
+|---|---|
+| `tools/recomp/syms_to_csv.py` | `build/SLUS_200.15.syms.elf` (the function boundaries; made by `make build/SLUS_200.15.syms.elf` or `make regress` there) |
+| `tools/recomp/opcode_scan.py` | the same ELF, and the decomp's `tools/census.py` and `tools/elfutil.py`; `--decomp DIR` or `RINGSMITH_DECOMP` overrides `..\Decomp` |
+| Python | the decomp's `.venv` (rabbitizer), e.g. `..\Decomp\.venv\Scripts\python.exe` |
+| the original executable | `disc/extract/SLUS_200.15` there (from your own disc), copied read-only into the build tree's `work` folder for the analyzer |
+
+## Build
+
+The PS2Recomp tree, its MSVC build and the generated C++ stay outside git at `C:\rs\recomp` (a short path without
+spaces). Steps: `docs/recomp_spike.md` section 6 (run the Python steps from this repository's root with the
+decomp paths above), then the patches in order (`patches/README.md`). Native Windows: Visual Studio 2022 (MSVC
+14.41) with its bundled CMake and Ninja, MSYS2 for `patch`.
+
+## Licence
+
+GPL-3.0 (see `LICENSE`), the licence of PS2Recomp, whose runtime the port links and patches (decided by the project
+owner, Sun 22 Nov 2026).

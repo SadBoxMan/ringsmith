@@ -1,0 +1,42 @@
+# Local PS2Recomp patches
+
+Our changes to [PS2Recomp](https://github.com/ran-j/PS2Recomp) (GPL-3.0) at commit **e563698** ("GIF: treat FLG=3
+like IMAGE everywhere a GIFtag is parsed (#384)"), made by the Ringsmith cards named in each file. Until ER-110
+(Sun 22 Nov 2026) they lived only in `C:\rs\recomp\patches\`; that folder stays the working copy for the build tree.
+Each card's notes are in `tools/recomp/ER-*.md` and `docs/recomp_spike.md` (the section named below).
+
+## Apply order
+
+| # | File | Kind | Card, what it does | Base | SHA-1 |
+|---|---|---|---|---|---|
+| 1 | `er018_movie_boot.patch` | fix | ER-018: priority-0 threads, libmpeg Background callback, `sceGsSetDefDispEnv` PMODE (spike 8) | e563698 | 929e44d0 |
+| 2 | `er008_er018_local_run_tweaks.patch` | run convenience | ER-008 / ER-018: window on the secondary monitor, no audio device, debugger panel hidden at start (F1) (spike 8.6) | e563698 | ad1c7241 |
+| 3 | `er029_vblank.patch` | fix | ER-029: guest VBlank follows host time (spike 9) | after 1 | 0bd1aee6 |
+| 4 | `er043_mpeg_isend.patch` | fix | ER-043: HLE `sceMpegIsEnd` accepts the demuxed stream end for `sceRead` games (spike 10) | after 1 | 1d73ebcb |
+| 5 | `er046_mpeg_seqend.patch` | fix | ER-046: video ends at a trailing sequence end code (spike 11) | after 4 | 20013ace |
+| 6 | `er058_gs_dma.patch` | fix | ER-058: five GS / DMA faults (LoadImage address, D2 chain mode, PutDrawEnv, SetDefClear, GS reset) (spike 12) | after 5 | 61b6d8de |
+| 7 | `er058_local_run_nopad.patch` | run convenience | ER-058: `PS2X_NO_PAD_INPUT=1` ignores the host pad and keyboard (spike 12.6) | after 6 | cf343911 |
+| 8 | `er074_local_run_audio.patch` | run convenience | ER-074: `PS2X_AUDIO=1` opens the audio device; muted stays the default (spike 13.6) | after 2 | f5997866 |
+| 9 | `er099_mc_import.patch` | feature (optional at run time) | ER-099: `PS2X_MC0_IMPORT` / `PS2X_MC1_IMPORT` import a PCSX2 card as a read-only copy (spike 14) | e563698 | 95efca17 |
+
+The fixes keep the as-shipped path where the runtime offers a choice; the run conveniences change only how a local
+run looks (window position, input, sound) and are optional.
+
+## How to apply (checked by ER-110, Sun 22 Nov 2026)
+
+Two formats, because the cards wrote them two ways: files with `index` lines are `git diff` output with LF lines;
+the others (3, 5, 6, 7) are `diff -u` output with CRLF lines, like the CRLF checkout they were made on. On a fresh
+CRLF checkout of e563698 (Git for Windows default `core.autocrlf=true`), in order:
+
+```
+git -C C:\rs\recomp\PS2Recomp checkout e563698
+rem files with "index" lines (1, 2, 4, 8, 9):
+git apply --ignore-whitespace <patch>
+rem the plain diffs (3, 5, 6, 7), MSYS2 GNU patch:
+patch -p1 --binary < <patch>
+```
+
+ER-110 applied all nine this way to a fresh clone of e563698: every one applied, and 11 of the 12 changed files are
+byte-identical to `C:\rs\recomp\game_build`'s; the twelfth, `ps2xRuntime/src/lib/ps2_runtime.cpp`, has the same
+content with CRLF line ends where `game_build`'s copy is LF. The `.gitattributes` rule `patches/*.patch -text` keeps
+the bytes of these files as they are.

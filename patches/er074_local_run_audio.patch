@@ -1,0 +1,16 @@
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 94d65bb..a3ba617 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -734,7 +734,10 @@ bool PS2Runtime::initialize(const char *title)
+         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+         SetWindowPosition(1920 + 100, 100); // ER-008 local: secondary monitor
+-        // InitAudioDevice(); // ER-008 local: muted run
++        // ER-008 local: muted run. ER-074 local run convenience: PS2X_AUDIO=1 opens the audio device (LuciDin's
++        // driving sessions); muted stays the default.
++        if (const char *a = std::getenv("PS2X_AUDIO"); a != nullptr && a[0] != 0 && a[0] != '0')
++            InitAudioDevice();
+         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+ #endif
+         SetTargetFPS(60);

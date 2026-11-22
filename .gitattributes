@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.bat text eol=crlf
+# ER-110: the PS2Recomp patches keep their bytes (the plain diffs carry CRLF context lines; see patches/README.md)
+patches/*.patch -text

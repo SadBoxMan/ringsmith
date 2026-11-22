@@ -1,0 +1,524 @@
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
+@@ -590,6 +590,114 @@
+         setReturnU32(ctx, terminatePacketBuilderState(rdram, ctx, runtime));
+     }
+ 
++    // ER-058 local: helpers that follow the shipped libgraph 1.6x code in SLUS_200.15 (role names from the
++    // SDK, matched by address in the analyzer's symbol database). Arguments are 16-bit signed, as the
++    // originals truncate them with sll / sra 16.
++    namespace er058
++    {
++        inline int32_t s16(uint32_t v) { return static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFFu)); }
++
++        inline uint64_t ld64(const uint8_t *p, uint32_t off)
++        {
++            uint64_t v;
++            std::memcpy(&v, p + off, 8);
++            return v;
++        }
++
++        inline void sd64(uint8_t *p, uint32_t off, uint64_t v) { std::memcpy(p + off, &v, 8); }
++
++        // sceGszbufaddr (0x001CFB60): pages of one frame buffer, doubled unless the GS runs interlaced with
++        // FFMODE 0 (libgraph tests its own gparam; here the HLE sceGsResetGraph state).
++        inline int32_t zbufAddr(int32_t psm, int32_t w, int32_t h)
++        {
++            const int32_t wp = ((w + 63) < 0 ? (w + 126) : (w + 63)) >> 6;
++            int32_t hp;
++            if ((psm & 2) != 0)
++                hp = ((h + 63) < 0 ? (h + 126) : (h + 63)) >> 6;
++            else
++                hp = ((h + 31) < 0 ? (h + 62) : (h + 31)) >> 5;
++            const int32_t pages = wp * hp;
++            const bool single = (g_gparam.interlace == 1u) && (g_gparam.ffmode == 0u);
++            return static_cast<int32_t>(static_cast<int16_t>(single ? pages : pages * 2));
++        }
++
++        // sceGsSetDefDrawEnv (0x001CE608): FRAME, ZBUF, XYOFFSET, SCISSOR, PRMODECONT, COLCLAMP, DTHE, TEST.
++        inline void setDefDrawEnv(uint8_t *p, int32_t psm, int32_t w, int32_t h, int32_t ztest, int32_t zpsm)
++        {
++            sd64(p, 0x08, 0x4Cu);
++            sd64(p, 0x00, (static_cast<uint64_t>(((w + 0x3F) >> 6) & 0x3F) << 16) |
++                              (static_cast<uint64_t>(psm & 0xF) << 24));
++            sd64(p, 0x18, 0x4Eu);
++            uint64_t zbuf = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(zbufAddr(psm, w, h)))) |
++                            (static_cast<uint64_t>(zpsm & 0xF) << 24);
++            if (ztest == 0)
++                zbuf |= 1ull << 32; // ZMSK
++            sd64(p, 0x10, zbuf);
++            const int64_t ofy = 0x800 - static_cast<int16_t>(h >> 1);
++            const int64_t ofx = 0x800 - static_cast<int16_t>(w >> 1);
++            const uint64_t prmodecont = ld64(p, 0x40);
++            const uint64_t colclamp = ld64(p, 0x50);
++            sd64(p, 0x28, 0x18u);
++            sd64(p, 0x20, (static_cast<uint64_t>(ofx) << 4) | (static_cast<uint64_t>(ofy) << 36));
++            sd64(p, 0x38, 0x40u);
++            sd64(p, 0x30, (static_cast<uint64_t>(static_cast<int64_t>(w - 1)) << 16) |
++                              (static_cast<uint64_t>(static_cast<int64_t>(h - 1)) << 48));
++            sd64(p, 0x48, 0x1Au);
++            sd64(p, 0x40, prmodecont | 1u);
++            sd64(p, 0x58, 0x46u);
++            sd64(p, 0x50, colclamp | 1u);
++            sd64(p, 0x68, 0x45u);
++            sd64(p, 0x60, (psm & 2) ? (ld64(p, 0x60) | 1u) : (ld64(p, 0x60) & ~1ull));
++            sd64(p, 0x78, 0x47u);
++            sd64(p, 0x70, ztest ? ((static_cast<uint64_t>(ztest & 3) << 17) | 0x10000u) : 0x30000u);
++        }
++
++        // sceGsSetDefClear (0x001CFC28): TEST (always), PRIM sprite, RGBAQ (Q 1.0), two XYZ2, TEST (ztest).
++        inline void setDefClear(uint8_t *p, int32_t ztest, int32_t x, int32_t y, int32_t w, int32_t h,
++                                uint32_t r, uint32_t g, uint32_t b, uint32_t a, uint32_t z)
++        {
++            const uint64_t zz = static_cast<uint64_t>(z) << 32;
++            const auto xy = [](int32_t px, int32_t py) -> uint64_t
++            {
++                return static_cast<uint64_t>(static_cast<int64_t>(px << 4)) |
++                       (static_cast<uint64_t>(static_cast<int64_t>(py << 4)) << 16);
++            };
++            sd64(p, 0x10, 6u);
++            sd64(p, 0x28, 1u);
++            sd64(p, 0x20, (r & 0xFFu) | ((g & 0xFFu) << 8) | ((b & 0xFFu) << 16) |
++                              (static_cast<uint64_t>(a & 0xFFu) << 24) | 0x3F80000000000000ull);
++            sd64(p, 0x30, xy(x, y) | zz);
++            sd64(p, 0x48, 5u);
++            sd64(p, 0x40, xy(x + w, y + h) | zz);
++            sd64(p, 0x58, 0x47u);
++            sd64(p, 0x08, 0x47u);
++            sd64(p, 0x00, 0x30000u);
++            sd64(p, 0x18, 0u);
++            sd64(p, 0x38, 5u);
++            sd64(p, 0x50, ztest ? ((static_cast<uint64_t>(ztest & 3) << 17) | 0x10000u) : 0x30000u);
++        }
++
++        // sceGsPutDrawEnv (0x001CE7F0): GIF DMA (normal mode) of NLOOP + 1 qwords starting at the giftag.
++        // The original waits for D2 to go idle first; the runtime's transfers complete at once.
++        inline int32_t putDrawEnv(uint8_t *rdram, PS2Runtime *runtime, uint32_t giftagAddr)
++        {
++            const uint8_t *tag = getConstMemPtr(rdram, giftagAddr);
++            if (!runtime || !tag || !runtime->syncCoreSubsystems())
++                return -1;
++            const uint32_t qwc = static_cast<uint32_t>(ld64(tag, 0) & 0x7FFFu) + 1u;
++            // Original: SPR addresses become (addr & 0x0FFFFFFF) | 0x80000000. The runtime only recognises
++            // SPR in its 0x7xxxxxxx form (with or without bit 31), so that form is kept here.
++            const bool spr = (giftagAddr & 0x70000000u) == 0x70000000u;
++            const uint32_t madr = spr ? (giftagAddr | 0x80000000u) : (giftagAddr & 0x0FFFFFFFu);
++            auto &mem = runtime->memory();
++            mem.writeIORegister(0x1000A020u, qwc);
++            mem.writeIORegister(0x1000A010u, madr);
++            mem.writeIORegister(0x1000A000u, 0x101u);
++            mem.processPendingTransfers();
++            return 0;
++        }
++    }
++
+     void sceGsExecLoadImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         uint32_t imgAddr = getRegU32(ctx, 4);
+@@ -631,7 +739,10 @@
+             return;
+         }
+ 
+-        uint32_t dbp = (static_cast<uint32_t>(img.vram_addr) * 2048u) / 256u;
++        // ER-058 local: libgraph's dbp is already the BITBLTBUF block address (64-word units); the
++        // shipped sceGsSetDefLoadImage (SLUS_200.15 0x001CEF98) puts it into DBP unchanged. Upstream
++        // multiplied by 8 (page units), so every upload landed at (dbp * 8) & 0x3FFF.
++        uint32_t dbp = static_cast<uint32_t>(img.vram_addr) & 0x3FFFu;
+         uint32_t dsax = static_cast<uint32_t>(img.x);
+         uint32_t dsay = static_cast<uint32_t>(img.y);
+ 
+@@ -696,7 +807,8 @@
+             return;
+         }
+ 
+-        uint32_t sbp = (static_cast<uint32_t>(img.vram_addr) * 2048u) / 256u;
++        // ER-058 local: as in sceGsExecLoadImage, sbp is already a block address.
++        uint32_t sbp = static_cast<uint32_t>(img.vram_addr) & 0x3FFFu;
+         uint64_t bitbltbuf = (static_cast<uint64_t>(sbp & 0x3FFFu) << 0) |
+                              (static_cast<uint64_t>(fbw & 0x3Fu) << 16) |
+                              (static_cast<uint64_t>(img.psm & 0x3Fu) << 24) |
+@@ -770,17 +882,12 @@
+         setReturnS32(ctx, 0);
+     }
+ 
++    // ER-058 local: follow the shipped sceGsPutDrawEnv (0x001CE7F0); its argument is the giftag in front of
++    // the env. Upstream read 8 register pairs starting at the giftag itself (so the tag was written as a
++    // register and TEST was dropped).
+     void sceGsPutDrawEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        uint32_t envAddr = getRegU32(ctx, 4);
+-        GsRegPairMem pairs[8]{};
+-        if (!readGsRegPairs(rdram, envAddr, pairs, 8u))
+-        {
+-            setReturnS32(ctx, -1);
+-            return;
+-        }
+-        applyGsRegPairs(runtime, pairs, 8u);
+-        setReturnS32(ctx, 0);
++        setReturnS32(ctx, er058::putDrawEnv(rdram, runtime, getRegU32(ctx, 4)));
+     }
+ 
+     void sceGsResetGraph(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -798,6 +905,11 @@
+                 return;
+             }
+ 
++            // ER-058 local: the original first writes GS CSR = 0x200 (RESET); model its effect on the GS's
++            // internal CLUT / texture state (fix 5).
++            if (runtime)
++                runtime->gs().resetBackendState();
++
+             g_gparam.interlace = static_cast<uint8_t>(interlace & 0x1);
+             g_gparam.omode = static_cast<uint8_t>(omode & 0xFF);
+             g_gparam.ffmode = static_cast<uint8_t>(ffmode & 0x1);
+@@ -858,12 +970,24 @@
+         setReturnS32(ctx, 0);
+     }
+ 
++    // ER-058 local: follow the shipped sceGsSetDefClear (0x001CFC28); upstream left the struct untouched.
++    // Arguments 9 to 11 (b, a, z) are on the stack at sp+0 / +8 / +16, as the original reads them.
+     void sceGsSetDefClear(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        (void)rdram;
+-        (void)ctx;
+         (void)runtime;
+-        setReturnS32(ctx, 0);
++        uint8_t *const ptr = getMemPtr(rdram, getRegU32(ctx, 4));
++        const uint32_t sp = getRegU32(ctx, 29);
++        const uint8_t *stack = getConstMemPtr(rdram, sp);
++        if (ptr && stack)
++        {
++            uint32_t z;
++            std::memcpy(&z, stack + 16, 4);
++            er058::setDefClear(ptr, er058::s16(getRegU32(ctx, 5)), er058::s16(getRegU32(ctx, 6)),
++                               er058::s16(getRegU32(ctx, 7)), er058::s16(getRegU32(ctx, 8)),
++                               er058::s16(getRegU32(ctx, 9)), getRegU32(ctx, 10), getRegU32(ctx, 11),
++                               stack[0], stack[8], z);
++        }
++        setReturnS32(ctx, 6);
+     }
+ 
+     void sceGsSetDefDBuffDc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -937,61 +1061,62 @@
+         setReturnS32(ctx, 0);
+     }
+ 
++    // ER-058 local: follow the shipped sceGsSetDefDBuff (SLUS_200.15 0x001CE8D8). Upstream read ztest / zpsm /
++    // clear from the stack (EABI passes them in $t0-$t2), put both buffers at FBP 0, enabled both display
++    // circuits and never built the clear sprite.
+     void sceGsSetDefDBuff(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         const uint32_t envAddr = getRegU32(ctx, 4);
+-        uint32_t psm = getRegU32(ctx, 5);
+-        uint32_t w = getRegU32(ctx, 6);
+-        uint32_t h = getRegU32(ctx, 7);
+-        const uint32_t ztest = readStackU32(rdram, ctx, 16);
+-        const uint32_t zpsm = readStackU32(rdram, ctx, 20);
+-        const uint32_t clear = readStackU32(rdram, ctx, 24);
+-        (void)clear;
++        const int32_t psm = er058::s16(getRegU32(ctx, 5));
++        const int32_t w = er058::s16(getRegU32(ctx, 6));
++        const int32_t h = er058::s16(getRegU32(ctx, 7));
++        const int32_t ztest = er058::s16(getRegU32(ctx, 8));
++        const int32_t zpsm = er058::s16(getRegU32(ctx, 9));
++        const int32_t clear = er058::s16(getRegU32(ctx, 10));
+ 
+-        if (w == 0u)
++        uint8_t *db = getMemPtr(rdram, envAddr);
++        if (!db)
+         {
+-            w = 640u;
+-        }
+-        if (h == 0u)
+-        {
+-            h = 448u;
++            setReturnS32(ctx, -1);
++            return;
+         }
+ 
+-        const uint32_t fbw = std::max<uint32_t>(1u, (w + 63u) / 64u);
+-        const uint64_t pmode = makePmode(1u, 1u, 0u, 0u, 0u, 0x80u);
+-        const uint64_t smode2 =
+-            (static_cast<uint64_t>(g_gparam.interlace & 0x1u) << 0) |
+-            (static_cast<uint64_t>(g_gparam.ffmode & 0x1u) << 1);
+-        const uint64_t dispfb = makeDispFb(0u, fbw, psm, 0u, 0u);
+-        const uint64_t display = makeDisplay(636u, 32u, 0u, 0u, w - 1u, h - 1u);
+-
+-        const int32_t drawWidth = static_cast<int32_t>(w);
+-        const int32_t drawHeight = static_cast<int32_t>(h);
+-
+-        uint32_t zbufAddr = 0u;
++        // disp[0], disp[1]: sceGsSetDefDispEnv(disp, psm, w, h, 0, 0) (HLE, follows 0x001CE2E8 since ER-018).
++        for (uint32_t off : {0x00u, 0x28u})
+         {
+             R5900Context temp = *ctx;
+-            sceGszbufaddr(rdram, &temp, runtime);
+-            zbufAddr = getRegU32(&temp, 2);
+-        }
+-
+-        GsDBuffMem db{};
+-        db.disp[0].pmode = pmode;
+-        db.disp[0].smode2 = smode2;
+-        db.disp[0].dispfb = dispfb;
+-        db.disp[0].display = display;
+-        db.disp[0].bgcolor = 0u;
+-        db.disp[1] = db.disp[0];
+-
+-        db.giftag0 = {makeGiftagAplusD(14u), 0x0E0E0E0E0E0E0E0EULL};
+-        seedGsDrawEnv1(db.draw0, drawWidth, drawHeight, 0u, fbw, psm, zbufAddr, zpsm, ztest, false);
+-        db.giftag1 = db.giftag0;
+-        seedGsDrawEnv1(db.draw1, drawWidth, drawHeight, 0u, fbw, psm, zbufAddr, zpsm, ztest, false);
+-
+-        if (!writeGsDBuff(rdram, envAddr, db))
+-        {
+-            setReturnS32(ctx, -1);
+-            return;
++            temp.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(envAddr + off)));
++            temp.r[8] = _mm_set_epi64x(0, 0);
++            temp.r[9] = _mm_set_epi64x(0, 0);
++            sceGsSetDefDispEnv(rdram, &temp, runtime);
++        }
++        er058::setDefDrawEnv(db + 0x60, psm, w, h, ztest, zpsm);
++        er058::setDefDrawEnv(db + 0x150, psm, w, h, ztest, zpsm);
++        if (clear != 0)
++        {
++            const int32_t cx = 0x800 - (w >> 1);
++            const int32_t cy = 0x800 - (h >> 1);
++            er058::setDefClear(db + 0xE0, ztest, cx, cy, w, h, 0u, 0u, 0u, 0u, 0u);
++            er058::setDefClear(db + 0x1D0, ztest, cx, cy, w, h, 0u, 0u, 0u, 0u, 0u);
++        }
++
++        // giftag0 / giftag1: NLOOP 8 (draw env) or 14 (+ clear), EOP, NREG 1, A+D.
++        const uint64_t nloop = clear ? 0xEu : 0x8u;
++        for (uint32_t off : {0x50u, 0x140u})
++        {
++            er058::sd64(db, off, nloop | 0x8000u | (1ull << 60));
++            er058::sd64(db, off + 8u, 0xEu);
++        }
++
++        // Double buffer: unless interlaced with FFMODE 0, draw0 and disp[1] use the second buffer
++        // (half the sceGszbufaddr result); draw1 and disp[0] stay at FBP 0.
++        const bool split = (g_gparam.interlace == 1u && g_gparam.ffmode == 1u) || g_gparam.interlace == 0u;
++        if (split)
++        {
++            const int32_t half = er058::zbufAddr(psm, w, h) >> 1;
++            const uint64_t fbp = static_cast<uint64_t>(half & 0x1FF);
++            er058::sd64(db, 0x38, (er058::ld64(db, 0x38) & ~0x1FFull) | fbp);
++            er058::sd64(db, 0x60, (er058::ld64(db, 0x60) & ~0x1FFull) | fbp);
+         }
+         setReturnS32(ctx, 0);
+     }
+@@ -1061,46 +1186,16 @@
+         setReturnS32(ctx, 0);
+     }
+ 
++    // ER-058 local: follow the shipped sceGsSetDefDrawEnv (0x001CE608). Upstream took the z buffer address
++    // from sceGszbufaddr with the wrong argument registers.
+     void sceGsSetDefDrawEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        uint32_t envAddr = getRegU32(ctx, 4);
+-        uint32_t param_2 = getRegU32(ctx, 5);
+-        int32_t w = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 6) & 0xFFFF));
+-        int32_t h = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 7) & 0xFFFF));
+-        const GsTrailingArgs2 trailing = decodeGsTrailingArgs2(rdram, ctx);
+-        uint32_t param_5 = trailing.arg0;
+-        uint32_t param_6 = trailing.arg1;
+-
+-        if (w <= 0)
+-            w = 640;
+-        if (h <= 0)
+-            h = 448;
+-
+-        uint32_t psm = param_2 & 0xFU;
+-        uint32_t fbw = ((static_cast<uint32_t>(w) + 63u) >> 6) & 0x3FU;
+-        sceGszbufaddr(rdram, ctx, runtime);
+-        int32_t zbuf = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 2) & 0xFFFF));
+-
+-        GsDrawEnv1Mem env{};
+-        seedGsDrawEnv1(env,
+-                       w,
+-                       h,
+-                       0u,
+-                       fbw,
+-                       psm,
+-                       static_cast<uint32_t>(zbuf),
+-                       param_6 & 0xFu,
+-                       param_5 & 0x3u,
+-                       (param_2 & 2u) != 0u);
+-
+-        uint8_t *const ptr = getMemPtr(rdram, envAddr);
+-        if (!ptr)
+-        {
+-            setReturnS32(ctx, 8);
+-            return;
+-        }
+-        std::memcpy(ptr, &env, sizeof(env));
+-
++        (void)runtime;
++        uint8_t *const ptr = getMemPtr(rdram, getRegU32(ctx, 4));
++        if (ptr)
++            er058::setDefDrawEnv(ptr, er058::s16(getRegU32(ctx, 5)), er058::s16(getRegU32(ctx, 6)),
++                                 er058::s16(getRegU32(ctx, 7)), er058::s16(getRegU32(ctx, 8)),
++                                 er058::s16(getRegU32(ctx, 9)));
+         setReturnS32(ctx, 8);
+     }
+ 
+@@ -1228,29 +1323,21 @@
+         setReturnS32(ctx, static_cast<int32_t>(which ^ 1u));
+     }
+ 
++    // ER-058 local: follow the shipped sceGsSwapDBuff (0x001CEB88): sceGsPutDispEnv(&disp[id & 1]), then
++    // sceGsPutDrawEnv(&giftag0 or &giftag1), which sends the draw env and, if built, the clear sprite.
+     void sceGsSwapDBuff(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         const uint32_t envAddr = getRegU32(ctx, 4);
+         const uint32_t which = getRegU32(ctx, 5) & 1u;
+ 
+-        GsDBuffMem db{};
+-        if (!runtime || !readGsDBuff(rdram, envAddr, db))
++        GsDispEnvMem disp{};
++        if (!runtime || !readGsDispEnv(rdram, envAddr + which * 0x28u, disp))
+         {
+             setReturnS32(ctx, -1);
+             return;
+         }
+-
+-        applyGsDispEnv(runtime, db.disp[which]);
+-        if (which == 0u)
+-        {
+-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw0), 8u);
+-        }
+-        else
+-        {
+-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw1), 8u);
+-        }
+-
+-        setReturnS32(ctx, static_cast<int32_t>(which ^ 1u));
++        applyGsDispEnv(runtime, disp);
++        setReturnS32(ctx, er058::putDrawEnv(rdram, runtime, envAddr + (which ? 0x140u : 0x50u)));
+     }
+ 
+     void sceGsSyncPath(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1405,7 +1405,24 @@
+                     int tagsProcessed = 0;
+                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
+ 
+-                    while (tagsProcessed < kMaxChainTags)
++                    // ER-058 local: a source-chain transfer started with QWC != 0 first sends the QWC
++                    // qwords at MADR (the rest of the tag held in CHCR's TAG field) and only then reads
++                    // tags at TADR; it ends there if that tag was REFE (0) or END (7), or had IRQ with TIE.
++                    // Eternal Ring starts every packet this way (CHCR 0x105, QWC / MADR set, TAG 0:
++                    // func_00104478, func_00104548), so upstream walked a stale TADR chain instead.
++                    bool er058SkipTags = false;
++                    if ((qwc & 0xFFFFu) != 0u)
++                    {
++                        const uint32_t startQwc = qwc & 0xFFFFu;
++                        appendData(madr, startQwc);
++                        m_ioRegisters[channelBase + 0x10] = madr + startQwc * 16u;
++                        m_ioRegisters[channelBase + 0x20] = 0u;
++                        const uint32_t heldId = (chcr >> 28) & 0x7u;
++                        const bool heldIrq = ((chcr >> 31) & 0x1u) != 0u;
++                        er058SkipTags = heldId == 0u || heldId == 7u || (heldIrq && tieEnabled);
++                    }
++
++                    while (!er058SkipTags && tagsProcessed < kMaxChainTags)
+                     {
+                         const uint32_t currentTagAddr = tagAddr;
+                         const bool tagInSPR = isScratchpad(tagAddr);
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -410,6 +410,21 @@
+         }
+     }
+ 
++    // ER-058 local: show each of the first (height + 1) / 2 rows twice (rows are kHostFrameWidth apart).
++    void lineDoubleRows(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
++    {
++        if (pixels.empty() || width == 0u || height < 2u)
++            return;
++        for (uint32_t y = height; y-- > 0u;)
++        {
++            if ((y >> 1u) == y)
++                continue;
++            std::memcpy(pixels.data() + y * kHostFrameWidth * 4u,
++                        pixels.data() + (y >> 1u) * kHostFrameWidth * 4u,
++                        width * 4u);
++        }
++    }
++
+     void normalizePresentationAlpha(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
+     {
+         for (uint32_t y = 0; y < height; ++y)
+@@ -1863,6 +1878,8 @@
+     const GSPmodeState pmode = decodePmode(request.pmode);
+     const GSSmode2State smode2 = decodeSMode2(request.smode2);
+     const bool fieldMode = smode2.interlaced && !smode2.frameMode;
++    // ER-058 local: interlaced, FFMD = 1: each field reads (DH + 1) / 2 consecutive lines.
++    const bool fieldLines = smode2.interlaced && smode2.frameMode;
+     const bool oddField = (request.vsyncTick & 1ull) != 0ull;
+     const GSFrameReg displayFrame1 = decodeDisplayFrame(request.dispfb1);
+     const GSFrameReg displayFrame2 = decodeDisplayFrame(request.dispfb2);
+@@ -1923,9 +1940,14 @@
+         GSFrameReg selected1{}, selected2{};
+         std::vector<uint8_t> crt1, crt2;
+         bool preferred1 = false, preferred2 = false;
+-        if (copySource(displayFrame1, origin1, width1, height1, false, true, selected1, crt1, preferred1) &&
+-            copySource(displayFrame2, origin2, width2, height2, false, true, selected2, crt2, preferred2))
++        if (copySource(displayFrame1, origin1, width1, fieldLines ? (height1 + 1u) / 2u : height1, false, true, selected1, crt1, preferred1) &&
++            copySource(displayFrame2, origin2, width2, fieldLines ? (height2 + 1u) / 2u : height2, false, true, selected2, crt2, preferred2))
+         {
++            if (fieldLines)
++            {
++                lineDoubleRows(crt1, width1, height1);
++                lineDoubleRows(crt2, width2, height2);
++            }
+             result.width = std::max(width1, width2);
+             result.height = std::max(height1, height2);
+             result.pixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
+@@ -1969,8 +1991,11 @@
+     result.width = valid1 ? width1 : width2;
+     result.height = valid1 ? height1 : height2;
+     GSFrameReg selected = displayFrame;
+-    if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
++    if (!copySource(displayFrame, origin, result.width, fieldLines ? (result.height + 1u) / 2u : result.height, true, false, selected,
++                    result.pixels, result.usedPreferred))
+         return {};
++    if (fieldLines)
++        lineDoubleRows(result.pixels, result.width, result.height);
+     if (fieldMode)
+         applyFieldPresentation(result.pixels, result.width, result.height, oddField);
+     normalizePresentationAlpha(result.pixels, result.width, result.height);
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -190,6 +190,17 @@
+     }
+ }
+ 
++void GS::resetBackendState()
++{
++    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (m_backend)
++    {
++        m_backend->Flush();
++        m_backend->Sync(GSSyncReason::Reset);
++        m_backend->Reset();
++    }
++}
++
+ GSContext &GS::activeContext()
+ {
+     return m_ctx[m_prim.ctxt ? 1 : 0];
+--- a/ps2xRuntime/include/runtime/gs/gs_frontend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+@@ -104,6 +104,9 @@
+ 
+     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
+     void reset();
++    // ER-058 local: the part of a GS reset (CSR.RESET) that this runtime models: the raster backend's internal
++    // state (CLUT buffer and CBP0 / CBP1, texture cache, transfer state). Registers and local memory are kept.
++    void resetBackendState();
+     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
+ 
+     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);

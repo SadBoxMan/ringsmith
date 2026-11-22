@@ -1,0 +1,736 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+index 564d873..1ec2be8 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+@@ -1,6 +1,8 @@
+ #include "Common.h"
+ #include "MemoryCard.h"
+ 
++#include <chrono> // ER-099
++
+ namespace ps2_stubs
+ {
+     namespace
+@@ -112,8 +114,722 @@ namespace ps2_stubs
+             return port >= 0 && port < static_cast<int32_t>(g_mcPorts.size()) && slot == 0;
+         }
+ 
++        // ER-099 (local, Project Ringsmith): optional import of a PCSX2 memory card into a port.
++        // PS2X_MC0_IMPORT / PS2X_MC1_IMPORT name a PCSX2 card: a card image (`Mcd001.ps2`, 8 MB, with or without
++        // the 16-byte ECC spare area after each 512-byte page) or a PCSX2 folder card (a folder holding
++        // `_pcsx2_superblock`). At the first use of that port the card is copied into a fresh host folder
++        // `<elf dir>/mc<port>_import` (emptied first), which then is that port's card for the HLE below. The source
++        // card is only ever read; whatever the game saves goes to the copy and is replaced at the next launch.
++        // Without the variable the port keeps the as-shipped folder (`mc0` / `mc1`).
++        namespace er099
++        {
++            namespace fs = std::filesystem;
++
++            struct CardStamp
++            {
++                int year = 0;
++                int month = 0;
++                int day = 0;
++                int hour = 0;
++                int minute = 0;
++                int second = 0;
++                bool valid = false;
++            };
++
++            struct PendingStamp
++            {
++                fs::path path;
++                CardStamp stamp;
++            };
++
++            struct ImportResult
++            {
++                int dirs = 0;
++                int files = 0;
++                int skipped = 0;
++                uint64_t bytes = 0;
++                uint32_t eccPages = 0;
++                uint32_t eccBad = 0;
++                bool ecc = false;
++                std::vector<std::string> saves;
++                std::vector<PendingStamp> stamps;
++            };
++
++            uint16_t rd16(const uint8_t *p)
++            {
++                return static_cast<uint16_t>(p[0] | (p[1] << 8));
++            }
++
++            uint32_t rd32(const uint8_t *p)
++            {
++                return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
++                       (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
++            }
++
++            CardStamp makeStamp(int year, int month, int day, int hour, int minute, int second)
++            {
++                CardStamp s{year, month, day, hour, minute, second, false};
++                s.valid = year >= 1970 && year <= 3000 && month >= 1 && month <= 12 && day >= 1 && day <= 31 &&
++                          hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 60;
++                return s;
++            }
++
++            CardStamp stampFromUtcSeconds(int64_t seconds)
++            {
++                const std::time_t t = static_cast<std::time_t>(seconds);
++                std::tm tm{};
++#ifdef _WIN32
++                if (gmtime_s(&tm, &t) != 0)
++                    return {};
++#else
++                if (gmtime_r(&t, &tm) == nullptr)
++                    return {};
++#endif
++                return makeStamp(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
++            }
++
++            // Sets the host file time so that the HLE's GetDir, which reads host times as local time, reports the
++            // card's stored stamp unchanged (as mcman reports the stamps it finds on a card).
++            void applyStamp(const PendingStamp &p)
++            {
++                if (!p.stamp.valid)
++                    return;
++                std::tm tm{};
++                tm.tm_year = p.stamp.year - 1900;
++                tm.tm_mon = p.stamp.month - 1;
++                tm.tm_mday = p.stamp.day;
++                tm.tm_hour = p.stamp.hour;
++                tm.tm_min = p.stamp.minute;
++                tm.tm_sec = p.stamp.second;
++                tm.tm_isdst = -1;
++                const std::time_t t = std::mktime(&tm);
++                if (t == static_cast<std::time_t>(-1))
++                    return;
++                // + 0.5 s so the HLE's truncating conversion back to seconds cannot land one second early.
++                const auto wanted = std::chrono::system_clock::from_time_t(t) + std::chrono::milliseconds(500);
++                const auto fileTime = fs::file_time_type::clock::now() +
++                                      std::chrono::duration_cast<fs::file_time_type::duration>(
++                                          wanted - std::chrono::system_clock::now());
++                std::error_code ec;
++                fs::last_write_time(p.path, fileTime, ec);
++            }
++
++            // A card entry name becomes one host path component: only plain names that Windows keeps as written.
++            bool safeHostName(const std::string &name)
++            {
++                if (name.empty() || name.size() > 32 || name == "." || name == "..")
++                    return false;
++                for (const unsigned char c : name)
++                {
++                    if (c < 0x20 || c >= 0x7F || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
++                        c == '"' || c == '<' || c == '>' || c == '|')
++                        return false;
++                }
++                return name.back() != '.' && name.back() != ' ';
++            }
++
++            bool pathWithin(const fs::path &inner, const fs::path &outer)
++            {
++                const fs::path a(toLowerAscii(inner.lexically_normal().generic_string()));
++                const fs::path b(toLowerAscii(outer.lexically_normal().generic_string()));
++                const fs::path rel = a.lexically_relative(b);
++                return !rel.empty() && *rel.begin() != "..";
++            }
++
++            // ---- card image ----
++
++            struct EccTables
++            {
++                uint8_t parity[256];
++                uint8_t column[256];
++            };
++
++            const EccTables &eccTables()
++            {
++                static const EccTables tables = []()
++                {
++                    EccTables t{};
++                    const uint8_t masks[7] = {0x55, 0x33, 0x0F, 0x00, 0xAA, 0xCC, 0xF0};
++                    for (int b = 0; b < 256; ++b)
++                    {
++                        int p = 0;
++                        for (int v = b; v != 0; v >>= 1)
++                            p ^= v & 1;
++                        t.parity[b] = static_cast<uint8_t>(p);
++                    }
++                    for (int b = 0; b < 256; ++b)
++                    {
++                        uint8_t m = 0;
++                        for (int i = 0; i < 7; ++i)
++                            m = static_cast<uint8_t>(m | (t.parity[b & masks[i]] << i));
++                        t.column[b] = m;
++                    }
++                    return t;
++                }();
++                return tables;
++            }
++
++            // mcman's ECC: 3 bytes (column parity, two line parities) per 128-byte chunk.
++            void ecc128(const uint8_t *d, uint8_t out[3])
++            {
++                const EccTables &t = eccTables();
++                uint8_t cp = 0x77;
++                uint8_t lp0 = 0x7F;
++                uint8_t lp1 = 0x7F;
++                for (int i = 0; i < 128; ++i)
++                {
++                    cp ^= t.column[d[i]];
++                    if (t.parity[d[i]])
++                    {
++                        lp0 ^= static_cast<uint8_t>(~i);
++                        lp1 ^= static_cast<uint8_t>(i);
++                    }
++                }
++                out[0] = cp;
++                out[1] = static_cast<uint8_t>(lp0 & 0x7F);
++                out[2] = static_cast<uint8_t>(lp1 & 0x7F);
++            }
++
++            struct Image
++            {
++                std::vector<uint8_t> raw;
++                uint32_t pageLen = 0;
++                uint32_t pagesPerCluster = 0;
++                uint32_t clustersPerCard = 0;
++                uint32_t allocOffset = 0;
++                uint32_t rootCluster = 0;
++                uint32_t rawPage = 0;
++                uint32_t clusterSize = 0;
++                uint32_t perCluster = 0;
++                bool ecc = false;
++                std::array<uint32_t, 32> ifc{};
++                std::vector<uint8_t> checked;
++                uint32_t eccPages = 0;
++                uint32_t eccBad = 0;
++            };
++
++            bool readPage(Image &img, uint32_t page, uint8_t *dst)
++            {
++                const size_t offset = static_cast<size_t>(page) * img.rawPage;
++                if (page >= img.checked.size() || offset + img.rawPage > img.raw.size())
++                    return false;
++                std::memcpy(dst, &img.raw[offset], img.pageLen);
++                if (img.ecc && !img.checked[page])
++                {
++                    img.checked[page] = 1;
++                    ++img.eccPages;
++                    const uint8_t *spare = &img.raw[offset + img.pageLen];
++                    for (uint32_t k = 0; k < img.pageLen / 128u; ++k)
++                    {
++                        uint8_t e[3];
++                        ecc128(dst + k * 128u, e);
++                        if (std::memcmp(e, spare + k * 3u, 3) != 0)
++                            ++img.eccBad;
++                    }
++                }
++                return true;
++            }
++
++            bool readCluster(Image &img, uint32_t cluster, std::vector<uint8_t> &out)
++            {
++                if (cluster >= img.clustersPerCard)
++                    return false;
++                out.resize(img.clusterSize);
++                for (uint32_t i = 0; i < img.pagesPerCluster; ++i)
++                {
++                    if (!readPage(img, cluster * img.pagesPerCluster + i, out.data() + i * img.pageLen))
++                        return false;
++                }
++                return true;
++            }
++
++            // FAT entry of allocatable cluster n (relative to alloc_offset), through the indirect FAT list.
++            bool fatEntry(Image &img, uint32_t n, uint32_t &entry)
++            {
++                const uint32_t fatOffset = n % img.perCluster;
++                const uint32_t indirectIndex = n / img.perCluster;
++                const uint32_t indirectOffset = indirectIndex % img.perCluster;
++                const uint32_t dblIndex = indirectIndex / img.perCluster;
++                if (dblIndex >= img.ifc.size())
++                    return false;
++                std::vector<uint8_t> buf;
++                if (!readCluster(img, img.ifc[dblIndex], buf))
++                    return false;
++                const uint32_t fatCluster = rd32(&buf[indirectOffset * 4u]);
++                if (!readCluster(img, fatCluster, buf))
++                    return false;
++                entry = rd32(&buf[fatOffset * 4u]);
++                return true;
++            }
++
++            bool readChain(Image &img, uint32_t start, uint64_t nbytes, std::vector<uint8_t> &out, std::string &error)
++            {
++                out.clear();
++                std::vector<uint8_t> buf;
++                uint32_t n = start;
++                uint32_t steps = 0;
++                while (out.size() < nbytes)
++                {
++                    if (++steps > img.clustersPerCard)
++                    {
++                        error = "FAT chain loops";
++                        return false;
++                    }
++                    if (!readCluster(img, n + img.allocOffset, buf))
++                    {
++                        error = "cluster outside the card";
++                        return false;
++                    }
++                    out.insert(out.end(), buf.begin(), buf.end());
++                    if (out.size() >= nbytes)
++                        break;
++                    uint32_t e = 0;
++                    if (!fatEntry(img, n, e))
++                    {
++                        error = "FAT entry unreadable";
++                        return false;
++                    }
++                    if (e == 0xFFFFFFFFu)
++                    {
++                        error = "chain shorter than the entry's length";
++                        return false;
++                    }
++                    if ((e & 0x80000000u) == 0u)
++                    {
++                        error = "FAT chain reaches a free cluster";
++                        return false;
++                    }
++                    n = e & 0x7FFFFFFFu;
++                }
++                out.resize(static_cast<size_t>(nbytes));
++                return true;
++            }
++
++            constexpr uint16_t kDfFile = 0x0010;
++            constexpr uint16_t kDfDirectory = 0x0020;
++            constexpr uint16_t kDfExists = 0x8000;
++
++            struct CardEntry
++            {
++                uint16_t mode = 0;
++                uint32_t length = 0;
++                uint32_t cluster = 0;
++                CardStamp modified;
++                std::string name;
++            };
++
++            // 512-byte directory entry: mode @0, length @4, created @8, cluster @0x10, modified @0x18, name @0x40.
++            // Stamps: resv, sec, min, hour, day, month, year (u16).
++            CardEntry parseEntry(const uint8_t *e)
++            {
++                CardEntry d;
++                d.mode = rd16(e);
++                d.length = rd32(e + 4);
++                d.cluster = rd32(e + 0x10);
++                const uint8_t *m = e + 0x18;
++                d.modified = makeStamp(rd16(m + 6), m[5], m[4], m[3], m[2], m[1]);
++                size_t len = 0;
++                while (len < 32u && e[0x40 + len] != 0)
++                    ++len;
++                d.name.assign(reinterpret_cast<const char *>(e + 0x40), len);
++                return d;
++            }
++
++            // A directory's entry count is the length field of its own entry in the parent (for the root, which
++            // has none, of its '.' entry). Entries 0 and 1 are '.' and '..'.
++            bool extractDir(Image &img, uint32_t start, uint32_t count, const fs::path &hostDir, int depth,
++                            ImportResult &res, std::string &error)
++            {
++                if (depth > 8)
++                {
++                    error = "directories nested too deep";
++                    return false;
++                }
++                std::vector<uint8_t> data;
++                if (!readChain(img, start, static_cast<uint64_t>(count) * 512u, data, error))
++                    return false;
++                for (uint32_t i = 2; i < count; ++i)
++                {
++                    const CardEntry e = parseEntry(&data[static_cast<size_t>(i) * 512u]);
++                    if ((e.mode & kDfExists) == 0u)
++                        continue;
++                    if (!safeHostName(e.name))
++                    {
++                        std::cerr << "[MC-import]   skipped an entry whose name cannot be a host file name: '"
++                                  << e.name << "'" << std::endl;
++                        ++res.skipped;
++                        continue;
++                    }
++                    const fs::path target = hostDir / e.name;
++                    std::error_code ec;
++                    if (e.mode & kDfDirectory)
++                    {
++                        fs::create_directories(target, ec);
++                        if (ec)
++                        {
++                            error = "cannot create " + target.string();
++                            return false;
++                        }
++                        ++res.dirs;
++                        if (depth == 0)
++                            res.saves.push_back(e.name);
++                        if (!extractDir(img, e.cluster, e.length, target, depth + 1, res, error))
++                            return false;
++                        res.stamps.push_back({target, e.modified});
++                    }
++                    else if (e.mode & kDfFile)
++                    {
++                        std::vector<uint8_t> bytes;
++                        if (!readChain(img, e.cluster, e.length, bytes, error))
++                        {
++                            error = e.name + ": " + error;
++                            return false;
++                        }
++                        std::ofstream out(target, std::ios::binary | std::ios::trunc);
++                        out.write(reinterpret_cast<const char *>(bytes.data()),
++                                  static_cast<std::streamsize>(bytes.size()));
++                        out.close();
++                        if (!out)
++                        {
++                            error = "cannot write " + target.string();
++                            return false;
++                        }
++                        ++res.files;
++                        res.bytes += bytes.size();
++                        res.stamps.push_back({target, e.modified});
++                    }
++                    else
++                    {
++                        ++res.skipped;
++                    }
++                }
++                return true;
++            }
++
++            bool importImage(const fs::path &src, const fs::path &dst, ImportResult &res, std::string &error)
++            {
++                std::error_code ec;
++                const uintmax_t size = fs::file_size(src, ec);
++                if (ec || size < 0x200u || size > 80u * 1024u * 1024u)
++                {
++                    error = "not a card image (size)";
++                    return false;
++                }
++                Image img;
++                {
++                    std::ifstream in(src, std::ios::binary);
++                    if (!in)
++                    {
++                        error = "cannot open the card image for reading";
++                        return false;
++                    }
++                    img.raw.resize(static_cast<size_t>(size));
++                    in.read(reinterpret_cast<char *>(img.raw.data()), static_cast<std::streamsize>(size));
++                    if (!in)
++                    {
++                        error = "cannot read the card image";
++                        return false;
++                    }
++                }
++                static const char kMagic[] = "Sony PS2 Memory Card Format ";
++                if (std::memcmp(img.raw.data(), kMagic, sizeof(kMagic) - 1u) != 0)
++                {
++                    error = "no PS2 memory card superblock";
++                    return false;
++                }
++                const uint8_t *sb = img.raw.data();
++                img.pageLen = rd16(sb + 0x28);
++                img.pagesPerCluster = rd16(sb + 0x2A);
++                img.clustersPerCard = rd32(sb + 0x30);
++                img.allocOffset = rd32(sb + 0x34);
++                img.rootCluster = rd32(sb + 0x3C);
++                for (size_t i = 0; i < img.ifc.size(); ++i)
++                    img.ifc[i] = rd32(sb + 0x50 + i * 4u);
++                if (img.pageLen < 128u || (img.pageLen % 128u) != 0u || img.pageLen > 4096u ||
++                    img.pagesPerCluster == 0u || img.pagesPerCluster > 16u || img.clustersPerCard == 0u ||
++                    img.clustersPerCard > (1u << 20))
++                {
++                    error = "superblock values out of range";
++                    return false;
++                }
++                const uint64_t pages = static_cast<uint64_t>(img.clustersPerCard) * img.pagesPerCluster;
++                const uint32_t spare = img.pageLen / 32u;
++                if (size == pages * (img.pageLen + spare))
++                {
++                    img.ecc = true;
++                    img.rawPage = img.pageLen + spare;
++                }
++                else if (size == pages * img.pageLen)
++                {
++                    img.ecc = false;
++                    img.rawPage = img.pageLen;
++                }
++                else
++                {
++                    error = "file size fits neither the ECC nor the plain page layout";
++                    return false;
++                }
++                img.clusterSize = img.pageLen * img.pagesPerCluster;
++                img.perCluster = img.clusterSize / 4u;
++                img.checked.assign(static_cast<size_t>(pages), 0);
++
++                std::vector<uint8_t> first;
++                if (!readCluster(img, img.rootCluster + img.allocOffset, first))
++                {
++                    error = "root directory outside the card";
++                    return false;
++                }
++                const uint32_t rootCount = parseEntry(first.data()).length;
++                if (rootCount < 2u || rootCount > img.clustersPerCard * 2u)
++                {
++                    error = "root directory entry count out of range";
++                    return false;
++                }
++                const bool ok = extractDir(img, img.rootCluster, rootCount, dst, 0, res, error);
++                res.ecc = img.ecc;
++                res.eccPages = img.eccPages;
++                res.eccBad = img.eccBad;
++                return ok;
++            }
++
++            // ---- PCSX2 folder card ----
++
++            // `_pcsx2_index` in each folder: lines `$ROOT:`, `name   :` or `'name   ':`, each followed by indented
++            // `timeModified: <seconds>`. PCSX2 keeps the card's stored stamp there written as if it were UTC
++            // (seen on LuciDin's card: the value is the host file time + 9 h, the PS2's Japan-time stamp).
++            std::unordered_map<std::string, int64_t> readFolderIndex(const fs::path &dir)
++            {
++                std::unordered_map<std::string, int64_t> out;
++                std::ifstream in(dir / "_pcsx2_index");
++                if (!in)
++                    return out;
++                std::string line;
++                std::string current;
++                while (std::getline(in, line))
++                {
++                    if (!line.empty() && line.back() == '\r')
++                        line.pop_back();
++                    if (line.empty())
++                        continue;
++                    if (line[0] != ' ')
++                    {
++                        // Keys are the card's 32-byte name field: padded with NULs (seen on LuciDin's card).
++                        std::string key = line;
++                        if (!key.empty() && key.back() == ':')
++                            key.pop_back();
++                        while (!key.empty() && (key.back() == ' ' || key.back() == '\0'))
++                            key.pop_back();
++                        if (key.size() >= 2u && key.front() == '\'' && key.back() == '\'')
++                        {
++                            const std::string inner = key.substr(1, key.size() - 2u);
++                            key.clear();
++                            for (size_t i = 0; i < inner.size(); ++i)
++                            {
++                                key.push_back(inner[i]);
++                                if (inner[i] == '\'' && i + 1u < inner.size() && inner[i + 1u] == '\'')
++                                    ++i;
++                            }
++                        }
++                        const size_t nul = key.find('\0');
++                        if (nul != std::string::npos)
++                            key.resize(nul);
++                        while (!key.empty() && key.back() == ' ')
++                            key.pop_back();
++                        current = key;
++                    }
++                    else
++                    {
++                        const size_t p = line.find("timeModified:");
++                        if (p != std::string::npos && !current.empty())
++                            out[current] = std::strtoll(line.c_str() + p + 13u, nullptr, 10);
++                    }
++                }
++                return out;
++            }
++
++            CardStamp folderStamp(const std::unordered_map<std::string, int64_t> &index, const std::string &key,
++                                  const fs::path &hostPath)
++            {
++                const auto it = index.find(key);
++                if (it != index.end())
++                    return stampFromUtcSeconds(it->second);
++                // No index entry: the host time read in Japan time (UTC+9), as PCSX2's index relates them
++                // (Unconfirmed for cards PCSX2 did not write itself).
++                std::error_code ec;
++                const fs::file_time_type ft = fs::last_write_time(hostPath, ec);
++                if (ec)
++                    return {};
++                const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
++                    ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
++                return stampFromUtcSeconds(static_cast<int64_t>(std::chrono::system_clock::to_time_t(sys)) + 9 * 3600);
++            }
++
++            bool copyFolder(const fs::path &src, const fs::path &dst, int depth, ImportResult &res, std::string &error)
++            {
++                if (depth > 8)
++                {
++                    error = "directories nested too deep";
++                    return false;
++                }
++                const auto index = readFolderIndex(src);
++                std::error_code ec;
++                std::vector<fs::directory_entry> entries;
++                for (const auto &entry : fs::directory_iterator(src, ec))
++                    entries.push_back(entry);
++                if (ec)
++                {
++                    error = "cannot list " + src.string();
++                    return false;
++                }
++                for (const auto &entry : entries)
++                {
++                    const std::string name = entry.path().filename().string();
++                    if (name.rfind("_pcsx2_", 0) == 0)
++                        continue;
++                    if (!safeHostName(name))
++                    {
++                        std::cerr << "[MC-import]   skipped '" << name << "' (not a card entry name)" << std::endl;
++                        ++res.skipped;
++                        continue;
++                    }
++                    const fs::path target = dst / name;
++                    if (entry.is_directory(ec))
++                    {
++                        fs::create_directories(target, ec);
++                        if (ec)
++                        {
++                            error = "cannot create " + target.string();
++                            return false;
++                        }
++                        ++res.dirs;
++                        if (depth == 0)
++                            res.saves.push_back(name);
++                        if (!copyFolder(entry.path(), target, depth + 1, res, error))
++                            return false;
++                        res.stamps.push_back({target, folderStamp(readFolderIndex(entry.path()), "$ROOT", entry.path())});
++                    }
++                    else if (entry.is_regular_file(ec))
++                    {
++                        fs::copy_file(entry.path(), target, fs::copy_options::overwrite_existing, ec);
++                        if (ec)
++                        {
++                            error = "cannot copy " + entry.path().string();
++                            return false;
++                        }
++                        ++res.files;
++                        res.bytes += entry.file_size(ec);
++                        res.stamps.push_back({target, folderStamp(index, name, entry.path())});
++                    }
++                    else
++                    {
++                        ++res.skipped;
++                    }
++                }
++                return true;
++            }
++
++            void runImport(int32_t port, const fs::path &source, const fs::path &target, bool &active)
++            {
++                std::error_code ec;
++                const fs::path src = fs::absolute(source, ec).lexically_normal();
++                std::cerr << "[MC-import] port " << port << " (card " << (port + 1) << "): " << src.string()
++                          << " -> " << target.string() << std::endl;
++                const bool isDir = fs::is_directory(src, ec);
++                const bool isFile = !isDir && fs::is_regular_file(src, ec);
++                if (!isDir && !isFile)
++                {
++                    std::cerr << "[MC-import] ERROR: card not found; port " << port
++                              << " keeps the as-shipped folder" << std::endl;
++                    active = false;
++                    return;
++                }
++                if (pathWithin(target, src) || pathWithin(src, target))
++                {
++                    std::cerr << "[MC-import] ERROR: the card and the import folder overlap; port " << port
++                              << " keeps the as-shipped folder" << std::endl;
++                    active = false;
++                    return;
++                }
++                if (isDir && !fs::is_regular_file(src / "_pcsx2_superblock", ec))
++                {
++                    std::cerr << "[MC-import] ERROR: folder has no _pcsx2_superblock (not a PCSX2 folder card); port "
++                              << port << " keeps the as-shipped folder" << std::endl;
++                    active = false;
++                    return;
++                }
++
++                fs::remove_all(target, ec);
++                fs::create_directories(target, ec);
++                ImportResult res;
++                std::string error;
++                const bool ok = isDir ? copyFolder(src, target, 0, res, error) : importImage(src, target, res, error);
++                if (!ok)
++                {
++                    std::cerr << "[MC-import] ERROR: " << error << "; port " << port
++                              << " gets an empty card instead" << std::endl;
++                    fs::remove_all(target, ec);
++                    fs::create_directories(target, ec);
++                    return;
++                }
++                for (const PendingStamp &p : res.stamps)
++                    applyStamp(p);
++
++                std::cerr << "[MC-import] " << (isDir ? "folder card" : "card image") << ": " << res.dirs
++                          << " folders, " << res.files << " files, " << res.bytes << " bytes, " << res.skipped
++                          << " skipped";
++                if (res.ecc)
++                    std::cerr << "; ECC checked on " << res.eccPages << " pages, " << res.eccBad << " bad chunks";
++                std::cerr << std::endl;
++                for (const std::string &save : res.saves)
++                    std::cerr << "[MC-import]   " << save << std::endl;
++            }
++
++            struct PortImport
++            {
++                std::once_flag once;
++                bool active = false;
++                fs::path root;
++            };
++
++            std::array<PortImport, 2> g_portImport;
++
++            bool importedRoot(int32_t port, fs::path &out)
++            {
++                if (port < 0 || port > 1)
++                    return false;
++                PortImport &pi = g_portImport[static_cast<size_t>(port)];
++                std::call_once(pi.once, [&]()
++                               {
++                    const char *env = std::getenv(port == 0 ? "PS2X_MC0_IMPORT" : "PS2X_MC1_IMPORT");
++                    if (env == nullptr || env[0] == '\0')
++                        return;
++                    const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
++                    fs::path base = paths.elfDirectory;
++                    if (base.empty())
++                    {
++                        std::error_code ec;
++                        base = fs::current_path(ec);
++                    }
++                    pi.root = (base / ("mc" + std::to_string(port) + "_import")).lexically_normal();
++                    pi.active = true;
++                    runImport(port, fs::path(env), pi.root, pi.active); });
++                if (!pi.active)
++                    return false;
++                out = pi.root;
++                return true;
++            }
++        }
++
+         std::filesystem::path getMcRootPath(int32_t port)
+         {
++            {
++                std::filesystem::path imported;
++                if (er099::importedRoot(port, imported))
++                {
++                    return imported;
++                }
++            }
++
+             const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
+             std::filesystem::path root = paths.mcRoot;
+             if (root.empty())

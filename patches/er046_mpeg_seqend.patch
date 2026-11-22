@@ -1,0 +1,180 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+@@ -493,6 +493,11 @@
+             uint32_t imageBufferAddr = 0u;
+             bool sawInput = false;
+             bool sawSequenceEnd = false;
++            // ER-046 local: the video data fed so far ends with a sequence_end_code (00 00 01 B7) and
++            // nothing after it; any later video data clears it. videoEsTail keeps the last 3 bytes fed so
++            // a code split across two PES payloads is still seen.
++            bool videoEndedAtSequenceEnd = false;
++            std::vector<uint8_t> videoEsTail;
+             bool streamEnded = false;
+             bool decoderFailed = false;
+             uint64_t cdStreamGeneration = 0u;
+@@ -889,6 +894,37 @@
+             return false;
+         }
+ 
++        // ER-046 local: true when the last start code in tail+data is a sequence_end_code and only zero
++        // stuffing follows it. Updates the 3-byte tail.
++        bool videoDataEndsWithSequenceEnd(MpegPlaybackState &playback, const uint8_t *data, size_t size)
++        {
++            std::vector<uint8_t> scan(playback.videoEsTail);
++            scan.insert(scan.end(), data, data + size);
++            const size_t keep = std::min<size_t>(3u, scan.size());
++            playback.videoEsTail.assign(scan.end() - static_cast<std::ptrdiff_t>(keep), scan.end());
++
++            size_t lastStart = kStartCodeNotFound;
++            for (size_t i = 0; i + 3u < scan.size(); ++i)
++            {
++                if (scan[i] == 0x00u && scan[i + 1u] == 0x00u && scan[i + 2u] == 0x01u)
++                {
++                    lastStart = i;
++                }
++            }
++            if (lastStart == kStartCodeNotFound || scan[lastStart + 3u] != kMpegSequenceEnd)
++            {
++                return false;
++            }
++            for (size_t i = lastStart + 4u; i < scan.size(); ++i)
++            {
++                if (scan[i] != 0x00u)
++                {
++                    return false;
++                }
++            }
++            return true;
++        }
++
+         size_t findMpegSequenceHeader(const uint8_t *data, size_t size)
+         {
+             if (!data || size < 8u)
+@@ -1006,7 +1042,8 @@
+ 
+         void flushDecoderIfEnded(MpegPlaybackState &playback)
+         {
+-            if (playback.streamEnded && playback.decoder)
++            // ER-046 local: also drain when the video stream ended with its sequence_end_code.
++            if ((playback.streamEnded || playback.videoEndedAtSequenceEnd) && playback.decoder)
+             {
+                 playback.decoder->flush(playback.decodedFrames);
+             }
+@@ -1038,6 +1075,7 @@
+             }
+ 
+             playback.sawInput = true;
++            playback.videoEndedAtSequenceEnd = videoDataEndsWithSequenceEnd(playback, data, size); // ER-046 local
+             updateMpegPictureTiming(playback, data, size);
+             if (playback.waitingForVideoSequenceHeader)
+             {
+@@ -2086,6 +2124,8 @@
+         std::vector<uint32_t> completedMpegIds;
+         size_t consumed = 0u;
+         size_t decodedBefore = 0u;
++        bool videoEndedBefore = false; // ER-046 local
++        bool videoEndedAfter = false;  // ER-046 local
+         size_t decodedCount = 0u;
+         uint32_t traceIdx = 0u;
+         bool eofChanged = false;
+@@ -2094,6 +2134,7 @@
+             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+             decodedBefore = playback.decodedFrames.size();
++            videoEndedBefore = playback.videoEndedAtSequenceEnd; // ER-046 local
+             backpressured = mpegDemuxBackpressured(playback);
+             if (!backpressured)
+             {
+@@ -2101,6 +2142,7 @@
+                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
+             }
+             decodedCount = playback.decodedFrames.size();
++            videoEndedAfter = playback.videoEndedAtSequenceEnd; // ER-046 local
+             traceIdx = g_mpeg_stub_state.demuxPssTraceCount++;
+         }
+ 
+@@ -2116,7 +2158,8 @@
+             return;
+         }
+         const bool currentStreamCompleted = std::find(completedMpegIds.begin(), completedMpegIds.end(), mpegAddr) != completedMpegIds.end();
+-        if (decodedCount != decodedBefore || eofChanged || currentStreamCompleted)
++        if (decodedCount != decodedBefore || eofChanged || currentStreamCompleted ||
++            (videoEndedAfter && !videoEndedBefore)) // ER-046 local
+         {
+             runtime->eeScheduler().completeExternalWait(kMpegPictureWaitType, mpegAddr, KE_OK);
+         }
+@@ -2169,6 +2212,8 @@
+         std::vector<uint32_t> completedMpegIds;
+         size_t consumed = 0u;
+         size_t decodedBefore = 0u;
++        bool videoEndedBefore = false; // ER-046 local
++        bool videoEndedAfter = false;  // ER-046 local
+         size_t decodedCount = 0u;
+         uint32_t traceIdx = 0u;
+         bool eofChanged = false;
+@@ -2177,6 +2222,7 @@
+             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+             decodedBefore = playback.decodedFrames.size();
++            videoEndedBefore = playback.videoEndedAtSequenceEnd; // ER-046 local
+             backpressured = mpegDemuxBackpressured(playback);
+             if (!backpressured)
+             {
+@@ -2192,6 +2238,7 @@
+                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
+             }
+             decodedCount = playback.decodedFrames.size();
++            videoEndedAfter = playback.videoEndedAtSequenceEnd; // ER-046 local
+             traceIdx = g_mpeg_stub_state.demuxRingTraceCount++;
+         }
+ 
+@@ -2209,7 +2256,8 @@
+             return;
+         }
+         const bool currentStreamCompleted = std::find(completedMpegIds.begin(), completedMpegIds.end(), mpegAddr) != completedMpegIds.end();
+-        if (decodedCount != decodedBefore || eofChanged || currentStreamCompleted)
++        if (decodedCount != decodedBefore || eofChanged || currentStreamCompleted ||
++            (videoEndedAfter && !videoEndedBefore)) // ER-046 local
+         {
+             runtime->eeScheduler().completeExternalWait(kMpegPictureWaitType, mpegAddr, KE_OK);
+         }
+@@ -2294,9 +2342,15 @@
+         {
+             std::unique_lock<std::mutex> lock(g_mpeg_stub_mutex);
+             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
++            // ER-046 local: with no sceCdSt stream, a video stream that ended with its sequence_end_code
++            // has no more pictures to come (the game may never feed the PSS program end code).
++            const bool videoEndedNoCdStream = playback.videoEndedAtSequenceEnd &&
++                                              g_mpeg_stub_state.cdStreamGeneration == 0u &&
++                                              playback.cdStreamGeneration == 0u;
+             if (playback.decodedFrames.empty() &&
+                 !g_mpeg_stub_state.currentCdStreamEofSeen &&
+                 !playback.streamEnded &&
++                !videoEndedNoCdStream &&
+                 !playback.decoderFailed)
+             {
+                 if (g_mpeg_stub_state.getPictureWaitTraceCount < 32u)
+@@ -2537,9 +2591,12 @@
+         const bool producerEnded =
+             (g_mpeg_stub_state.currentCdStreamEofSeen &&
+              playback.cdStreamGeneration == g_mpeg_stub_state.cdStreamGeneration) ||
+-            (noCdStream && playback.streamEnded);
++            (noCdStream && playback.streamEnded) ||
++            (noCdStream && playback.videoEndedAtSequenceEnd); // ER-046 local
+         const bool ended = producerEnded &&
+-                           (playback.streamEnded || (playback.decoderFailed && playback.sawInput));
++                           (playback.streamEnded ||
++                            (noCdStream && playback.videoEndedAtSequenceEnd) || // ER-046 local
++                            (playback.decoderFailed && playback.sawInput));
+         const uint64_t presentationEnd = playback.presentationEndTickQ32;
+         const uint64_t currentTickQ32 = runtime != nullptr
+                                             ? (runtime->eeScheduler().currentVSyncTick() << 32u)
+@@ -2590,6 +2647,7 @@
+                 resetState.streamEnded = true;
+                 resetState.cdStreamGeneration = playback.cdStreamGeneration;
+             }
++            resetState.videoEndedAtSequenceEnd = playback.videoEndedAtSequenceEnd; // ER-046 local
+             playback = std::move(resetState);
+         }
+         uint8_t *base = getMemPtr(rdram, param_1);
