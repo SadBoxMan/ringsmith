@@ -1392,6 +1392,13 @@ too slow to play now. Logs `C:\rs\recomp\er036_r1_stdout.txt` / `_stderr.txt` / 
 Which fix mended the attack animations was not isolated (no A/B run). `sqrt.s` is the likelier reading (59 sites in
 44 game functions, all fed the wrong operand, against `cvt.w.s`'s off-by-one on fractions): **Unconfirmed**.
 
+**Update (ER-037, Mon 23 Nov 2026): settled the other way.** A blind A/B with a diagnostic build that can undo either
+fix at run time (four runs, labels shuffled, LuciDin drove the Waterfall Cavern save): `sqrt.s` bug back = normal,
+`cvt.w.s` bug back = broken, both back = broken, neither = normal. **The `cvt.w.s` fix mended the attack animations.**
+Details: `docs/recomp_opcodes.md` 7.4. The same harness (7.2) also checked both rules against PCSX2: `cvt.w.s`
+34 / 34 bit-identical with PCSX2's interpreter and recompiler; `sqrt.s` right for every ordinary operand, with edge
+differences (exponent-255 operands, -0, the last bit) listed there as N4 / F8.
+
 ### 18.3 Files (outside git)
 
 | File | What |
@@ -1402,11 +1409,13 @@ Which fix mended the attack animations was not isolated (no A/B run). `sqrt.s` i
 
 ### 18.4 Not verified / Unconfirmed
 
-- The `cvt.w.s` and `sqrt.s` rules against hardware (PCSX2's interpreter is the reference used; ER-037).
+- The `cvt.w.s` and `sqrt.s` rules against hardware (PCSX2's interpreter is the reference used; ER-037 compared
+  both with PCSX2 by measurement, `docs/recomp_opcodes.md` 7.2; hardware itself still not).
 - The unaligned counter covered the boot and about a minute of gameplay in one area; the cutscene after NEWGAME,
   combat and other areas were not run with it, so "the game never issues an unaligned 128-bit access" is
   **Unconfirmed** beyond that run.
-- Which fix changed the attack animations (18.2); no frame-by-frame comparison with PCSX2.
+- Which fix changed the attack animations (18.2): **answered by ER-037** (`cvt.w.s`); still no frame-by-frame
+  comparison with PCSX2.
 - Speed by LuciDin's eye only (no busy-time measurement; the change adds one test and branch at 878 sites, which is
   not expected to be visible).
 - `ps2x_tests` not run.
