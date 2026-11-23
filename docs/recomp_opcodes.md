@@ -11,6 +11,14 @@ reading, and almost all of it sits in libmpeg / libc code that the current HLE c
 
 No game code is in this file or in git: opcode names, counts and addresses only.
 
+**Status (Mon 23 Nov 2026, after ER-036):** F1, F2 and F4 are fixed by the local patch
+`patches/er036_opcode_fixes.patch` (ER-036; `tools/recomp/ER-036_opcode_fixes.md`, `docs/recomp_spike.md` section 18);
+F3 by ER-103's `patches/er103_libvu0_vf0.patch`. The generated code now has `FPU_SQRT_S(ctx->f[ft])` at all 59 `sqrt.s`
+sites, `cvt.w.s` truncates toward zero and saturates (PCSX2's interpreter rule, read from its source), and the 128-bit
+loads and stores mask the address to 16 bytes. ER-036's run (boot to gameplay from a save, about 150 s) saw **no
+unaligned 128-bit access**, and LuciDin saw the attack animations, broken before, play normally. F5-F12 are open
+(ER-037 / ER-038 / ER-039 / ER-040).
+
 ## 1. Method and how to rerun
 
 ```
@@ -45,10 +53,10 @@ Status words: **OK** = right by reading the translator and macros for the values
 
 | # | Finding | Sites in the game | Evidence | Severity |
 |---|---|---|---|---|
-| F1 | **`sqrt.s` takes the root of `$f0`, not of its operand.** The R5900 encodes `sqrt.s fd, ft` with fs = 0; the translator reads fs. All 59 sites have fs = 0 and ft != fd; the generated code has `FPU_SQRT_S(ctx->f[0])` 59 times | 59 sites, 44 functions, all game code, none stubbed | `fpu_translator.cpp:60-61`; issue text of PR #277 / #382 (open), #218 (closed, not merged) | **bug, high** |
-| F2 | **`cvt.w.s` rounds to nearest instead of truncating**, and out-of-range values are host UB (MSVC gives 0x80000000 for both signs). `(int)f` in the game's C comes out one too high for about half of all fractional values | 423 sites, 241 functions (412 / 237 game); 4 sites in stubs | `ps2_runtime_macros.h:856` `FPU_CVT_W_S = (int32_t)nearbyintf(a)`; PR #215, #316, #383 (open) | **bug, high** |
+| F1 | **`sqrt.s` takes the root of `$f0`, not of its operand.** The R5900 encodes `sqrt.s fd, ft` with fs = 0; the translator reads fs. All 59 sites have fs = 0 and ft != fd; the generated code has `FPU_SQRT_S(ctx->f[0])` 59 times | 59 sites, 44 functions, all game code, none stubbed | `fpu_translator.cpp:60-61`; issue text of PR #277 / #382 (open), #218 (closed, not merged) | **bug, high; FIXED by ER-036** (now f12 x52, f20 x6, f2 x1) |
+| F2 | **`cvt.w.s` rounds to nearest instead of truncating**, and out-of-range values are host UB (MSVC gives 0x80000000 for both signs). `(int)f` in the game's C comes out one too high for about half of all fractional values | 423 sites, 241 functions (412 / 237 game); 4 sites in stubs | `ps2_runtime_macros.h:856` `FPU_CVT_W_S = (int32_t)nearbyintf(a)`; PR #215, #316, #383 (open) | **bug, high; FIXED by ER-036** (truncate; exponent > 157 saturates by sign, PCSX2 `CVT_W`) |
 | F3 | **vf0 is (0, 0, 0, 0) in every thread started by `StartThread`.** The `R5900Context` constructor memsets and does not pin vf0; only the main context (`PS2Runtime()`) and contexts returning from a VU0 microprogram set it. Any VU0 macro code that reads vf0.w (the constant 1.0) on such a thread gets 0 | 76 reads of vf0.w in 29 functions (56 / 14 game); 57 sites in 15 functions outside stubs (e.g. 24 `vdiv Q, vf0w, ...` reciprocals, 18 `vmaddw ..., vf0w` matrix products) | `EeScheduler.cpp:492` `target->context = R5900Context{}`; `ps2_runtime.h:147` (ctor); PR #187, #320 (open). Whether those functions run on a non-main thread: **Unconfirmed** | **suspect, high** if game code runs in a created thread |
-| F4 | **`lq` / `sq` / `lqc2` / `sqc2` do not drop the low 4 address bits.** The fast path reads or writes 16 bytes at the unaligned address; the slow path (`PS2Memory::read128` / `write128`) throws. The EE forces 16-byte alignment | 213 `lq`, 195 `sq`, 369 `lqc2`, 249 `sqc2`; outside stubs 161 / 147 / 318 / 230 | `ps2_runtime_macros.h:454` (`Ps2FastRead128`), `ps2_memory.cpp:833`; PR #400 (open). Whether the game ever issues an unaligned address: **not known** (needs a runtime counter) | **suspect** |
+| F4 | **`lq` / `sq` / `lqc2` / `sqc2` do not drop the low 4 address bits.** The fast path reads or writes 16 bytes at the unaligned address; the slow path (`PS2Memory::read128` / `write128`) throws. The EE forces 16-byte alignment | 213 `lq`, 195 `sq`, 369 `lqc2`, 249 `sqc2`; outside stubs 161 / 147 / 318 / 230 | `ps2_runtime_macros.h:454` (`Ps2FastRead128`), `ps2_memory.cpp:833`; PR #400 (open). Whether the game ever issues an unaligned address: **not known** (needs a runtime counter) | **suspect; FIXED by ER-036** (masked; 0 unaligned accesses seen in ER-036's run) |
 | F5 | **VU0 FDIV unit**: `vdiv` gives 0 for a zero divisor (hardware: +-max), no exponent-0 flush; `vsqrt` gives 0 for a negative radicand (hardware: sqrt of the magnitude); `vrsqrt` ignores fs (this game's one site uses fs = vf0.w, so it only differs for ft <= 0) | `vdiv` 29 (24 game), `vsqrt` 1, `vrsqrt` 1 | `vu_translation_helpers.cpp:71-93`; PR #198, #317 (open) | **suspect** (edge values) |
 | F6 | **`vftoi0` / `vftoi4` positive overflow gives 0x80000000** (`_mm_cvttps_epi32`); hardware saturates by sign | 49 sites (43 game) | `vu_translation_helpers.cpp:750`; PR #318, #383 (open) | **suspect** (large values) |
 | F7 | **FPU compares and VU `vmax` / `vmini` use host IEEE rules**: an exponent-255 operand (a number on the PS2, NaN on the host, e.g. a `div.s` by zero result) makes `c.lt.s` / `c.le.s` / `c.eq.s` false and `_mm_max_ps` pick the second operand; two different exponent-0 patterns compare unequal on the host but are both zero on the PS2 | `c.lt.s` 1,279, `c.le.s` 189, `c.eq.s` 114, `vmaxx` 19, `vminix` 1 (stub) | `ps2_runtime_macros.h:860-872`, `vu_translation_helpers.cpp:258`; PR #321 (open) | **suspect** (rare inputs) |
@@ -112,8 +120,8 @@ calls; see section 6).
 | Opcode | Sites | Funcs | Game | SDK | In HLE stubs | Status |
 |---|---|---|---|---|---|---|
 | `mult` / `multu` (3-operand) | 521 | 252 | 398 / 209 | 123 / 43 | 46 / 18 | OK |
-| `lq` | 213 | 63 | 108 / 25 | 105 / 38 | 52 / 16 | **suspect** (F4) |
-| `sq` | 195 | 72 | 110 / 27 | 85 / 45 | 48 / 18 | **suspect** (F4) |
+| `lq` | 213 | 63 | 108 / 25 | 105 / 38 | 52 / 16 | fixed (F4, ER-036) |
+| `sq` | 195 | 72 | 110 / 27 | 85 / 45 | 48 / 18 | fixed (F4, ER-036) |
 | `mtsab` | 32 | 16 | 0 / 0 | 32 / 16 | 0 / 0 | OK (libmpeg; `rs ^ imm` & 15, imm 0) |
 | `sllv` | 88 | 38 | 24 / 23 | 64 / 15 | 10 / 1 | OK |
 | `srlv` | 55 | 14 | 0 / 0 | 55 / 14 | 9 / 1 | OK |
@@ -128,8 +136,8 @@ Not used: `mfsa`, `mtsa`, `mtsah`, `dsrav`, `pmfhl`, `pmthl`, and every MMI op n
 | Opcode | Sites | Funcs | Game | SDK | In HLE stubs | Status |
 |---|---|---|---|---|---|---|
 | `vnop` | 496 | 36 | 483 / 33 | 13 / 3 | 13 / 3 | OK |
-| `lqc2` | 369 | 86 | 304 / 56 | 65 / 30 | 51 / 20 | **suspect** (F4) |
-| `sqc2` | 249 | 79 | 188 / 52 | 61 / 27 | 19 / 16 | **suspect** (F4) |
+| `lqc2` | 369 | 86 | 304 / 56 | 65 / 30 | 51 / 20 | fixed (F4, ER-036) |
+| `sqc2` | 249 | 79 | 188 / 52 | 61 / 27 | 19 / 16 | fixed (F4, ER-036) |
 | `vmulax` | 172 | 41 | 161 / 30 | 11 / 11 | 11 / 11 | OK (F8) |
 | `vmadday` | 170 | 39 | 161 / 30 | 9 / 9 | 9 / 9 | OK (F8) |
 | `vmaddaz` | 148 | 37 | 140 / 29 | 8 / 8 | 8 / 8 | OK (F8) |
@@ -197,14 +205,14 @@ checked here). Three more units hold 6 words rabbitizer cannot decode, all in th
 | `div.s` | 773 | 411 | 754 / 404 | 19 / 7 | 3 / 2 | OK for x/0 and range (F8) |
 | `bc1f` | 642 | 314 | 626 / 302 | 16 / 12 | 5 / 5 | OK (FCR31 bit 23) |
 | `bc1t` | 437 | 228 | 437 / 228 | 0 / 0 | 0 / 0 | OK |
-| `cvt.w.s` | 423 | 241 | 412 / 237 | 11 / 4 | 4 / 3 | **bug** (F2) |
+| `cvt.w.s` | 423 | 241 | 412 / 237 | 11 / 4 | 4 / 3 | fixed (F2, ER-036) |
 | `mfc1` | 380 | 238 | 339 / 212 | 41 / 26 | 18 / 11 | OK (sign-extends) |
 | `neg.s` | 336 | 192 | 310 / 184 | 26 / 8 | 13 / 3 | OK |
 | `bc1fl` | 310 | 176 | 308 / 174 | 2 / 2 | 0 / 0 | OK (likely form nullifies the slot) |
 | `c.le.s` | 189 | 113 | 187 / 112 | 2 / 1 | 0 / 0 | **suspect** (F7) |
 | `bc1tl` | 167 | 106 | 166 / 105 | 1 / 1 | 1 / 1 | OK |
 | `c.eq.s` | 114 | 87 | 107 / 83 | 7 / 4 | 3 / 2 | **suspect** (F7) |
-| `sqrt.s` | 59 | 44 | 59 / 44 | 0 / 0 | 0 / 0 | **bug** (F1) |
+| `sqrt.s` | 59 | 44 | 59 / 44 | 0 / 0 | 0 / 0 | fixed (F1, ER-036) |
 
 Not used: `abs.s`, `rsqrt.s`, `adda.s` / `suba.s` / `mula.s` / `madd.s` / `msub.s` / `madda.s` / `msuba.s`,
 `max.s` / `min.s`, `cfc1` / `ctc1` (so the FPU flags in FCR31, which PS2Recomp does not update, #164, are never read
@@ -293,7 +301,7 @@ compare registers" over PINE is not possible as ER-018 used it. Two workable for
 
 ## 5. Follow-ups (ranked, for the dispatcher)
 
-1. **Fix the confirmed bugs in the local patch** (F1 `sqrt.s` from ft, F2 `cvt.w.s` truncate and saturate, F3 pin
+1. **DONE (F1, F2, F4 by ER-036, Mon 23 Nov 2026; F3 by ER-103).** **Fix the confirmed bugs in the local patch** (F1 `sqrt.s` from ft, F2 `cvt.w.s` truncate and saturate, F3 pin
    vf0 in the `R5900Context` constructor so `StartThread` gets it too, F4 16-byte mask on all four 128-bit paths;
    upstream PRs #382 / #316 / #320 / #400 as the reference, written in our own words), regenerate the C++ (F1 is a
    translator change) and rebuild; add the unaligned-access counter run. Files: the PS2Recomp tree and

@@ -1,0 +1,176 @@
+diff --git a/ps2xRecomp/src/lib/fpu_translator.cpp b/ps2xRecomp/src/lib/fpu_translator.cpp
+index 435db3a..d656062 100644
+--- a/ps2xRecomp/src/lib/fpu_translator.cpp
++++ b/ps2xRecomp/src/lib/fpu_translator.cpp
+@@ -58,7 +58,8 @@ namespace ps2recomp
+                                    "ctx->f[{}] = FPU_DIV_S(ctx->f[{}], ctx->f[{}]); }}",
+                                    ft, fd, fs, ft);
+             case COP1_S_SQRT:
+-                return fmt::format("ctx->f[{}] = FPU_SQRT_S(ctx->f[{}]);", fd, fs);
++                // The R5900 encodes SQRT.S fd, ft: the operand is in the ft field and fs is 0.
++                return fmt::format("ctx->f[{}] = FPU_SQRT_S(ctx->f[{}]);", fd, ft);
+             case COP1_S_ABS:
+                 return fmt::format("ctx->f[{}] = FPU_ABS_S(ctx->f[{}]);", fd, fs);
+             case COP1_S_MOV:
+diff --git a/ps2xRecomp/src/lib/instruction_translator.cpp b/ps2xRecomp/src/lib/instruction_translator.cpp
+index 7684097..d1aa1fa 100644
+--- a/ps2xRecomp/src/lib/instruction_translator.cpp
++++ b/ps2xRecomp/src/lib/instruction_translator.cpp
+@@ -139,6 +139,21 @@ namespace ps2recomp
+             return translateMemoryWrite(inst, effectiveMemoryHint, width, addr, val);
+         };
+ 
++        // LQ / SQ / LQC2 / SQC2: the EE drops the low 4 address bits. A resolved address that is aligned keeps
++        // its constant fast path; anything else goes through PS2_ADDR128, which masks (and counts) at run time.
++        MemoryAccessHint quadHint = effectiveMemoryHint;
++        if (quadHint.hasAddress && (quadHint.address & 15u) != 0u)
++            quadHint.hasAddress = false;
++        const std::string quadAddr = fmt::format("PS2_ADDR128(ADD32(GPR_U32(ctx, {}), {}))", inst.rs, inst.simmediate);
++        auto genRead128 = [&]()
++        {
++            return translateMemoryRead(inst, quadHint, 128, quadAddr);
++        };
++        auto genWrite128 = [&](const std::string &val)
++        {
++            return translateMemoryWrite(inst, quadHint, 128, quadAddr, val);
++        };
++
+         switch (inst.opcode)
+         {
+         case OPCODE_SPECIAL:
+@@ -196,9 +211,9 @@ namespace ps2recomp
+         case OPCODE_SW:
+             return genWrite(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("GPR_U32(ctx, {})", inst.rt)) + ";";
+         case OPCODE_LQ:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, {});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
++            return fmt::format("SET_GPR_VEC(ctx, {}, {});", inst.rt, genRead128());
+         case OPCODE_SQ:
+-            return genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("GPR_VEC(ctx, {})", inst.rt)) + ";";
++            return genWrite128(fmt::format("GPR_VEC(ctx, {})", inst.rt)) + ";";
+         case OPCODE_LD:
+             return fmt::format("SET_GPR_U64(ctx, {}, {});", inst.rt, genRead(64, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+         case OPCODE_SD:
+@@ -211,9 +226,9 @@ namespace ps2recomp
+                 inst.rt,
+                 genWrite(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), "bits"));
+         case OPCODE_LDC2:
+-            return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
++            return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, genRead128());
+         case OPCODE_SDC2:
+-            return genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("_mm_castps_si128(ctx->vu0_vf[{}])", inst.rt)) + ";";
++            return genWrite128(fmt::format("_mm_castps_si128(ctx->vu0_vf[{}])", inst.rt)) + ";";
+         case OPCODE_DADDI:
+             return fmt::format(
+                 "{{ int64_t src = (int64_t)GPR_S64(ctx, {}); "
+diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
+index 0485d50..3ff9fb8 100644
+--- a/ps2xRuntime/include/ps2_runtime_macros.h
++++ b/ps2xRuntime/include/ps2_runtime_macros.h
+@@ -4,6 +4,9 @@
+ #include <cmath>
+ #include <cstring>
+ #include <bit>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+ #elif defined(USE_SSE2NEON)
+@@ -311,6 +314,18 @@ inline float ps2_frsqrt(float a, float b)
+     return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
+ }
+ 
++// CVT.W.S: the EE always truncates toward zero (it has no rounding-mode choice for this conversion).
++// |x| < 2^31 (exponent field up to 157) converts by truncation; an exponent-0 pattern gives 0, as the host
++// truncation of a denormal does. Anything larger, exponent 255 included, saturates by sign to 0x7FFFFFFF or
++// 0x80000000 (the same rule as PCSX2's EE FPU interpreter, CVT_W in pcsx2/FPU.cpp).
++inline int32_t ps2_fcvt_w(float a)
++{
++    const uint32_t b = std::bit_cast<uint32_t>(a);
++    if ((b & PS2_FLOAT_EXP_MASK) <= 0x4E800000u)
++        return static_cast<int32_t>(a);
++    return (b & PS2_FLOAT_SIGN_MASK) ? INT32_MIN : INT32_MAX;
++}
++
+ enum class Ps2VecOp
+ {
+     Add,
+@@ -552,6 +567,69 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
+ #define FAST_WRITE64(addr, val) Ps2FastWrite64(rdram, (uint32_t)(addr), (uint64_t)(val))
+ #define FAST_WRITE128(addr, val) Ps2FastWrite128(rdram, (uint32_t)(addr), (val))
+ 
++// LQ / SQ / LQC2 / SQC2: the EE ignores the low 4 bits of a 128-bit access's address (the access is always
++// to the aligned quadword; it neither faults nor splits). The translator passes the address of these four
++// instructions through PS2_ADDR128.
++// Unaligned addresses are also counted per guest PC (ctx->pc holds the instruction's address). With
++// PS2X_LOG_UNALIGNED128=1 the 1st, 2nd, 4th, 8th, ... hit of each PC is printed with its address and the
++// total so far; without it they are only counted.
++struct Ps2Unaligned128Slot
++{
++    std::atomic<uint32_t> pc{0};
++    std::atomic<uint32_t> count{0};
++};
++
++#if defined(_MSC_VER)
++#define PS2_COLD_NOINLINE __declspec(noinline)
++#else
++#define PS2_COLD_NOINLINE __attribute__((noinline, cold))
++#endif
++
++PS2_COLD_NOINLINE inline void ps2NoteUnaligned128(uint32_t addr, uint32_t pc)
++{
++    static const bool log = []
++    {
++        const char *v = std::getenv("PS2X_LOG_UNALIGNED128");
++        return v != nullptr && v[0] != 0 && v[0] != '0';
++    }();
++    constexpr uint32_t kSlots = 1024u; // open addressing on the PC; PC 0 marks a free slot
++    static Ps2Unaligned128Slot slots[kSlots];
++    static std::atomic<uint64_t> total{0};
++    static std::atomic<uint32_t> overflow{0};
++
++    const uint64_t all = total.fetch_add(1, std::memory_order_relaxed) + 1;
++    uint32_t n = 0;
++    uint32_t i = (pc >> 2) & (kSlots - 1u);
++    for (uint32_t probe = 0; probe < kSlots; ++probe, i = (i + 1u) & (kSlots - 1u))
++    {
++        uint32_t cur = slots[i].pc.load(std::memory_order_relaxed);
++        if (cur == 0u && slots[i].pc.compare_exchange_strong(cur, pc, std::memory_order_relaxed))
++            cur = pc;
++        if (cur == pc)
++        {
++            n = slots[i].count.fetch_add(1, std::memory_order_relaxed) + 1;
++            break;
++        }
++    }
++    if (n == 0u)
++        n = overflow.fetch_add(1, std::memory_order_relaxed) + 1; // table full: counted together
++    if (log && (n & (n - 1u)) == 0u)
++    {
++        std::fprintf(stderr, "[unaligned128] pc=0x%08X addr=0x%08X hit=%u (pc), total=%llu\n",
++                     pc, addr, n, static_cast<unsigned long long>(all));
++        std::fflush(stderr);
++    }
++}
++
++static inline uint32_t ps2Addr128(const R5900Context *ctx, uint32_t addr)
++{
++    if (addr & 15u) [[unlikely]]
++        ps2NoteUnaligned128(addr, ctx->pc);
++    return addr & ~15u;
++}
++
++#define PS2_ADDR128(addr) ps2Addr128(ctx, (uint32_t)(addr))
++
+ #define READ8(addr) ([&]() -> uint8_t {                       \
+     uint32_t _addr = (uint32_t)(addr);                        \
+     return PS2Runtime::isSpecialAddress(_addr)                \
+@@ -853,7 +931,7 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
+ #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
+ #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
+ #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
+-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
++#define FPU_CVT_W_S(a) ps2_fcvt_w((float)(a))
+ #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
+ #define FPU_C_F_S(a, b) (0)
+ #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))

@@ -21,8 +21,10 @@ Each card's notes are in `tools/recomp/ER-*.md` and `docs/recomp_spike.md` (the 
 | 10 | `er103_libvu0_vf0.patch` | fix | ER-103 / ER-102: vf0 = (0, 0, 0, 1) in every CPU context (threads too), `sceVu0ClipScreen` / `ClipScreen3` / `ClipAll` handlers as the shipped code (spike 15; the other libvu0 fixes are in `make_configs.py`) | e563698 | 7a74024c |
 | 11 | `er030_zte_off.patch` | fix | ER-030: TEST.ZTE = 0 means no depth test and no Z write (the movie pictures draw) (spike 16) | after 6 | 7f04cab9 |
 | 12 | `er104_speed.patch` | speed-up (no result change; `PS2X_SPEEDUPS=0` = original code) | ER-104: VU1 commit pass skipped while nothing is due, XGKICK without the 64 KiB clear, exact inline `lroundf` in bilinear filtering, CMake option `PS2X_RUNTIME_OB2` (`/Ob2` for the runtime; ON in `tools/recomp/build_game.bat`) (spike 17) | after 11 | e887a7b5 |
+| 13 | `er036_opcode_fixes.patch` | fix | ER-036: `sqrt.s` reads ft (was `$f0`), `cvt.w.s` truncates toward zero and saturates (was round to nearest), `lq` / `sq` / `lqc2` / `sqc2` drop the low 4 address bits, with a counter of unaligned addresses per PC (`PS2X_LOG_UNALIGNED128=1` prints them); translator and runtime macros, so `ps2_recomp` is rebuilt and the C++ regenerated (spike 18) | e563698 | abba3179 |
 
-The fixes keep the as-shipped path where the runtime offers a choice; the run conveniences change only how a local
+Patch 13 (ER-036) changes the translator as well as the runtime: after applying it, rebuild `ps2_recomp` and
+regenerate the C++ (`tools/recomp/ER-036_opcode_fixes.md`). The fixes keep the as-shipped path where the runtime offers a choice; the run conveniences change only how a local
 run looks (window position, input, sound) and are optional. The speed-up (12) changes host time only; `PS2X_SPEEDUPS=0`
 runs the original code and `PS2X_SPEEDUPS=check` re-checks that nothing changes (spike 17.3).
 
@@ -34,7 +36,7 @@ CRLF checkout of e563698 (Git for Windows default `core.autocrlf=true`), in orde
 
 ```
 git -C C:\rs\recomp\PS2Recomp checkout e563698
-rem files with "index" lines (1, 2, 4, 8, 9, 10):
+rem files with "index" lines (1, 2, 4, 8, 9, 10, 13):
 git apply --ignore-whitespace <patch>
 rem the plain diffs (3, 5, 6, 7, 11, 12), MSYS2 GNU patch:
 patch -p1 --binary < <patch>

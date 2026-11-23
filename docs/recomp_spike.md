@@ -1345,3 +1345,68 @@ differently by path. Pre-existing, not changed; whether it changes any pixel is 
   pixel comparison.
 - PCSX2 was not run (60 FPS from LuciDin and the card brief).
 - `ps2x_tests` not run.
+
+## 18. ER-036: three EE opcode fixes (Mon 23 Nov 2026)
+
+Written by ER-036 (Opus 5.5, high), work Mon 23 Nov 2026 from 12:15 Eastern. Question: fix the three opcode bugs
+ER-020 found by reading (`docs/recomp_opcodes.md` F1, F2, F4; F3, vf0, was fixed by ER-103) and show the boot and
+gameplay are no worse. **Short answer: fixed in a thirteenth local patch, `patches/er036_opcode_fixes.patch`
+(translator and runtime macros; base e5636981); the C++ is regenerated (162 files change, all explained) and the game
+rebuilt. In run 1 the boot, title and gameplay from a save look as before and the speed is about the same; the
+attack animations, broken before, now play normally (LuciDin). No unaligned 128-bit access was seen.** Details of the
+change: `tools/recomp/ER-036_opcode_fixes.md`.
+
+### 18.1 The fixes
+
+| Finding | Before | After | Where |
+|---|---|---|---|
+| F1 `sqrt.s` (59 sites, 44 game functions) | root of `$f0` (the translator read the fs field, which the R5900 leaves 0) | root of ft: `FPU_SQRT_S(ctx->f[12])` at 52 sites, `f[20]` at 6, `f[2]` at 1 | `ps2xRecomp/src/lib/fpu_translator.cpp` |
+| F2 `cvt.w.s` (423 sites) | `(int32_t)nearbyintf(x)`: round to nearest; host UB out of range | `ps2_fcvt_w`: truncation for exponent field <= 157 (|x| < 2^31), else 0x7FFFFFFF / 0x80000000 by sign (exponent 255 included) | `ps2xRuntime/include/ps2_runtime_macros.h` |
+| F4 `lq` / `sq` / `lqc2` / `sqc2` | 16 bytes at the unaligned address (fast path); exception (slow path) | `PS2_ADDR128(addr)` = `addr & ~15` on all four, both paths; an unaligned address is counted per PC | translator `instruction_translator.cpp`, runtime macros |
+
+The `cvt.w.s` rule is PCSX2's EE FPU interpreter's (`CVT_W` in `pcsx2/FPU.cpp`, master at commit 6d05c7e, read
+through api.github.com on Mon 23 Nov 2026 with LuciDin's yes; GitHub's robots.txt points crawlers to the API). The
+same file's `SQRT_S` reads Ft and gives 0 for an exponent-0 operand and sqrt(|ft|) otherwise, as the runtime's
+`ps2_fsqrt` already did. Neither rule was checked against hardware (ER-037's harness).
+
+Checks: the generator was rebuilt from `game_build`'s sources (`game_build\out\recomp`; the clean `PS2Recomp` tree
+stays at e5636981) and run on ER-102's config: 3,609 functions, 3,370 recompiled, 239 stubs, 0 decode failures, 0
+unhandled instructions. 162 of 3,612 output files differ from ER-102's, and undoing the two translator changes
+textually leaves 0 differences (`normalize_check.py`), so the rebuilt generator is otherwise identical. 878 sites
+now pass through `PS2_ADDR128`; the 11 constant-address 128-bit sites are all aligned and keep their fast path.
+Host test (`work_er036\unit\cvt_test.cpp`, `/fp:precise`): `ps2_fcvt_w` equals an independent saturating-truncation
+reference on all 2^32 bit patterns; 201,326,592 patterns below 2^31 in magnitude change result against the old
+macro; `ps2Addr128` masks as expected. Game build `C:\rs\recomp\er036_build1.txt`: 0 errors (the header change
+recompiles every generated file).
+
+### 18.2 Run (Mon 23 Nov 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`, `PS2X_LOG_UNALIGNED128=1`; LuciDin's yes; LuciDin drove)
+
+| Run | Start | What | Result |
+|---|---|---|---|
+| 1 | 12:52:32, window closed by LuciDin at about 150 s | logos, movies, title, CONTINUE, a save, gameplay | LuciDin: logos, movies and title as before; speed about the same; **the attack animations are now normal rather than broken**. Gameplay draws with HUD (screenshot at 145 s: a cave, HP 865, MP 947). **0 unaligned 128-bit accesses** (no `[unaligned128]` line); no fault in the logs |
+
+LuciDin ruled out a longer counter run (cutscene, combat, walking) until the game runs at shipped speed: combat is
+too slow to play now. Logs `C:\rs\recomp\er036_r1_stdout.txt` / `_stderr.txt` / `_script.txt`, screenshots
+`C:\rs\recomp\shots\er036_r1_*`.
+
+Which fix mended the attack animations was not isolated (no A/B run). `sqrt.s` is the likelier reading (59 sites in
+44 game functions, all fed the wrong operand, against `cvt.w.s`'s off-by-one on fractions): **Unconfirmed**.
+
+### 18.3 Files (outside git)
+
+| File | What |
+|---|---|
+| `C:\rs\recomp\patches\er036_opcode_fixes.patch` | the change (copy in `patches/`, SHA-1 abba3179...) |
+| `C:\rs\recomp\work_er036\` | `pre\` (the three files before the patch), `build_recomp_er036.bat` and `build_recomp.txt` (the generator build), `cfg_split.toml`, `out_split\` (generated), `recomp_run.txt`, `changed_files.txt`, `normalize_check.py`, `unit\` (the host test), `applytest\`, `ps2EntryRunner_pre_er036.exe` (the exe before ER-036) |
+| `C:\rs\recomp\scripts\er036_run.ps1` | run script: `er099_run.ps1` plus `-Unaligned` |
+
+### 18.4 Not verified / Unconfirmed
+
+- The `cvt.w.s` and `sqrt.s` rules against hardware (PCSX2's interpreter is the reference used; ER-037).
+- The unaligned counter covered the boot and about a minute of gameplay in one area; the cutscene after NEWGAME,
+  combat and other areas were not run with it, so "the game never issues an unaligned 128-bit access" is
+  **Unconfirmed** beyond that run.
+- Which fix changed the attack animations (18.2); no frame-by-frame comparison with PCSX2.
+- Speed by LuciDin's eye only (no busy-time measurement; the change adds one test and branch at 878 sites, which is
+  not expected to be visible).
+- `ps2x_tests` not run.
