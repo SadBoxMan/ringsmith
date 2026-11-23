@@ -1,0 +1,363 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-23 11:03:57.470951400 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-23 11:03:57.520527100 -0500
+@@ -558,6 +558,13 @@
+     EnableFastReleaseMode(ps2_runtime)
+     EnableFastReleaseMode(ps2EntryRunner)
+ 
++    # ER-104 local (Ringsmith): PS2X_RUNTIME_OB2=ON inlines small helpers in the runtime library (RelWithDebInfo
++    # defaults to /Ob1); /fp:precise and every other flag stay as they are, so no result changes, only host time.
++    option(PS2X_RUNTIME_OB2 "Compile ps2_runtime with /Ob2 in RelWithDebInfo" OFF)
++    if(MSVC AND PS2X_RUNTIME_OB2)
++        target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/Ob2>)
++    endif()
++
+     if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
+         if(MSVC)
+             target_link_options(ps2EntryRunner PRIVATE
+diff -ruN a/ps2xRuntime/include/runtime/er104_speed.h b/ps2xRuntime/include/runtime/er104_speed.h
+--- a/ps2xRuntime/include/runtime/er104_speed.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/er104_speed.h	2026-11-23 11:03:57.522033700 -0500
+@@ -0,0 +1,36 @@
++#pragma once
++// ER-104 local (Ringsmith): switch for speed-ups that change no result, only host time:
++// the VU1 interpreter skips its per-cycle pipeline commit scan while no queued result is due,
++// XGKICK start keeps its 64 KiB packet buffer instead of clearing it, and bilinear texture
++// filtering rounds with an exact inline equivalent of lroundf (checked for all 2^32 floats).
++// PS2X_SPEEDUPS: unset = on, 1 = on, 0 = the original code paths, check = on, but every skipped
++// commit pass is still scanned and anything it would have committed is reported (as is an
++// XGKICK submitting bytes it did not write), to show the speed-ups lose nothing.
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace er104speed
++{
++inline int g_mode = []
++{
++    const char *v = std::getenv("PS2X_SPEEDUPS");
++    if (v == nullptr || v[0] == '\0')
++        return 1;
++    if (std::strcmp(v, "check") == 0)
++        return 2;
++    return v[0] == '0' ? 0 : 1;
++}();
++inline uint64_t g_checks = 0;
++inline uint64_t g_violations = 0;
++
++inline bool on() { return g_mode != 0; }
++inline bool checking() { return g_mode == 2; }
++inline void violation(const char *what)
++{
++    ++g_violations;
++    if (g_violations <= 10u || (g_violations & (g_violations - 1u)) == 0u)
++        std::fprintf(stderr, "[PS2X_SPEEDUPS check] %s (violation %llu)\n", what, static_cast<unsigned long long>(g_violations));
++}
++} // namespace er104speed
+diff -ruN a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h	2026-11-23 11:03:57.476956400 -0500
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h	2026-11-23 11:03:57.522033700 -0500
+@@ -217,6 +217,25 @@
+     std::array<PendingViWrite, kMaxPendingViWrites> m_viWritePipeline{};
+     std::array<PendingAccWrite, kMaxPendingAccWrites> m_accWritePipeline{};
+     XgkickPipeline m_xgkick{};
++    // ER-104 local: no queued pipeline result is due before this cycle (0 = unknown, scan).
++    uint64_t m_nextCommitCycle = 0;
++    void noteCommitCycle(uint64_t readyCycle)
++    {
++        if (readyCycle < m_nextCommitCycle)
++            m_nextCommitCycle = readyCycle;
++    }
++    bool anyPipelineDue() const
++    {
++        auto due = [this](const auto &queue)
++        {
++            for (const auto &entry : queue)
++                if (entry.valid && entry.readyCycle <= m_cycle)
++                    return true;
++            return false;
++        };
++        return due(m_flagPipeline) || due(m_efu) || due(m_storePipeline) || due(m_vfWritePipeline) ||
++               due(m_viWritePipeline) || due(m_accWritePipeline) || (m_fdiv.valid && m_fdiv.readyCycle <= m_cycle);
++    }
+     std::array<std::array<uint64_t, 4>, 32> m_vfReady{};
+     std::array<uint64_t, 16> m_viReady{};
+     std::array<uint64_t, 4> m_accReady{};
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-23 11:03:57.490534800 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-23 11:03:57.522033700 -0500
+@@ -6,6 +6,7 @@
+ #include "runtime/gs/ps2_gs_psmt8.h"
+ #include "runtime/gs/ps2_gs_memory.h"
+ #include "ps2_log.h"
++#include "runtime/er104_speed.h"
+ #include <atomic>
+ #include <algorithm>
+ #include <cmath>
+@@ -296,7 +297,16 @@
+     {
+         const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
+         const float bottom = static_cast<float>(c01) + (static_cast<float>(c11) - static_cast<float>(c01)) * fx;
+-        return clampU8(static_cast<int>(std::lround(top + (bottom - top) * fy)));
++        const float value = top + (bottom - top) * fy;
++        if (er104speed::on())
++        {
++            // ER-104 local: lroundf without the library call. For value >= 0 this is exactly lroundf
++            // (round half away from zero: the truncation and the fraction are exact in float); for
++            // value < 0 or NaN it gives a result <= 0, which clampU8 turns into 0, as it does lroundf's.
++            const int truncated = static_cast<int>(value);
++            return clampU8(truncated + ((value - static_cast<float>(truncated)) >= 0.5f ? 1 : 0));
++        }
++        return clampU8(static_cast<int>(std::lround(value)));
+     }
+ }
+ 
+diff -ruN a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-23 11:03:57.484470000 -0500
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-23 11:03:57.520527100 -0500
+@@ -3,6 +3,7 @@
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ps2_memory.h"
+ #include "ps2_vu1_detail.h"
++#include "runtime/er104_speed.h"
+ 
+ #include <algorithm>
+ #include <cfenv>
+@@ -74,6 +75,7 @@
+     m_viWritePipeline = {};
+     m_accWritePipeline = {};
+     m_xgkick = {};
++    m_nextCommitCycle = 0;
+     m_vfReady = {};
+     m_viReady = {};
+     m_accReady = {};
+@@ -533,6 +535,7 @@
+     entry->valid = true;
+     entry->issueCycle = m_cycle;
+     entry->readyCycle = m_cycle + kFmacLatency;
++    noteCommitCycle(entry->readyCycle);
+     entry->mac = mac;
+     entry->status = status;
+     entry->extraSticky = extraSticky;
+@@ -572,6 +575,7 @@
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
++            noteCommitCycle(entry.readyCycle);
+             entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
+             entry.writesSticky = true;
+             return;
+@@ -591,6 +595,7 @@
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
++            noteCommitCycle(entry.readyCycle);
+             entry.clip = m_workingClip;
+             entry.writesClip = true;
+             return;
+@@ -615,6 +620,7 @@
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
++            noteCommitCycle(entry.readyCycle);
+             entry.clip = m_workingClip;
+             entry.writesClip = true;
+             return;
+@@ -629,6 +635,7 @@
+     value = normalizeResult(value, ignoredFlags);
+     m_fdiv.valid = true;
+     m_fdiv.readyCycle = m_cycle + latency;
++    noteCommitCycle(m_fdiv.readyCycle);
+     m_fdiv.value = value;
+     m_fdiv.statusDi = statusDi & 0x30u;
+ }
+@@ -643,6 +650,7 @@
+         {
+             entry.valid = true;
+             entry.readyCycle = m_cycle + latency;
++            noteCommitCycle(entry.readyCycle);
+             entry.value = value;
+             // EFU throughput is one cycle shorter than result visibility.
+             m_efuResourceReady = m_cycle + (latency > 0u ? latency - 1u : 0u);
+@@ -660,6 +668,7 @@
+         {
+             store.valid = true;
+             store.readyCycle = m_cycle + 1u;
++            noteCommitCycle(store.readyCycle);
+             store.address = address;
+             store.laneMask = laneMask;
+             std::copy(words, words + 4, store.words.begin());
+@@ -681,6 +690,7 @@
+             write = {};
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
++            noteCommitCycle(write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.reg = reg;
+             write.laneMask = laneMask;
+@@ -707,6 +717,7 @@
+             write = {};
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
++            noteCommitCycle(write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.reg = reg;
+             write.value = value;
+@@ -728,6 +739,7 @@
+             write = {};
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
++            noteCommitCycle(write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.laneMask = laneMask;
+             std::copy(value, value + 4, write.value.begin());
+@@ -744,10 +756,27 @@
+ 
+ void VU1Interpreter::commitReadyPipelines()
+ {
++    // ER-104 local: nothing queued is due before m_nextCommitCycle (every queue insertion lowers it and
++    // each full pass below recomputes it), so the pass would change nothing; skip it.
++    if (er104speed::on() && m_cycle < m_nextCommitCycle)
++    {
++        if (!er104speed::checking())
++            return;
++        ++er104speed::g_checks;
++        if (anyPipelineDue())
++            er104speed::violation("VU1 commit pass skipped while an entry was due");
++        return;
++    }
++    uint64_t nextDue = ~0ull;
+     for (FlagPipelineEntry &entry : m_flagPipeline)
+     {
+-        if (!entry.valid || entry.readyCycle > m_cycle)
++        if (!entry.valid)
++            continue;
++        if (entry.readyCycle > m_cycle)
++        {
++            nextDue = std::min(nextDue, entry.readyCycle);
+             continue;
++        }
+ 
+         if (entry.writesMac)
+             m_state.mac = entry.mac;
+@@ -765,6 +794,8 @@
+         entry = {};
+     }
+ 
++    if (m_fdiv.valid && m_fdiv.readyCycle > m_cycle)
++        nextDue = std::min(nextDue, m_fdiv.readyCycle);
+     if (m_fdiv.valid && m_fdiv.readyCycle <= m_cycle)
+     {
+         m_state.q = m_fdiv.value;
+@@ -775,6 +806,8 @@
+ 
+     for (ScalarPipelineEntry &entry : m_efu)
+     {
++        if (entry.valid && entry.readyCycle > m_cycle)
++            nextDue = std::min(nextDue, entry.readyCycle);
+         if (entry.valid && entry.readyCycle <= m_cycle)
+         {
+             m_state.p = entry.value;
+@@ -784,8 +817,13 @@
+ 
+     for (PendingStore &store : m_storePipeline)
+     {
+-        if (!store.valid || store.readyCycle > m_cycle)
++        if (!store.valid)
++            continue;
++        if (store.readyCycle > m_cycle)
++        {
++            nextDue = std::min(nextDue, store.readyCycle);
+             continue;
++        }
+         if (m_activeVuData && store.address + 16u <= m_activeVuDataSize)
+         {
+             uint32_t oldWords[4]{};
+@@ -802,8 +840,13 @@
+ 
+     for (PendingVfWrite &write : m_vfWritePipeline)
+     {
+-        if (!write.valid || write.readyCycle > m_cycle)
++        if (!write.valid)
++            continue;
++        if (write.readyCycle > m_cycle)
++        {
++            nextDue = std::min(nextDue, write.readyCycle);
+             continue;
++        }
+         for (uint32_t component = 0; component < 4u; ++component)
+         {
+             if ((write.laneMask & laneForComponent(component)) != 0u &&
+@@ -817,8 +860,13 @@
+ 
+     for (PendingViWrite &write : m_viWritePipeline)
+     {
+-        if (!write.valid || write.readyCycle > m_cycle)
++        if (!write.valid)
++            continue;
++        if (write.readyCycle > m_cycle)
++        {
++            nextDue = std::min(nextDue, write.readyCycle);
+             continue;
++        }
+         if (m_viLatestWrite[write.reg] == write.sequence)
+             m_state.vi[write.reg] = static_cast<int16_t>(write.value);
+         write = {};
+@@ -826,8 +874,13 @@
+ 
+     for (PendingAccWrite &write : m_accWritePipeline)
+     {
+-        if (!write.valid || write.readyCycle > m_cycle)
++        if (!write.valid)
++            continue;
++        if (write.readyCycle > m_cycle)
++        {
++            nextDue = std::min(nextDue, write.readyCycle);
+             continue;
++        }
+         for (uint32_t component = 0; component < 4u; ++component)
+         {
+             if ((write.laneMask & laneForComponent(component)) != 0u &&
+@@ -838,6 +891,7 @@
+         }
+         write = {};
+     }
++    m_nextCommitCycle = nextDue;
+ }
+ 
+ void VU1Interpreter::progressXgkick()
+@@ -918,6 +972,8 @@
+ {
+     if (!m_xgkick.active)
+         return;
++    if (er104speed::checking() && m_xgkick.totalBytes > m_xgkick.copiedBytes)
++        er104speed::violation("XGKICK submits bytes this kick did not write");
+ 
+     if (m_activeMemory)
+         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
+@@ -932,7 +988,23 @@
+         return;
+ 
+     const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
+-    m_xgkick = {};
++    if (er104speed::on())
++    {
++        // ER-104 local: reset every field but keep the 64 KiB packet buffer; progressXgkick writes each
++        // byte of this kick's packet before it reads or submits it, so the old contents are never seen.
++        m_xgkick.sourceAddress = 0;
++        m_xgkick.totalBytes = 0;
++        m_xgkick.copiedBytes = 0;
++        m_xgkick.currentTagEnd = 0;
++        m_xgkick.cycleCredit = 0;
++        m_xgkick.issueCycle = 0;
++        m_xgkick.active = false;
++        m_xgkick.currentTagEop = false;
++    }
++    else
++    {
++        m_xgkick = {};
++    }
+     m_xgkick.active = true;
+     m_xgkick.sourceAddress = sourceAddress;
+     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.

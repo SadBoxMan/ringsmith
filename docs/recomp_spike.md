@@ -1186,3 +1186,162 @@ Screenshots `C:\rs\recomp\shots\er030_r*`, contact sheets `er030_r1_sheet.png` t
 - The cause of the run 3 freeze and of the shake (16.4).
 - The final build (no diagnostics) ran only in run 3; runs 5 and 6 used the same fix plus the state log.
 - `ps2x_tests` not run.
+
+## 17. ER-104: speed (Mon 23 Nov 2026)
+
+Written by ER-104 (Opus 5.5, high), work Mon 23 Nov 2026, 02:31 to 04:04 Eastern and from 11:03 (paused overnight at
+LuciDin's word). Question: where does the host time go once the 3D models draw, and what would 60 FPS (LuciDin's
+target, as on PCSX2: 16.7 ms of host time per game frame) need? **Short answer: in gameplay one host thread does all
+guest work, and it is busy: the VU1 interpreter takes about half of it and the CPU GS backend about 40%; recompiled EE
+code, the scheduler, the IOP interpreter and logging together take under 5%. A twelfth local patch with three
+speed-ups that change no result (proven) plus `/Ob2` for the runtime library brings a standing gameplay frame from 83
+to 65 ms of host work (about 1.28x); 60 FPS still needs about 4x more, from structural work on VU1 and GS (17.5).**
+Patch `patches/er104_speed.patch`, described in `tools/recomp/ER-104_speed_patch.md`.
+
+### 17.1 Method
+
+- **Threads.** The runtime runs every guest EE thread, the IOP interpreter (`advanceIopEeCycles`), VIF1, the VU1
+  interpreter and the CPU GS backend on one host thread, `GameThread`; PATH1 drawing even happens inside the VU1 run
+  (XGKICK, `finishXgkick`, GIF arbiter, `GSCpuBackend::Submit`). The main thread only presents (raylib).
+- **Profiler.** No install and no admin rights (WPR / xperf are present but need elevation): our own sampler
+  `tools/recomp/er104_sampler.cpp` opens the exe by PID, suspends `GameThread` at 250 Hz, walks its stack with DbgHelp
+  and the exe's PDB, resumes it, and writes folded stacks plus each thread's CPU time per 5 s window;
+  `tools/recomp/er104_report.py` sorts each sample into a subsystem by the innermost frame that names one. A stack walk
+  costs about 1 ms, so the sampled thread is suspended about 25% of the time: shares are valid, frame rates from
+  sampled runs are not.
+- **Counters.** A temporary diagnostic (`C:\rs\recomp\scripts\er104_diag.py`, `er104_stats.h`; removed before the final
+  build) printed once per 60 VBlanks: VBlanks, DISPFB1 changes seen at VBlanks (one per finished game frame), calls of
+  the HLE SwapDBuff / SyncV / PutDispEnv / PutDrawEnv, VU1 runs, XGKICKs and bytes, PATH3 bytes, GS primitives and
+  pixels, checkpoints, and (from run 6) the time `GameThread` spent in `EeScheduler::waitForEvent` (guest idle).
+  With `PS2X_ER104_FAST=alt` it flipped the speed-up switch every 1200 VBlanks, for A/B runs in one scene.
+- **Metric.** The game paces itself to VBlank, so its frame rate only takes values 60/n (15 = a frame every 4 fields,
+  12 = every 5); flip counts hide gains inside one step. The measure used is **busy time per frame** = (wall time -
+  time in `waitForEvent`) / frames. Guest idle is 8-11% of wall time even at 12-15 frames/s: the game waits for the
+  next VBlank after each frame.
+- **Scene.** Gameplay from LuciDin's PCSX2 card `p.ps2` (ER-099), the same save each run, LuciDin standing still or
+  doing the same camera turn. In this spot a frame holds about 640 VU1 microprogram runs, about 1,700 GS primitives
+  and about 550,000 pixel writes.
+
+### 17.2 Where the host time goes
+
+Gameplay, standing (run 8, `/Ob2` build, speed-ups alternating; shares of busy time from the sampler, converted to
+milliseconds with the busy time per frame of the unsampled run 6b):
+
+| Subsystem | Before the speed-ups (78 ms frame, `/Ob2`) | After (65 ms frame) | Share of the 16.7 ms budget, after |
+|---|---|---|---|
+| VU1 interpreter | 41.9 ms (53.7%) | 33.4 ms (51.3%) | 200% |
+| GS backend: triangle setup, texture sampling, filtering ("other" + "triangle") | 13.3 ms | 14.3 ms | 86% |
+| GS backend: pixel write (depth test, blend, swizzled stores) | 7.5 ms | 7.7 ms | 46% |
+| memcpy / memset (texture page cache; before: also the XGKICK clear) | 8.9 ms | 2.7 ms | 16% |
+| Lock waits (GS backend mutex held by the presenter) | 1.3 ms | 1.5 ms | 9% |
+| Recompiled EE code + EE memory access + scheduler / checkpoints + HLE | 1.9 ms | 2.2 ms | 13% |
+| IOP interpreter | 1.1 ms | 1.2 ms | 7% |
+| GS transfers, sprites, GIF / frontend | 1.5 ms | 1.5 ms | 9% |
+| VIF1 | 0.5 ms | 0.6 ms | 4% |
+| Logging / console | under 0.2% | under 0.2% | about 0 |
+
+Inside the VU1 interpreter the cost is its cycle model, not the arithmetic: `commitReadyPipelines` (20% of busy time
+before the patch, 12% after: it is still called every VU cycle), `run`, `calculatePairReadyCycle` (stall check per
+instruction pair), `normalizeOperand`, `calculateFmacExactResult` and `updateFmacFlags` (exact FMAC rounding and
+flags), `queueVfWrite`. In the GS backend: `DrawTriangle`, `SampleTexture` with `lerpChannel` (before the patch its
+`lroundf` call alone was about 3.6%), `LookupCLUT`, `GSMem` reads and the swizzled `WriteCT32` / `WriteZ24`.
+
+Other scenes (run 1, before the patch, sampler on): the movies keep their 30 pictures a second; their time is the GS
+backend (sprite drawing with bilinear sampling, and the texture page cache copies: about 30% memcpy), no VU1. The
+title, menus and loading are light. Run 1's gameplay spot (LuciDin's choice of save) ran 5.4 frames/s with the
+sampler attached; its shares matched the table (VU1 48%, GS about 39%).
+
+A heavier state was seen in runs 6b and 7, about 160 s after launch while standing still: busy time per frame rose
+about 50% with the same VU1 runs and primitives per frame. Not looked into (17.5).
+
+### 17.3 The patch and the numbers before / after
+
+Three changes that leave every guest-visible result as it was, behind `PS2X_SPEEDUPS` (unset or `1` = on, LuciDin's
+ruling Mon 23 Nov 2026; `0` = the original code; `check` = on with proof checks), and `/Ob2` for the runtime library
+(CMake option `PS2X_RUNTIME_OB2`, ON in `tools/recomp/build_game.bat`, LuciDin's ruling). Details:
+`tools/recomp/ER-104_speed_patch.md`.
+
+1. VU1: the per-cycle pipeline commit pass is skipped while no queued result is due (earliest ready cycle tracked).
+2. VU1: XGKICK start no longer zeroes its 64 KiB packet buffer (about 7,000 times a second, about 450 MB/s of memset).
+3. GS: bilinear filtering rounds with an exact inline `lroundf`.
+4. `/Ob2` for `ps2_runtime` (RelWithDebInfo uses `/Ob1`; `/fp:precise` and the other flags unchanged).
+
+Busy time per frame, standing (runs 6b and 7, the first 160 s; each 20 s period ran one mode):
+
+| Build | Speed-ups off | Speed-ups on |
+|---|---|---|
+| `/Ob1` (before ER-104) | **83 ms** | 69 ms |
+| `/Ob2` | 78 ms | **65 ms** (final) |
+
+The camera-turn runs (3, 4, 5; one mode per run, LuciDin turning the camera the same way each time) agree in frames
+per second: standing 11.6 / 13.7 / 15.0, turning 10.9 / 12.9 / 13.9 (off / on / on + `/Ob2`).
+
+Proof that nothing changes: the inline rounding equals `clampU8(lroundf(v))` for all 4,278,190,082 non-NaN floats and
+every NaN, under both round-to-nearest and round-toward-zero (`C:\rs\recomp\work_er104\round_test.cpp`); run 9 with
+`PS2X_SPEEDUPS=check` (gameplay, camera turn, walking) checked 617,514,096 skipped commit passes over 1,154,533 VU1
+runs: no entry would have committed, and no XGKICK submitted bytes it had not written. Run 10 (final build, no
+diagnostics): gameplay draws as before (LuciDin: "looked the same").
+
+### 17.4 Runs (Mon 23 Nov 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`; LuciDin's yes for each; LuciDin drove)
+
+| Run | Start | Build | What | Result |
+|---|---|---|---|---|
+| 1 | 02:42:47 | before ER-104 + counters | sampler 250 Hz, whole run; FMV skipped, CONTINUE, a save | profile (17.2); gameplay 5.4 frames/s with the sampler; LuciDin closed it at 120 s |
+| 2 | 03:19:05 | speed-ups (`/Ob1`) + counters, alternating | meant to stand still (LuciDin moved) | not a clean A/B; closed at 120 s |
+| 3 / 4 | 03:21:54 / about 03:24 | the same, speed-ups off / on | the same save, 15 s still, one camera turn, still | 17.3 |
+| 5 | 03:26:50 | `/Ob2` + speed-ups on | the same | 17.3 |
+| 6 / 6b | 03:29:22 / 03:30:36 | `/Ob2`, alternating, idle timing | 6: turned by mistake, relaunched; 6b standing | busy time per frame (17.3) |
+| 7 | 03:36:55 | `/Ob1`, alternating, idle timing | standing | busy time per frame (17.3) |
+| 8 | 03:45:23 | `/Ob2`, alternating, sampler | standing | budget table (17.2) |
+| 9 | 04:00:24 | `/Ob2`, `PS2X_SPEEDUPS=check` | camera turn, walking | 0 violations |
+| 10 | 11:03:39 | final (speed-ups default on, `/Ob2`, no diagnostics) | load the save, look around | draws as before; no fault in the logs |
+
+Logs `C:\rs\recomp\er104_r*_stdout.txt` / `_stderr.txt`, screenshots `C:\rs\recomp\shots\er104_r*`, sampler output
+`C:\rs\recomp\work_er104\er104_r1_samples.txt` and `er104_r8_samples.txt`; builds `C:\rs\recomp\er104_build*.txt`
+(final: `er104_build8_final.txt`, 0 errors).
+
+### 17.5 What 60 FPS needs: options per hot spot (estimates are Unconfirmed until measured)
+
+From 65 ms to 16.7 ms is about 3.9x. VU1 (33 ms) alone is twice the budget, the GS backend (about 24 ms with its
+memcpy and lock waits) 1.4x. Either both get several times faster, or they run in parallel on separate host threads
+and each fits the budget on its own.
+
+| Hot spot | Option | Kind | Expected | Cost |
+|---|---|---|---|---|
+| VU1 | **Static recompilation of the game's VU1 microprograms** (the four programs of `.DVP.overlay`, uploaded by the seven MPG transfers of 15.2) into C++, with stalls and latencies resolved at translation time like the EE recompile; the interpreter kept as the reference and fallback, with a check mode comparing both per run | AS if exact | the largest gain (an order of magnitude is typical for translation against an interpreter: Unconfirmed) | large: a new subsystem (Opus high or xhigh, several sessions) |
+| VU1 | Faster interpreter with the same results: advance several cycles at once when no pipeline entry or XGKICK is pending, precomputed hazard masks per decoded pair, cheaper exact FMAC paths, cross-file inlining | AS | 1.5-2.5x (Unconfirmed) | medium (Opus high) |
+| VU1 | VU1 on its own host thread, overlapping the EE as on the console, syncing on VIF1 status, FBRST and MSCAL waits | timing changes: EX first | overlap only (the EE side is small here) | medium-large |
+| GS | **GS on its own host thread** (a packet queue, like PCSX2's MTGS), syncing on readbacks (StoreImage, local-to-host), FINISH / SIGNAL / LABEL and the presenter; frame time becomes about max(EE + VU1, GS) | AS if the sync points are complete | up to 1.6x now; more once VU1 is fast | medium-large (Opus high) |
+| GS | Faster CPU rasteriser with the same output: span setup per triangle instead of a `WritePixel` call with per-pixel scissor and state decoding, a decoded texel cache, band-parallel rasterising on worker threads | AS | 2-4x (Unconfirmed) | medium-large |
+| GS | GPU (hardware) renderer | output differs: EX | the largest | very large |
+| GS | Texture page cache: one 8 KiB page recopied at every miss (2.7 ms here, about 30% in the movies); several pages, or direct reads (direct reads differ only when a primitive samples a page it draws into: check first) | AS after a check | 2-3 ms per frame | small |
+| Presenter | `UploadFrame` holds the GS backend mutex while it reads VRAM: copy under a short lock, convert outside | AS | about 1.5 ms per frame | small |
+| Build | LTCG (`/GL`) for the runtime (cross-file inlining: `normalizeOperand` is called from the VU1 upper / lower files) | AS | 5-10% (Unconfirmed) | small; longer links |
+| Build | `/arch:AVX2` | may change float results (contraction): EX until shown otherwise | unknown | small |
+| EE / IOP | recompiled code 1.4 ms, scheduler 0.2 ms, IOP 1.2 ms per frame | | not a limit now (ER-044's cycle costs will not change speed) | |
+
+Also seen: PATH1 drawing runs inside the VU1 run, which sets round-toward-zero (`fesetround(FE_TOWARDZERO)` in
+`VU1Interpreter::run`), while PATH3 drawing runs in round-to-nearest, so the rasteriser's float maths can round
+differently by path. Pre-existing, not changed; whether it changes any pixel is Unconfirmed.
+
+### 17.6 Files
+
+| File | What |
+|---|---|
+| `patches/er104_speed.patch` | the change (SHA-1 e887a7b5...); working copy in `C:\rs\recomp\patches\` |
+| `tools/recomp/er104_sampler.cpp`, `er104_report.py`, `er104_fps.py` | the sampler, the category report, the frame-rate reader (ours, in git) |
+| `tools/recomp/build_game.bat` | now passes `-DPS2X_RUNTIME_OB2=ON` (same edit in `C:\rs\recomp\build_game.bat`) |
+| `C:\rs\recomp\work_er104\` | `baseline\` (the exe and PDB before ER-104), `speed_ob1\`, `speed_base\` / `speed_new\` / `pre_speed\` (patch base and result), `pre_diag\`, the sampler build, `round_test.cpp`, `busy.py`, `periods.py`, `budget.py`, `build_game_er104.bat` |
+| `C:\rs\recomp\scripts\er104_speed.py`, `er104_diag.py`, `er104_stats.h`, `er104_run.ps1` | the source edits, the temporary counters (insert / restore), the run script (`-Stats`, `-Profile`, `-Fast alt / 0 / 1 / check`) |
+
+### 17.7 Not verified / Unconfirmed
+
+- The cutscene after NEWGAME was not profiled (LuciDin chose gameplay first; the cutscene still has model faults);
+  gameplay was measured in one area of one save, standing and with one camera turn.
+- The heavier state about 160 s in (17.2): cause not looked into.
+- The speed-up estimates in 17.5 are not measured.
+- Busy time counts lock waits as busy, and any wait outside `waitForEvent` (none seen in the profiles).
+- That `/Ob2` changes no result rests on MSVC's `/fp:precise` rules (no contraction without `/arch:AVX2`), not on a
+  pixel comparison.
+- PCSX2 was not run (60 FPS from LuciDin and the card brief).
+- `ps2x_tests` not run.
