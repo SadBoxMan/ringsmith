@@ -1419,3 +1419,116 @@ differences (exponent-255 operands, -0, the last bit) listed there as N4 / F8.
 - Speed by LuciDin's eye only (no busy-time measurement; the change adds one test and branch at 878 sites, which is
   not expected to be visible).
 - `ps2x_tests` not run.
+
+## 19. ER-142: GS capture and deterministic replay benchmark (Mon 23 Nov 2026)
+
+Written by ER-142 (Opus 5.5, medium), work Mon 23 Nov 2026 from 16:42 Eastern. Question: record one gameplay
+frame's GS input inside the port and replay it offline through the same CPU GS backend, deterministically, with a
+VRAM hash and a time per replay, so that ER-141 / ER-143 (and ER-139's proofs) can A/B exactly. **Short answer: done.
+A fourteenth local patch, `patches/er142_gs_capture.patch` (off by default: `PS2X_GS_CAPTURE=<folder>`, F9 arms),
+records a frame at the GS frontend's entry points; the tool `er142_gs_replay` (same `ps2_runtime` library as the
+game) replays it. A gameplay frame (Waterfall Cavern, `p.ps2`) replays to the same local-memory SHA-256 every time,
+in fresh processes too, and that hash is the live game's own; all 9 presented frames match the live ones. One replay
+takes about 71-75 ms, of which about 43 ms are the presenter's 9 latches and about 30 ms the frame's drawing.**
+Details of the change and the file format: `tools/recomp/ER-142_gs_capture.md`.
+
+### 19.1 Where the recorder sits
+
+Every GS input in this runtime goes through a public method of the GS frontend (`GS` in `gs/gs_frontend.cpp`): PATH3
+DMA and the GIF arbiter (`processGIFPacket`), PATH1 XGKICK from the VU1 interpreter (`processGIFPacket`, inside the
+VU1 run), native image uploads and packed packets from `ps2_memory.cpp`, A+D writes from the HLE libgraph stubs
+(`writeRegister`), clears, GS resets, local-to-host reads, and the presenter's latch on the main thread. Local memory
+is written by nothing else (checked: `getGSVRAM` is used only to hand the buffer to the GS). The recorder sits in
+those methods and records the outermost call per thread, in the order the calls took the GS lock.
+
+The state a later call can read, and so the start state of a capture: the frontend's members, the CPU backend's
+CLUT buffer and CBP0 / CBP1, its transfer state and local-to-host buffer, **its texture page cache** (an 8 KiB page
+copy that only TEXFLUSH and resets invalidate, so a stale page is part of the real state and decides texels), the 4
+MiB of local memory, the privileged registers (the presenter reads PMODE / SMODE2 / DISPFB / DISPLAY / BGCOLOR, which
+the EE writes outside the GS: recorded whenever they change), and the host MXCSR (PATH1 drawing runs inside the VU1
+interpreter's round-toward-zero, PATH3 in round-to-nearest: recorded whenever it changes; the five captures hold 11 to
+19 such changes per frame).
+
+A capture starts at the first GS call after a buffer swap (DISPFB1 changes) and ends at the next swap: one game
+frame. While it records, the presenter holds the GS lock for its whole latch, so each presented frame is taken at one
+point of the stream; the live presented frames are then exactly comparable (they are, 19.3).
+
+### 19.2 Run (Mon 23 Nov 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`; LuciDin's yes; LuciDin drove)
+
+| Run | Start | What | Result |
+|---|---|---|---|
+| 1 | 17:13:28 | `PS2X_GS_CAPTURE` on | LuciDin had no control of the game; relaunched at his word (killed PID 31280; not traced: the script does not give the window focus, which may be all it was) |
+| 2 | 17:15:01, window closed at about 160 s | the same; LuciDin pressed F9 five times | five captures (table below); gameplay draws as before (screenshots `C:\rs\recomp\shots\er142_r2_*`); no fault in the logs |
+
+Captures, `E:\Claude\Project Ringsmith\captures\gs\` (game data, outside git; LuciDin's folder, 23 Nov 2026):
+
+| # | File | VBlank tick | Scene | Ops (GIF packets / latches / MXCSR / local-to-host) | Op bytes |
+|---|---|---|---|---|---|
+| 0 | `gs_20261123_171518_0.er142gs` | 987 | in-game menu | 1,334 (1,317 / 5 / 11 / 1) | 431,388 |
+| 1 | `gs_20261123_171536_1.er142gs` | 2,059 | in-game menu | 1,335 | 431,669 |
+| 2 | `gs_20261123_171551_2.er142gs` | 2,962 | menu (another screen: Unconfirmed which) | 747 | 977,569 |
+| 3 | `gs_20261123_171601_3.er142gs` | 3,550 | in-game menu | 1,332 | 431,584 |
+| 4 | `gs_20261123_171619_4.er142gs` | 4,623 | **gameplay** (Waterfall Cavern corridor, HUD) | 3,284 (3,255 / 9 / 19 / 1) | 1,116,674 |
+
+Each file is about 9 MB (two 4 MiB copies of local memory plus the ops). The gameplay frame spanned 11 VBlanks
+(ticks 4,623 to 4,634) where ER-104 measured 4 to 5 per frame without the recorder; that the recording (the latch
+holding the lock, the copies) slowed it is likely but **Unconfirmed** (not measured); it changes timing only, and the
+replay does not depend on it.
+
+### 19.3 Replay results (`er142_gs_replay`, the `game_build` RelWithDebInfo build)
+
+| Capture | Replays | Ms per replay (min / median / max) | Latches (median) | End local memory | Presented frames |
+|---|---|---|---|---|---|
+| 4 (gameplay) | 5 | 70.4 / 75.4 / 80.7 | 44.2 ms (9) | `1cb6ae4e...247c` every time = live | 9 / 9 equal to live |
+| 4 again, fresh process | 3 | 70.2 / 70.6 / 73.2 | 43.1 ms | = live | equal |
+| 4, `PS2X_SPEEDUPS=0` | 3 | 72.7 / 73.0 / 73.7 | 43.3 ms | = live | equal |
+| 4, `PS2X_SPEEDUPS=check` | 2 | 70.9 / 79.7 | 45.6 ms | = live | equal |
+| 0 (menu) | 5 + 3 | medians 53.8 / 46.6 | 24-25 ms (5) | `30af66e6...45c0` = live | equal |
+| 1, 2, 3 (menus) | 3 each | medians 53.0 / 33.5 / 47.0 | 24 / 15 / 19 ms | = live | equal |
+
+So: the same capture replays to the same hash twice (and every time), the hash equals the live run's, and the time is
+measured. The `PS2X_SPEEDUPS=0` row is also a second proof of ER-104's GS change (the inline rounding in bilinear
+filtering): the original code gives the same local memory and frames on this gameplay frame. The replayed last
+frame (`--dump-frame`, `C:\rs\recomp\work_er142\cap4_frame.png`) is the corridor of the 80 s screenshot.
+
+Reading the times: the replay runs the whole frame's GS work on one thread; the latches are the presenter's work
+(a 4 MiB copy and a display conversion each, about 4.9 ms per latch here), which in the game runs on the main thread,
+so for rasteriser work (ER-143) compare the time without latches (about 30 ms on capture 4, near ER-104's 24 ms GS
+share measured on the live game by sampling). Run-to-run spread is about 10% (no CPU pinning; other sessions were
+running): compare medians of several replays, and alternate A and B.
+
+### 19.4 How the next cards use it
+
+- ER-143 (faster rasteriser): replay capture 4 (and the menus) before and after; the end hash must stay the live
+  hash and every latch must match; the median time without latches is the gain.
+- ER-141 (GS on its own thread): the recorder's op order is the GS lock order, which a queue must keep; the latch and
+  local-to-host records are the sync points to honour.
+- ER-139 (VU1 recompilation): PATH1 packets are recorded as the VU1 interpreter sent them; a capture of the same
+  frame from a build with the recompiled VU1 should carry the same packets, a stronger check than the end image. A
+  tool comparing two captures' op streams does not exist yet, and two live runs do not reach the same frame state by
+  themselves (follow-up).
+- New captures: `C:\rs\recomp\scripts\er142_run.ps1 -Pad -Mc1 C:\rs\captures\cards\p.ps2` (the capture folder is its
+  default), then click into the window and press F9 in gameplay. A capture is tied to the GS struct layouts (the tool
+  checks a fingerprint): a change to those structs needs new captures.
+
+### 19.5 Files
+
+| File | What |
+|---|---|
+| `patches/er142_gs_capture.patch` | the change (SHA-1 ee21782c...); working copy `C:\rs\recomp\patches\` |
+| `tools/recomp/ER-142_gs_capture.md` | the change, usage and file format |
+| `tools/recomp/build_gs_replay.bat` | builds `er142_gs_replay` |
+| `C:\rs\recomp\work_er142\` | `pre\` (the files before the patch), `a\` / `b\` (patch base and result), `applytest\`, `scripts\` (the edit scripts), `build_er142.bat`, `baseline\` (the exe before ER-142), `cap4_frame.png` |
+| `C:\rs\recomp\scripts\er142_run.ps1` | run script (`-Capture`, `-Frames`, `-At`) |
+| `C:\rs\recomp\er142_build1.txt`, `er142_r1_*`, `er142_r2_*` | build and run logs |
+
+### 19.6 Not verified / Unconfirmed
+
+- Replay paths for native packed packets, native uploads, clears, resets and a non-empty local-to-host read were
+  decoded but never met a live result (none occurred in the five frames).
+- Multi-frame captures and `PS2X_GS_CAPTURE_AT` not run; one gameplay scene only (standing, one area).
+- Run 1's missing control: not traced (relaunched at LuciDin's word).
+- The slower gameplay frame while recording (19.2): cause not measured.
+- That the recorder changes no result when off rests on reading the code (one atomic load and a branch per GS call);
+  with it on, the live hashes equal the replays.
+- `ps2x_tests` not run.

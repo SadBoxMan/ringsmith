@@ -1,0 +1,1719 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-23 17:10:28.932289100 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-23 17:06:03.354121800 -0500
+@@ -383,6 +383,7 @@
+     src/lib/gs/ps2_gs_memory.cpp
+     src/lib/gs/gs_frontend.cpp
+     src/lib/gs/gs_cpu_backend.cpp
++    src/lib/gs/er142_gs_capture.cpp
+     src/lib/ps2_iop_host.cpp
+     src/lib/ps2_memory.cpp
+     src/lib/ps2_pad.cpp
+@@ -579,6 +580,14 @@
+     endif()
+ endif()
+ 
++# ER-142 local (Ringsmith): offline replay of a GS capture through the same ps2_runtime library (same objects, same
++# flags as the game). Not built by default: cmake --build <dir> --target er142_gs_replay
++add_executable(er142_gs_replay EXCLUDE_FROM_ALL tools/er142_gs_replay.cpp)
++target_link_libraries(er142_gs_replay PRIVATE ps2_runtime)
++if(MSVC)
++    target_link_options(er142_gs_replay PRIVATE "/FORCE:MULTIPLE")
++endif()
++
+ # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
+ if(MSVC)
+     target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
+diff -ruN a/ps2xRuntime/include/runtime/gs/er142_gs_capture.h b/ps2xRuntime/include/runtime/gs/er142_gs_capture.h
+--- a/ps2xRuntime/include/runtime/gs/er142_gs_capture.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/gs/er142_gs_capture.h	2026-11-23 17:07:29.134520100 -0500
+@@ -0,0 +1,142 @@
++#pragma once
++
++// ER-142 local (Ringsmith): GS input capture and deterministic replay.
++//
++// PS2X_GS_CAPTURE=<folder> turns the recorder on (off, and one relaxed atomic load per GS entry, when unset).
++// Arming: F9 in the game window, or PS2X_GS_CAPTURE_AT=<guest VBlank tick> (arms once the tick is reached).
++// Once armed, the capture starts at the first GS entry after DISPFB1 changes (a buffer swap: one finished game
++// frame) and ends at the PS2X_GS_CAPTURE_FRAMES-th swap after that (default 1, at most 600). It records the GS
++// frontend's and the CPU backend's state, the 4 MiB of local memory and the privileged registers at the start,
++// then every top-level call into the GS frontend (GIF packets from every path, A+D writes from HLE code, native
++// image uploads, clears, resets, local-to-host reads, presenter latches) in the order they took the GS lock, with
++// the host MXCSR whenever it changes, and at the end the live local memory and digests of every live result.
++// Replay: tools/er142_gs_replay.cpp (CMake target er142_gs_replay). Format: docs in the Ringsmith repository
++// (Recomp docs/recomp_spike.md section 19, tools/recomp/ER-142_gs_capture.md).
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <vector>
++
++class GS;
++struct GSRegisters;
++
++namespace er142
++{
++    inline constexpr char kMagic[8] = {'E', 'R', '1', '4', '2', 'G', 'S', 'C'};
++    inline constexpr uint32_t kVersion = 1u;
++
++    // Every op record: u8 op, u32 payload bytes, payload. Integers little-endian.
++    enum class Op : uint8_t
++    {
++        GifPacket = 1,          // u32 size, bytes                                   (GS::processGIFPacket)
++        NativePackedGif = 2,    // u8 live result, u32 size, bytes                   (GS::processNativePackedGIFPacket)
++        UploadImageNative = 3,  // u64 bitbltbuf, trxpos, trxreg, trxdir, u32 size, bytes
++        WriteRegister = 4,      // u8 reg, u64 value
++        ResetBackend = 5,       // (none)                                            (GS::resetBackendState)
++        Reset = 6,              // (none)                                            (GS::reset)
++        Latch = 7,              // u64 vsyncTick, PresentDigest                      (GS::latchHostPresentationFrame)
++        ClearFbContext = 8,     // u32 context, u32 rgba, u8 live result
++        ClearActiveFb = 9,      // u32 rgba, u8 live result
++        ConsumeLocalToHost = 10, // u32 maxBytes, u32 live returned, 32-byte SHA-256 of the returned bytes
++        WriteVram = 11,         // u32 psm, base, bw, x, y, value
++        Priv = 12,              // u64 pmode, smode2, dispfb1, display1, dispfb2, display2, bgcolor
++        Mxcsr = 13,             // u32 host MXCSR in force for the ops that follow
++    };
++
++    struct PresentDigest
++    {
++        uint8_t hasFrame = 0;
++        uint32_t width = 0;
++        uint32_t height = 0;
++        uint32_t displayFbp = 0;
++        uint32_t sourceFbp = 0;
++        uint8_t usedPreferred = 0;
++        uint32_t pixelBytes = 0;
++        uint8_t sha256[32]{};
++    };
++
++    // Number of privileged register words stored at the start (GSRegisters, 20 x u64, csr / vsyncTick loaded).
++    inline constexpr uint32_t kPrivWords = 20u;
++
++    void sha256(const void *data, size_t size, uint8_t out[32]);
++    std::string hex(const uint8_t *bytes, size_t size);
++
++    // Layout fingerprint of the trivially copyable GS structs that the state blobs hold as raw bytes.
++    std::vector<uint32_t> layoutFingerprint();
++
++    void privToWords(const GSRegisters &regs, uint64_t out[kPrivWords]);
++    void wordsToPriv(const uint64_t in[kPrivWords], GSRegisters &regs);
++
++    uint32_t readMxcsr();
++    void writeMxcsr(uint32_t value);
++
++    // Marks the outermost GS entry on this thread; nested public calls are not recorded.
++    class OpScope
++    {
++    public:
++        OpScope() : m_top(s_depth++ == 0) {}
++        ~OpScope() { --s_depth; }
++        bool top() const { return m_top; }
++
++    private:
++        static thread_local int s_depth;
++        bool m_top;
++    };
++
++    class Capture
++    {
++    public:
++        static Capture &instance();
++        static bool on() { return s_on.load(std::memory_order_relaxed); }
++
++        void arm();
++
++        // Called with the GS state lock held at the start of every top-level GS entry. May start or end a capture.
++        // Returns true when this op is to be recorded.
++        bool beforeOp(GS &gs, GSRegisters *priv);
++
++        // Record building (only while beforeOp returned true, lock still held).
++        void begin(Op op);
++        void put8(uint8_t v);
++        void put32(uint32_t v);
++        void put64(uint64_t v);
++        void putBytes(const void *data, size_t size);
++        void putDigest(const PresentDigest &d);
++        void end();
++
++    private:
++        Capture();
++        void startCapture(GS &gs, GSRegisters *priv);
++        void finishCapture(GS &gs);
++        void abortCapture(const char *why);
++        void emitPrivIfChanged(GSRegisters *priv);
++
++        static std::atomic<bool> s_on;
++
++        std::string m_folder;
++        uint32_t m_framesWanted = 1u;
++        uint64_t m_armAtTick = UINT64_MAX;
++        std::atomic<bool> m_armed{false};
++
++        bool m_recording = false;
++        bool m_haveLastDispfb = false;
++        uint64_t m_lastDispfb1 = 0u;
++        uint32_t m_framesDone = 0u;
++        uint32_t m_captureIndex = 0u;
++
++        uint64_t m_startTick = 0u;
++        uint64_t m_privStart[kPrivWords]{};
++        uint64_t m_lastPriv[7]{};
++        uint32_t m_lastMxcsr = 0u;
++        uint32_t m_startMxcsr = 0u;
++        std::vector<uint8_t> m_frontendState;
++        std::vector<uint8_t> m_backendState;
++        std::vector<uint8_t> m_startVram;
++        std::vector<uint8_t> m_ops;
++        uint64_t m_opCount = 0u;
++        size_t m_recordStart = 0u;
++    };
++}
+diff -ruN a/ps2xRuntime/include/runtime/gs/gs_backend.h b/ps2xRuntime/include/runtime/gs/gs_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-11-23 17:10:28.941387200 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-11-23 17:03:32.124428700 -0500
+@@ -31,4 +31,8 @@
+     virtual void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) = 0;
+     virtual void SnapshotVram(std::vector<uint8_t> &out) const = 0;
+     virtual GSTransferSnapshot GetTransferSnapshot() const = 0;
++
++    // ER-142 local: GS capture / replay. A backend that cannot save its internal state cannot be captured.
++    virtual bool SaveCaptureState(std::vector<uint8_t> &) const { return false; }
++    virtual bool LoadCaptureState(const uint8_t *, size_t) { return false; }
+ };
+diff -ruN a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-23 17:10:28.939883000 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-23 17:03:32.125428900 -0500
+@@ -32,6 +32,8 @@
+     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override;
+     void SnapshotVram(std::vector<uint8_t> &out) const override;
+     GSTransferSnapshot GetTransferSnapshot() const override;
++    bool SaveCaptureState(std::vector<uint8_t> &out) const override;
++    bool LoadCaptureState(const uint8_t *data, size_t size) override;
+ 
+ private:
+     void ResetUnlocked();
+diff -ruN a/ps2xRuntime/include/runtime/gs/gs_frontend.h b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_frontend.h	2026-11-23 17:10:28.940385600 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_frontend.h	2026-11-23 17:03:32.124428700 -0500
+@@ -10,6 +10,11 @@
+ 
+ #include "runtime/gs/gs_backend.h"
+ 
++namespace er142
++{
++    struct PresentDigest;
++}
++
+ struct GSDebugSnapshot
+ {
+     GSContext ctx[2]{};
+@@ -151,6 +156,14 @@
+     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
+     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
+ 
++    // ER-142 local: GS capture / replay (runtime/gs/er142_gs_capture.h). The frontend state is stored as the raw
++    // bytes of its members (trivially copyable GS structs; the capture header holds their sizes), the backend state
++    // by the backend itself, local memory as its 4 MiB.
++    bool er142SaveState(std::vector<uint8_t> &frontend, std::vector<uint8_t> &backend, std::vector<uint8_t> &vram);
++    bool er142LoadState(const std::vector<uint8_t> &frontend, const std::vector<uint8_t> &backend, const std::vector<uint8_t> &vram);
++    void er142PresentationDigest(er142::PresentDigest &out) const;
++    uint64_t er142PrivTick() const;
++
+ private:
+     void snapshotVRAM();
+     void writeRegisterUnlocked(uint8_t regAddr, uint64_t value);
+diff -ruN a/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h b/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h
+--- a/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h	2026-11-23 17:10:28.938882600 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h	2026-11-23 17:03:32.125428900 -0500
+@@ -30,6 +30,16 @@
+             return m_bytes.data() + (byteAddress & (kPageSize - 1u));
+         }
+ 
++        // ER-142 local: the cache is invalidated only by TEXFLUSH and resets, so a stale page is real state that a
++        // capture must keep.
++        const uint8_t* Bytes() const noexcept { return m_bytes.data(); }
++        uint32_t PageBase() const noexcept { return m_pageBase; }
++        void Restore(const uint8_t* bytes, uint32_t pageBase) noexcept
++        {
++            std::memcpy(m_bytes.data(), bytes, kPageSize);
++            m_pageBase = pageBase;
++        }
++
+     private:
+         alignas(64) std::array<uint8_t, kPageSize> m_bytes{};
+         uint32_t m_pageBase = UINT32_MAX;
+diff -ruN a/ps2xRuntime/src/lib/gs/er142_gs_capture.cpp b/ps2xRuntime/src/lib/gs/er142_gs_capture.cpp
+--- a/ps2xRuntime/src/lib/gs/er142_gs_capture.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/er142_gs_capture.cpp	2026-11-23 17:07:29.196840600 -0500
+@@ -0,0 +1,480 @@
++// ER-142 local (Ringsmith): GS input capture. See runtime/gs/er142_gs_capture.h.
++#include "runtime/gs/er142_gs_capture.h"
++#include "runtime/gs/gs_frontend.h"
++#include "runtime/gs/gs_types.h"
++#include "runtime/ps2_memory.h"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++
++#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
++#include <xmmintrin.h>
++#define ER142_HAVE_MXCSR 1
++#else
++#define ER142_HAVE_MXCSR 0
++#endif
++
++namespace er142
++{
++    thread_local int OpScope::s_depth = 0;
++    std::atomic<bool> Capture::s_on{false};
++
++    // ---- SHA-256 (FIPS 180-4) ----
++    namespace
++    {
++        constexpr uint32_t kK[64] = {
++            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
++            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
++            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
++            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
++            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
++            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
++            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
++
++        inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
++
++        void sha256Block(uint32_t h[8], const uint8_t *p)
++        {
++            uint32_t w[64];
++            for (int i = 0; i < 16; ++i)
++                w[i] = (uint32_t(p[i * 4]) << 24) | (uint32_t(p[i * 4 + 1]) << 16) | (uint32_t(p[i * 4 + 2]) << 8) |
++                       uint32_t(p[i * 4 + 3]);
++            for (int i = 16; i < 64; ++i)
++            {
++                const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
++                const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
++                w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++            }
++            uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
++            for (int i = 0; i < 64; ++i)
++            {
++                const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
++                const uint32_t ch = (e & f) ^ (~e & g);
++                const uint32_t t1 = hh + S1 + ch + kK[i] + w[i];
++                const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
++                const uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
++                const uint32_t t2 = S0 + mj;
++                hh = g;
++                g = f;
++                f = e;
++                e = d + t1;
++                d = c;
++                c = b;
++                b = a;
++                a = t1 + t2;
++            }
++            h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
++        }
++    }
++
++    void sha256(const void *data, size_t size, uint8_t out[32])
++    {
++        uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
++                         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
++        const uint8_t *p = static_cast<const uint8_t *>(data);
++        size_t left = size;
++        while (left >= 64u)
++        {
++            sha256Block(h, p);
++            p += 64;
++            left -= 64u;
++        }
++        uint8_t tail[128]{};
++        if (left)
++            std::memcpy(tail, p, left);
++        tail[left] = 0x80u;
++        const size_t tailBlocks = (left + 9u <= 64u) ? 1u : 2u;
++        const uint64_t bits = static_cast<uint64_t>(size) * 8u;
++        for (int i = 0; i < 8; ++i)
++            tail[tailBlocks * 64u - 1u - i] = static_cast<uint8_t>(bits >> (8 * i));
++        for (size_t i = 0; i < tailBlocks; ++i)
++            sha256Block(h, tail + i * 64u);
++        for (int i = 0; i < 8; ++i)
++        {
++            out[i * 4] = static_cast<uint8_t>(h[i] >> 24);
++            out[i * 4 + 1] = static_cast<uint8_t>(h[i] >> 16);
++            out[i * 4 + 2] = static_cast<uint8_t>(h[i] >> 8);
++            out[i * 4 + 3] = static_cast<uint8_t>(h[i]);
++        }
++    }
++
++    std::string hex(const uint8_t *bytes, size_t size)
++    {
++        static const char *digits = "0123456789abcdef";
++        std::string s;
++        s.reserve(size * 2u);
++        for (size_t i = 0; i < size; ++i)
++        {
++            s.push_back(digits[bytes[i] >> 4]);
++            s.push_back(digits[bytes[i] & 15]);
++        }
++        return s;
++    }
++
++    std::vector<uint32_t> layoutFingerprint()
++    {
++        return {
++            static_cast<uint32_t>(sizeof(GSContext)),
++            static_cast<uint32_t>(sizeof(GSVertex)),
++            static_cast<uint32_t>(sizeof(GSPrimReg)),
++            static_cast<uint32_t>(sizeof(GSTexaReg)),
++            static_cast<uint32_t>(sizeof(GSTexClutReg)),
++            static_cast<uint32_t>(sizeof(GSBitBltBuf)),
++            static_cast<uint32_t>(sizeof(GSTrxPos)),
++            static_cast<uint32_t>(sizeof(GSTrxReg)),
++            static_cast<uint32_t>(sizeof(GSFrameReg)),
++            static_cast<uint32_t>(sizeof(GSTransferCommand)),
++            static_cast<uint32_t>(sizeof(GSTransferSnapshot)),
++            static_cast<uint32_t>(sizeof(GSRegisters)),
++        };
++    }
++
++    void privToWords(const GSRegisters &r, uint64_t o[kPrivWords])
++    {
++        o[0] = r.pmode;
++        o[1] = r.smode1;
++        o[2] = r.smode2;
++        o[3] = r.srfsh;
++        o[4] = r.synch1;
++        o[5] = r.synch2;
++        o[6] = r.syncv;
++        o[7] = r.dispfb1;
++        o[8] = r.display1;
++        o[9] = r.dispfb2;
++        o[10] = r.display2;
++        o[11] = r.extbuf;
++        o[12] = r.extdata;
++        o[13] = r.extwrite;
++        o[14] = r.bgcolor;
++        o[15] = r.csr.load(std::memory_order_acquire);
++        o[16] = r.vsyncTick.load(std::memory_order_acquire);
++        o[17] = r.imr;
++        o[18] = r.busdir;
++        o[19] = r.siglblid;
++    }
++
++    void wordsToPriv(const uint64_t i[kPrivWords], GSRegisters &r)
++    {
++        r.pmode = i[0];
++        r.smode1 = i[1];
++        r.smode2 = i[2];
++        r.srfsh = i[3];
++        r.synch1 = i[4];
++        r.synch2 = i[5];
++        r.syncv = i[6];
++        r.dispfb1 = i[7];
++        r.display1 = i[8];
++        r.dispfb2 = i[9];
++        r.display2 = i[10];
++        r.extbuf = i[11];
++        r.extdata = i[12];
++        r.extwrite = i[13];
++        r.bgcolor = i[14];
++        r.csr.store(i[15], std::memory_order_release);
++        r.vsyncTick.store(i[16], std::memory_order_release);
++        r.imr = i[17];
++        r.busdir = i[18];
++        r.siglblid = i[19];
++    }
++
++    uint32_t readMxcsr()
++    {
++#if ER142_HAVE_MXCSR
++        return static_cast<uint32_t>(_mm_getcsr());
++#else
++        return 0u;
++#endif
++    }
++
++    void writeMxcsr(uint32_t value)
++    {
++#if ER142_HAVE_MXCSR
++        _mm_setcsr(value);
++#else
++        (void)value;
++#endif
++    }
++
++    // ---- Capture ----
++
++    Capture &Capture::instance()
++    {
++        static Capture s_instance;
++        return s_instance;
++    }
++
++    Capture::Capture()
++    {
++        const char *folder = std::getenv("PS2X_GS_CAPTURE");
++        if (!folder || !*folder)
++            return;
++        m_folder = folder;
++        if (const char *frames = std::getenv("PS2X_GS_CAPTURE_FRAMES"))
++        {
++            const long n = std::strtol(frames, nullptr, 10);
++            if (n >= 1 && n <= 600)
++                m_framesWanted = static_cast<uint32_t>(n);
++        }
++        if (const char *at = std::getenv("PS2X_GS_CAPTURE_AT"))
++        {
++            const unsigned long long t = std::strtoull(at, nullptr, 10);
++            if (t > 0ull)
++                m_armAtTick = static_cast<uint64_t>(t);
++        }
++        std::error_code ec;
++        std::filesystem::create_directories(m_folder, ec);
++        std::cerr << "[er142] GS capture on: folder " << m_folder << ", " << m_framesWanted
++                  << " frame(s) per capture, arm with F9"
++                  << (m_armAtTick != UINT64_MAX ? " or at VBlank tick " + std::to_string(m_armAtTick) : std::string())
++                  << std::endl;
++        s_on.store(true, std::memory_order_relaxed);
++    }
++
++    void Capture::arm()
++    {
++        if (!m_armed.exchange(true))
++            std::cerr << "[er142] armed: the capture starts at the next buffer swap" << std::endl;
++    }
++
++    bool Capture::beforeOp(GS &gs, GSRegisters *priv)
++    {
++        if (!priv)
++            return false;
++
++        const uint64_t tick = priv->vsyncTick.load(std::memory_order_acquire);
++        if (!m_recording && tick >= m_armAtTick)
++        {
++            m_armAtTick = UINT64_MAX;
++            arm();
++        }
++
++        const uint64_t dispfb1 = priv->dispfb1;
++        bool swap = false;
++        if (!m_haveLastDispfb)
++        {
++            m_haveLastDispfb = true;
++            m_lastDispfb1 = dispfb1;
++        }
++        else if (dispfb1 != m_lastDispfb1)
++        {
++            swap = true;
++            m_lastDispfb1 = dispfb1;
++        }
++
++        if (swap)
++        {
++            if (m_recording)
++            {
++                if (++m_framesDone >= m_framesWanted)
++                    finishCapture(gs);
++            }
++            else if (m_armed.exchange(false))
++            {
++                startCapture(gs, priv);
++            }
++        }
++
++        if (!m_recording)
++            return false;
++
++        emitPrivIfChanged(priv);
++        const uint32_t mx = readMxcsr();
++        if (mx != m_lastMxcsr)
++        {
++            m_lastMxcsr = mx;
++            begin(Op::Mxcsr);
++            put32(mx);
++            end();
++        }
++        if (m_ops.size() > (size_t(1) << 31))
++        {
++            abortCapture("op stream over 2 GiB");
++            return false;
++        }
++        return true;
++    }
++
++    void Capture::emitPrivIfChanged(GSRegisters *priv)
++    {
++        const uint64_t now[7] = {priv->pmode, priv->smode2, priv->dispfb1, priv->display1,
++                                 priv->dispfb2, priv->display2, priv->bgcolor};
++        if (std::memcmp(now, m_lastPriv, sizeof(now)) == 0)
++            return;
++        std::memcpy(m_lastPriv, now, sizeof(now));
++        begin(Op::Priv);
++        for (uint64_t v : now)
++            put64(v);
++        end();
++    }
++
++    void Capture::startCapture(GS &gs, GSRegisters *priv)
++    {
++        m_frontendState.clear();
++        m_backendState.clear();
++        m_startVram.clear();
++        if (!gs.er142SaveState(m_frontendState, m_backendState, m_startVram))
++        {
++            std::cerr << "[er142] capture not started: the raster backend cannot save its state" << std::endl;
++            return;
++        }
++        privToWords(*priv, m_privStart);
++        m_startTick = m_privStart[16];
++        const uint64_t last[7] = {m_privStart[0], m_privStart[2], m_privStart[7], m_privStart[8],
++                                  m_privStart[9], m_privStart[10], m_privStart[14]};
++        std::memcpy(m_lastPriv, last, sizeof(last));
++        m_startMxcsr = m_lastMxcsr = readMxcsr();
++        m_ops.clear();
++        m_ops.reserve(size_t(64) << 20);
++        m_opCount = 0u;
++        m_framesDone = 0u;
++        m_recording = true;
++        std::cerr << "[er142] capture " << m_captureIndex << " started at VBlank tick " << m_startTick
++                  << " (DISPFB1 0x" << std::hex << priv->dispfb1 << std::dec << ")" << std::endl;
++    }
++
++    void Capture::abortCapture(const char *why)
++    {
++        std::cerr << "[er142] capture " << m_captureIndex << " abandoned: " << why << std::endl;
++        m_recording = false;
++        m_ops.clear();
++        m_ops.shrink_to_fit();
++    }
++
++    namespace
++    {
++        void w32(std::ofstream &f, uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); }
++        void w64(std::ofstream &f, uint64_t v) { f.write(reinterpret_cast<const char *>(&v), 8); }
++        void wblob32(std::ofstream &f, const std::vector<uint8_t> &b)
++        {
++            w32(f, static_cast<uint32_t>(b.size()));
++            f.write(reinterpret_cast<const char *>(b.data()), static_cast<std::streamsize>(b.size()));
++        }
++    }
++
++    void Capture::finishCapture(GS &gs)
++    {
++        m_recording = false;
++        std::vector<uint8_t> feEnd, beEnd, vramEnd;
++        gs.er142SaveState(feEnd, beEnd, vramEnd);
++        uint8_t endSha[32];
++        sha256(vramEnd.data(), vramEnd.size(), endSha);
++
++        char stamp[32] = "unknown";
++        const std::time_t now = std::time(nullptr);
++        std::tm local{};
++#if defined(_WIN32)
++        localtime_s(&local, &now);
++#else
++        localtime_r(&now, &local);
++#endif
++        std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
++        std::ostringstream name;
++        name << "gs_" << stamp << "_" << m_captureIndex << ".er142gs";
++        const std::filesystem::path path = std::filesystem::path(m_folder) / name.str();
++
++        std::ostringstream meta;
++        meta << "writer=ps2EntryRunner ER-142 capture v" << kVersion << "\n";
++        char human[64];
++        std::strftime(human, sizeof(human), "%Y-%m-%d %H:%M:%S local", &local);
++        meta << "time=" << human << "\n";
++        const char *speed = std::getenv("PS2X_SPEEDUPS");
++        meta << "PS2X_SPEEDUPS=" << (speed ? speed : "(unset)") << "\n";
++        meta << "frames=" << m_framesDone << "\n";
++        meta << "end_tick=" << gs.er142PrivTick() << "\n";
++        const std::string metaText = meta.str();
++
++        std::ofstream f(path, std::ios::binary);
++        if (!f)
++        {
++            std::cerr << "[er142] cannot write " << path.string() << std::endl;
++            m_ops.clear();
++            return;
++        }
++        f.write(kMagic, 8);
++        w32(f, kVersion);
++        const std::vector<uint32_t> layout = layoutFingerprint();
++        w32(f, static_cast<uint32_t>(layout.size()));
++        for (uint32_t v : layout)
++            w32(f, v);
++        w32(f, static_cast<uint32_t>(metaText.size()));
++        f.write(metaText.data(), static_cast<std::streamsize>(metaText.size()));
++        w64(f, m_startTick);
++        w32(f, m_framesWanted);
++        w32(f, m_framesDone);
++        w32(f, m_startMxcsr);
++        for (uint32_t i = 0; i < kPrivWords; ++i)
++            w64(f, m_privStart[i]);
++        wblob32(f, m_frontendState);
++        wblob32(f, m_backendState);
++        wblob32(f, m_startVram);
++        w64(f, static_cast<uint64_t>(m_ops.size()));
++        w64(f, m_opCount);
++        f.write(reinterpret_cast<const char *>(m_ops.data()), static_cast<std::streamsize>(m_ops.size()));
++        wblob32(f, vramEnd);
++        f.write(reinterpret_cast<const char *>(endSha), 32);
++        f.close();
++
++        std::cerr << "[er142] capture " << m_captureIndex << " written: " << path.string() << ", " << m_opCount
++                  << " ops, " << m_ops.size() << " op bytes, " << m_framesDone << " frame(s), end VRAM SHA-256 "
++                  << hex(endSha, 32) << std::endl;
++        ++m_captureIndex;
++        m_ops.clear();
++        m_ops.shrink_to_fit();
++    }
++
++    void Capture::begin(Op op)
++    {
++        m_recordStart = m_ops.size();
++        m_ops.push_back(static_cast<uint8_t>(op));
++        m_ops.insert(m_ops.end(), 4u, 0u);
++    }
++
++    void Capture::put8(uint8_t v) { m_ops.push_back(v); }
++
++    void Capture::put32(uint32_t v)
++    {
++        const uint8_t *p = reinterpret_cast<const uint8_t *>(&v);
++        m_ops.insert(m_ops.end(), p, p + 4);
++    }
++
++    void Capture::put64(uint64_t v)
++    {
++        const uint8_t *p = reinterpret_cast<const uint8_t *>(&v);
++        m_ops.insert(m_ops.end(), p, p + 8);
++    }
++
++    void Capture::putBytes(const void *data, size_t size)
++    {
++        if (!size)
++            return;
++        const uint8_t *p = static_cast<const uint8_t *>(data);
++        m_ops.insert(m_ops.end(), p, p + size);
++    }
++
++    void Capture::putDigest(const PresentDigest &d)
++    {
++        put8(d.hasFrame);
++        put32(d.width);
++        put32(d.height);
++        put32(d.displayFbp);
++        put32(d.sourceFbp);
++        put8(d.usedPreferred);
++        put32(d.pixelBytes);
++        putBytes(d.sha256, 32);
++    }
++
++    void Capture::end()
++    {
++        const uint32_t len = static_cast<uint32_t>(m_ops.size() - m_recordStart - 5u);
++        std::memcpy(m_ops.data() + m_recordStart + 1u, &len, 4);
++        ++m_opCount;
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-23 17:10:28.935798300 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-23 17:03:48.470762100 -0500
+@@ -733,6 +733,80 @@
+     return result;
+ }
+ 
++// ER-142 local: the CPU backend's internal state for GS capture / replay (local memory is stored separately).
++// Layout v1: "CPU1", CLUT buffer, CBP0 / CBP1, texture page cache (8 KiB + page base), transfer command, transfer
++// state, local-to-host buffer (u64 size + bytes), its read position (u64). Structs as raw bytes.
++namespace
++{
++    constexpr uint32_t kEr142CpuStateTag = 0x31555043u; // "CPU1"
++
++    template <typename T>
++    void er142Put(std::vector<uint8_t> &out, const T &value)
++    {
++        const uint8_t *p = reinterpret_cast<const uint8_t *>(&value);
++        out.insert(out.end(), p, p + sizeof(T));
++    }
++
++    template <typename T>
++    bool er142Get(const uint8_t *&p, const uint8_t *end, T &value)
++    {
++        if (static_cast<size_t>(end - p) < sizeof(T))
++            return false;
++        std::memcpy(&value, p, sizeof(T));
++        p += sizeof(T);
++        return true;
++    }
++}
++
++bool GSCpuBackend::SaveCaptureState(std::vector<uint8_t> &out) const
++{
++    std::lock_guard<std::mutex> lock(m_mutex);
++    out.clear();
++    er142Put(out, kEr142CpuStateTag);
++    er142Put(out, m_clut);
++    er142Put(out, m_clutCbp);
++    out.insert(out.end(), m_texturePageCache.Bytes(), m_texturePageCache.Bytes() + GSMem::TexturePageCache::kPageSize);
++    er142Put(out, m_texturePageCache.PageBase());
++    er142Put(out, m_transfer);
++    er142Put(out, m_transferState);
++    er142Put(out, static_cast<uint64_t>(m_localToHostBuffer.size()));
++    out.insert(out.end(), m_localToHostBuffer.begin(), m_localToHostBuffer.end());
++    er142Put(out, static_cast<uint64_t>(m_localToHostReadPos));
++    return true;
++}
++
++bool GSCpuBackend::LoadCaptureState(const uint8_t *data, size_t size)
++{
++    std::lock_guard<std::mutex> lock(m_mutex);
++    const uint8_t *p = data;
++    const uint8_t *end = data + size;
++    uint32_t tag = 0u;
++    if (!er142Get(p, end, tag) || tag != kEr142CpuStateTag)
++        return false;
++    if (!er142Get(p, end, m_clut) || !er142Get(p, end, m_clutCbp))
++        return false;
++    if (static_cast<size_t>(end - p) < GSMem::TexturePageCache::kPageSize)
++        return false;
++    const uint8_t *pageBytes = p;
++    p += GSMem::TexturePageCache::kPageSize;
++    uint32_t pageBase = 0u;
++    if (!er142Get(p, end, pageBase))
++        return false;
++    m_texturePageCache.Restore(pageBytes, pageBase);
++    uint64_t l2hSize = 0u;
++    if (!er142Get(p, end, m_transfer) || !er142Get(p, end, m_transferState) || !er142Get(p, end, l2hSize))
++        return false;
++    if (static_cast<uint64_t>(end - p) < l2hSize)
++        return false;
++    m_localToHostBuffer.assign(p, p + l2hSize);
++    p += l2hSize;
++    uint64_t readPos = 0u;
++    if (!er142Get(p, end, readPos))
++        return false;
++    m_localToHostReadPos = static_cast<size_t>(readPos);
++    return p == end;
++}
++
+ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+ {
+     const GSDrawState &state = batch.state;
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-23 17:10:28.934794200 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-23 17:05:47.479276300 -0500
+@@ -1,5 +1,6 @@
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/gs_cpu_backend.h"
++#include "runtime/gs/er142_gs_capture.h"
+ #include "ps2_log.h"
+ #include "runtime/ps2_memory.h"
+ #include <atomic>
+@@ -10,6 +11,13 @@
+ #include <iostream>
+ #include <sstream>
+ 
++// ER-142 local: er142Rec is true when this top-level GS entry is being captured (GS state lock held). With
++// PS2X_GS_CAPTURE unset this is one relaxed atomic load per entry.
++#define ER142_SCOPE()                                                                                              \
++    er142::OpScope er142Scope;                                                                                     \
++    const bool er142Rec = er142::Capture::on() && er142Scope.top() &&                                              \
++                          er142::Capture::instance().beforeOp(*this, m_privRegs)
++
+ namespace
+ {
+     static constexpr uint32_t kHostFrameWidth = 640u;
+@@ -113,6 +121,7 @@
+ 
+ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
+ {
++    er142::Capture::instance(); // ER-142 local: reads PS2X_GS_CAPTURE once
+     m_localMemoryStorage = vram;
+     m_localMemorySize = vramSize;
+     m_privRegs = privRegs;
+@@ -125,6 +134,13 @@
+ void GS::reset()
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    ER142_SCOPE();
++    if (er142Rec)
++    {
++        er142::Capture &cap = er142::Capture::instance();
++        cap.begin(er142::Op::Reset);
++        cap.end();
++    }
+     std::memset(m_ctx, 0, sizeof(m_ctx));
+     m_prim = {};
+     m_primRegister = {};
+@@ -193,6 +209,13 @@
+ void GS::resetBackendState()
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    ER142_SCOPE();
++    if (er142Rec)
++    {
++        er142::Capture &cap = er142::Capture::instance();
++        cap.begin(er142::Op::ResetBackend);
++        cap.end();
++    }
+     if (m_backend)
+     {
+         m_backend->Flush();
+@@ -537,6 +560,39 @@
+ 
+ void GS::latchHostPresentationFrame()
+ {
++    // ER-142 local: while a capture records, the presenter holds the GS state lock for the whole latch, so the frame
++    // it shows is taken at one exact point of the recorded GS stream (otherwise the presenter's VRAM snapshot can
++    // fall between two primitives of the game thread). Only while recording.
++    std::unique_lock<std::recursive_mutex> er142Hold(m_stateMutex, std::defer_lock);
++    er142::OpScope er142Scope;
++    bool er142Rec = false;
++    if (er142::Capture::on() && er142Scope.top())
++    {
++        er142Hold.lock();
++        er142Rec = er142::Capture::instance().beforeOp(*this, m_privRegs);
++        if (!er142Rec)
++            er142Hold.unlock();
++    }
++    const uint64_t er142Tick = m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_acquire) : 0u;
++    struct Er142LatchRecord
++    {
++        GS *gs;
++        bool rec;
++        uint64_t tick;
++        ~Er142LatchRecord()
++        {
++            if (!rec)
++                return;
++            er142::PresentDigest digest{};
++            gs->er142PresentationDigest(digest);
++            er142::Capture &cap = er142::Capture::instance();
++            cap.begin(er142::Op::Latch);
++            cap.put64(tick);
++            cap.putDigest(digest);
++            cap.end();
++        }
++    } er142Record{this, er142Rec, er142Tick};
++
+     GSPresentationRequest request{};
+     {
+         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+@@ -652,6 +708,15 @@
+ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    ER142_SCOPE();
++    if (er142Rec)
++    {
++        er142::Capture &cap = er142::Capture::instance();
++        cap.begin(er142::Op::GifPacket);
++        cap.put32(data ? sizeBytes : 0u);
++        cap.putBytes(data, data ? sizeBytes : 0u);
++        cap.end();
++    }
+     if (!data || sizeBytes < 16 || !m_backend)
+         return;
+ 
+@@ -751,6 +816,8 @@
+ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    ER142_SCOPE();
++    auto er142Body = [&]() -> bool {
+     if (!data || sizeBytes < 16u || !m_backend)
+         return false;
+ 
+@@ -786,6 +853,18 @@
+ 
+     ++m_nativePackedGIFPacketCount;
+     return true;
++    };
++    const bool er142Result = er142Body();
++    if (er142Rec)
++    {
++        er142::Capture &cap = er142::Capture::instance();
++        cap.begin(er142::Op::NativePackedGif);
++        cap.put8(er142Result ? 1u : 0u);
++        cap.put32(data ? sizeBytes : 0u);
++        cap.putBytes(data, data ? sizeBytes : 0u);
++        cap.end();
++    }
++    return er142Result;
+ }
+ 
+ void GS::uploadImageNative(uint64_t bitbltbuf,
+@@ -796,6 +875,19 @@
+                            uint32_t sizeBytes)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    ER142_SCOPE();
++    if (er142Rec)
++    {
++        er142::Capture &cap = er142::Capture::instance();
++        cap.begin(er142::Op::UploadImageNative);
++        cap.put64(bitbltbuf);
++        cap.put64(trxpos);
++        cap.put64(trxreg);
++        cap.put64(trxdir);
++        cap.put32(data ? sizeBytes : 0u);
++        cap.putBytes(data, data ? sizeBytes : 0u);
++        cap.end();
++    }
+     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
+ }
+ 
+@@ -1074,6 +1166,15 @@
+ void GS::writeRegister(uint8_t regAddr, uint64_t value)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    ER142_SCOPE();
++    if (er142Rec)
++    {
++        er142::Capture &cap = er142::Capture::instance();
++        cap.begin(er142::Op::WriteRegister);
++        cap.put8(regAddr);
++        cap.put64(value);
++        cap.end();
++    }
+     writeRegisterUnlocked(regAddr, value);
+ }
+ 
+@@ -1629,19 +1730,53 @@
+ bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+-    return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
++    ER142_SCOPE();
++    const bool result = m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
++    if (er142Rec)
++    {
++        er142::Capture &cap = er142::Capture::instance();
++        cap.begin(er142::Op::ClearFbContext);
++        cap.put32(contextIndex);
++        cap.put32(rgba);
++        cap.put8(result ? 1u : 0u);
++        cap.end();
++    }
++    return result;
+ }
+ 
+ bool GS::clearActiveFramebuffer(uint32_t rgba)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+-    return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
++    ER142_SCOPE();
++    const bool result = m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
++    if (er142Rec)
++    {
++        er142::Capture &cap = er142::Capture::instance();
++        cap.begin(er142::Op::ClearActiveFb);
++        cap.put32(rgba);
++        cap.put8(result ? 1u : 0u);
++        cap.end();
++    }
++    return result;
+ }
+ 
+ uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+-    return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
++    ER142_SCOPE();
++    const uint32_t result = m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
++    if (er142Rec)
++    {
++        uint8_t digest[32];
++        er142::sha256(dst, (dst && result) ? result : 0u, digest);
++        er142::Capture &cap = er142::Capture::instance();
++        cap.begin(er142::Op::ConsumeLocalToHost);
++        cap.put32(maxBytes);
++        cap.put32(result);
++        cap.putBytes(digest, 32);
++        cap.end();
++    }
++    return result;
+ }
+ 
+ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
+@@ -1682,6 +1817,19 @@
+ void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    ER142_SCOPE();
++    if (er142Rec)
++    {
++        er142::Capture &cap = er142::Capture::instance();
++        cap.begin(er142::Op::WriteVram);
++        cap.put32(psm);
++        cap.put32(base);
++        cap.put32(bw);
++        cap.put32(x);
++        cap.put32(y);
++        cap.put32(value);
++        cap.end();
++    }
+     if (m_backend)
+         m_backend->WriteVram(psm, base, bw, x, y, value);
+ }
+@@ -1745,3 +1893,86 @@
+         m_hasPreferredDisplaySource = true;
+     }
+ }
++
++// ---- ER-142 local: GS capture / replay state ----
++// Frontend blob v1: "FE01", then every member that a later GS call can read, as raw bytes in this order. The debug
++// history and the upload counters are left out (diagnostics only); the latched host frame is left out (it is an
++// output: the next latch replaces it).
++namespace
++{
++    constexpr uint32_t kEr142FrontendTag = 0x31304546u; // "FE01"
++}
++
++#define ER142_FRONTEND_MEMBERS(X)                                                                                   \
++    X(m_ctx) X(m_prim) X(m_primRegister) X(m_prmodeRegister)                                                        \
++    X(m_curR) X(m_curG) X(m_curB) X(m_curA) X(m_curQ) X(m_curS) X(m_curT) X(m_curU) X(m_curV) X(m_curFog)            \
++    X(m_fogR) X(m_fogG) X(m_fogB) X(m_prmodecont) X(m_pabe) X(m_scanmsk) X(m_dimx) X(m_dthe) X(m_colclamp)          \
++    X(m_texa) X(m_texclut) X(m_bitbltbuf) X(m_trxpos) X(m_trxreg) X(m_trxdir)                                       \
++    X(m_vtxQueue) X(m_vtxCount) X(m_vtxIndex)                                                                        \
++    X(m_lastDisplayBaseBytes) X(m_preferredDisplaySourceFrame) X(m_preferredDisplayDestFbp) X(m_hasPreferredDisplaySource)
++
++bool GS::er142SaveState(std::vector<uint8_t> &frontend, std::vector<uint8_t> &backend, std::vector<uint8_t> &vram)
++{
++    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (!m_backend)
++        return false;
++    frontend.clear();
++    auto put = [&](const void *p, size_t n) {
++        const uint8_t *b = static_cast<const uint8_t *>(p);
++        frontend.insert(frontend.end(), b, b + n);
++    };
++    put(&kEr142FrontendTag, sizeof(kEr142FrontendTag));
++#define ER142_PUT(m) put(&m, sizeof(m));
++    ER142_FRONTEND_MEMBERS(ER142_PUT)
++#undef ER142_PUT
++    m_backend->Flush();
++    m_backend->Sync(GSSyncReason::DebugReadback);
++    if (!m_backend->SaveCaptureState(backend))
++        return false;
++    m_backend->SnapshotVram(vram);
++    return !vram.empty();
++}
++
++bool GS::er142LoadState(const std::vector<uint8_t> &frontend, const std::vector<uint8_t> &backend, const std::vector<uint8_t> &vram)
++{
++    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (!m_backend || !m_localMemoryStorage || vram.size() != m_localMemorySize)
++        return false;
++    size_t expected = sizeof(kEr142FrontendTag);
++#define ER142_SIZE(m) expected += sizeof(m);
++    ER142_FRONTEND_MEMBERS(ER142_SIZE)
++#undef ER142_SIZE
++    if (frontend.size() != expected)
++        return false;
++    uint32_t tag = 0u;
++    std::memcpy(&tag, frontend.data(), sizeof(tag));
++    if (tag != kEr142FrontendTag)
++        return false;
++    const uint8_t *p = frontend.data() + sizeof(tag);
++#define ER142_GET(m) std::memcpy(&m, p, sizeof(m)); p += sizeof(m);
++    ER142_FRONTEND_MEMBERS(ER142_GET)
++#undef ER142_GET
++    if (!m_backend->LoadCaptureState(backend.data(), backend.size()))
++        return false;
++    std::memcpy(m_localMemoryStorage, vram.data(), vram.size());
++    return true;
++}
++
++void GS::er142PresentationDigest(er142::PresentDigest &out) const
++{
++    std::lock_guard<std::mutex> lock(m_presentationMutex);
++    out = {};
++    out.hasFrame = m_hasHostPresentationFrame ? 1u : 0u;
++    out.width = m_hostPresentationWidth;
++    out.height = m_hostPresentationHeight;
++    out.displayFbp = m_hostPresentationDisplayFbp;
++    out.sourceFbp = m_hostPresentationSourceFbp;
++    out.usedPreferred = m_hostPresentationUsedPreferred ? 1u : 0u;
++    out.pixelBytes = static_cast<uint32_t>(m_hostPresentationFrame.size());
++    er142::sha256(m_hostPresentationFrame.data(), m_hostPresentationFrame.size(), out.sha256);
++}
++
++uint64_t GS::er142PrivTick() const
++{
++    return m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_acquire) : 0u;
++}
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-23 17:10:28.937301000 -0500
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-23 17:06:03.353121600 -0500
+@@ -5,6 +5,7 @@
+ #include "game_overrides.h"
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
++#include "runtime/gs/er142_gs_capture.h"
+ #include "runtime/ee_scheduler.h"
+ #include "ThreadNaming.h"
+ #include "Kernel/Stubs/Audio.h"
+@@ -2426,6 +2427,9 @@
+         });
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
++        // ER-142 local: F9 arms a GS capture (only with PS2X_GS_CAPTURE set).
++        if (er142::Capture::on() && IsKeyPressed(KEY_F9))
++            er142::Capture::instance().arm();
+         UploadFrame(frameTex, this, presentWidth, presentHeight);
+ 
+         BeginDrawing();
+diff -ruN a/ps2xRuntime/tools/er142_gs_replay.cpp b/ps2xRuntime/tools/er142_gs_replay.cpp
+--- a/ps2xRuntime/tools/er142_gs_replay.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/tools/er142_gs_replay.cpp	2026-11-23 17:07:29.238300000 -0500
+@@ -0,0 +1,536 @@
++// ER-142 local (Ringsmith): offline replay of a GS capture (runtime/gs/er142_gs_capture.h) through the GS frontend
++// and the CPU backend of the ps2_runtime library the game links. Restores the captured start state, feeds every
++// recorded GS call in order, then hashes local memory (SHA-256) and compares it, and every live result recorded in
++// the capture (presented frames, local-to-host bytes, call results), with the game's own. Repeats the replay and
++// reports the time per replay.
++//
++// er142_gs_replay <capture.er142gs> [--repeat N] [--dump-vram FILE] [--dump-frame FILE.ppm] [--quiet]
++// Exit code: 0 = every replay matches the live end state and each other; 1 = a mismatch; 2 = usage / file error.
++
++#include "runtime/gs/er142_gs_capture.h"
++#include "runtime/gs/gs_frontend.h"
++#include "runtime/ps2_memory.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace
++{
++    struct Reader
++    {
++        const uint8_t *p;
++        const uint8_t *end;
++        bool ok = true;
++
++        bool need(size_t n)
++        {
++            if (!ok || static_cast<size_t>(end - p) < n)
++                ok = false;
++            return ok;
++        }
++        uint8_t u8()
++        {
++            if (!need(1))
++                return 0;
++            return *p++;
++        }
++        uint32_t u32()
++        {
++            uint32_t v = 0;
++            if (need(4))
++            {
++                std::memcpy(&v, p, 4);
++                p += 4;
++            }
++            return v;
++        }
++        uint64_t u64()
++        {
++            uint64_t v = 0;
++            if (need(8))
++            {
++                std::memcpy(&v, p, 8);
++                p += 8;
++            }
++            return v;
++        }
++        const uint8_t *bytes(size_t n)
++        {
++            if (!need(n))
++                return nullptr;
++            const uint8_t *r = p;
++            p += n;
++            return r;
++        }
++        std::vector<uint8_t> blob32()
++        {
++            const uint32_t n = u32();
++            const uint8_t *b = bytes(n);
++            return b ? std::vector<uint8_t>(b, b + n) : std::vector<uint8_t>();
++        }
++    };
++
++    struct ReplayOp
++    {
++        er142::Op op{};
++        uint64_t a = 0, b = 0, c = 0, d = 0;       // integer arguments
++        uint32_t e = 0, f = 0;                      // more arguments
++        const uint8_t *data = nullptr;              // payload, 16-byte aligned copy
++        uint32_t size = 0;
++        er142::PresentDigest digest{};              // Latch: live digest
++        uint8_t liveSha[32]{};                      // ConsumeLocalToHost: live bytes digest
++        uint8_t liveResult = 0;
++    };
++
++    const char *opName(er142::Op op)
++    {
++        switch (op)
++        {
++        case er142::Op::GifPacket: return "GifPacket";
++        case er142::Op::NativePackedGif: return "NativePackedGif";
++        case er142::Op::UploadImageNative: return "UploadImageNative";
++        case er142::Op::WriteRegister: return "WriteRegister";
++        case er142::Op::ResetBackend: return "ResetBackend";
++        case er142::Op::Reset: return "Reset";
++        case er142::Op::Latch: return "Latch";
++        case er142::Op::ClearFbContext: return "ClearFbContext";
++        case er142::Op::ClearActiveFb: return "ClearActiveFb";
++        case er142::Op::ConsumeLocalToHost: return "ConsumeLocalToHost";
++        case er142::Op::WriteVram: return "WriteVram";
++        case er142::Op::Priv: return "Priv";
++        case er142::Op::Mxcsr: return "Mxcsr";
++        }
++        return "?";
++    }
++
++    bool digestEqual(const er142::PresentDigest &x, const er142::PresentDigest &y)
++    {
++        return x.hasFrame == y.hasFrame && x.width == y.width && x.height == y.height &&
++               x.displayFbp == y.displayFbp && x.sourceFbp == y.sourceFbp && x.usedPreferred == y.usedPreferred &&
++               x.pixelBytes == y.pixelBytes && std::memcmp(x.sha256, y.sha256, 32) == 0;
++    }
++
++    int usage()
++    {
++        std::cerr << "usage: er142_gs_replay <capture.er142gs> [--repeat N] [--dump-vram FILE] [--dump-frame FILE.ppm] [--quiet]\n";
++        return 2;
++    }
++}
++
++int main(int argc, char **argv)
++{
++    // The replay must never record: the GS constructor path reads PS2X_GS_CAPTURE.
++#if defined(_WIN32)
++    _putenv("PS2X_GS_CAPTURE=");
++#else
++    unsetenv("PS2X_GS_CAPTURE");
++#endif
++
++    if (argc < 2)
++        return usage();
++    std::string capturePath;
++    std::string dumpVram, dumpFrame;
++    int repeat = 5;
++    bool quiet = false;
++    for (int i = 1; i < argc; ++i)
++    {
++        const std::string arg = argv[i];
++        if (arg == "--repeat" && i + 1 < argc)
++            repeat = std::max(1, std::atoi(argv[++i]));
++        else if (arg == "--dump-vram" && i + 1 < argc)
++            dumpVram = argv[++i];
++        else if (arg == "--dump-frame" && i + 1 < argc)
++            dumpFrame = argv[++i];
++        else if (arg == "--quiet")
++            quiet = true;
++        else if (!arg.empty() && arg[0] != '-' && capturePath.empty())
++            capturePath = arg;
++        else
++            return usage();
++    }
++
++    std::ifstream in(capturePath, std::ios::binary);
++    if (!in)
++    {
++        std::cerr << "cannot open " << capturePath << "\n";
++        return 2;
++    }
++    std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++    uint8_t fileSha[32];
++    er142::sha256(file.data(), file.size(), fileSha);
++
++    Reader r{file.data(), file.data() + file.size()};
++    const uint8_t *magic = r.bytes(8);
++    if (!magic || std::memcmp(magic, er142::kMagic, 8) != 0)
++    {
++        std::cerr << "not an ER-142 GS capture\n";
++        return 2;
++    }
++    const uint32_t version = r.u32();
++    if (version != er142::kVersion)
++    {
++        std::cerr << "capture format version " << version << ", this tool reads " << er142::kVersion << "\n";
++        return 2;
++    }
++    const uint32_t layoutCount = r.u32();
++    std::vector<uint32_t> layout(layoutCount);
++    for (uint32_t &v : layout)
++        v = r.u32();
++    if (layout != er142::layoutFingerprint())
++    {
++        std::cerr << "struct layout differs from this build: the capture was made by a build with other GS types\n";
++        return 2;
++    }
++    const uint32_t metaLen = r.u32();
++    const uint8_t *metaBytes = r.bytes(metaLen);
++    const std::string meta = metaBytes ? std::string(reinterpret_cast<const char *>(metaBytes), metaLen) : "";
++    const uint64_t startTick = r.u64();
++    const uint32_t framesWanted = r.u32();
++    const uint32_t framesDone = r.u32();
++    const uint32_t startMxcsr = r.u32();
++    uint64_t priv[er142::kPrivWords];
++    for (uint64_t &w : priv)
++        w = r.u64();
++    const std::vector<uint8_t> feState = r.blob32();
++    const std::vector<uint8_t> beState = r.blob32();
++    const std::vector<uint8_t> startVram = r.blob32();
++    const uint64_t opsLen = r.u64();
++    const uint64_t opCount = r.u64();
++    const uint8_t *opsBytes = r.bytes(static_cast<size_t>(opsLen));
++    const std::vector<uint8_t> liveEndVram = r.blob32();
++    const uint8_t *liveEndShaP = r.bytes(32);
++    if (!r.ok || !opsBytes || !liveEndShaP || startVram.empty())
++    {
++        std::cerr << "truncated capture\n";
++        return 2;
++    }
++    uint8_t liveEndSha[32];
++    std::memcpy(liveEndSha, liveEndShaP, 32);
++
++    // Decode the op stream once; payloads go to 16-byte aligned storage (outside the timed loop).
++    std::vector<ReplayOp> ops;
++    ops.reserve(static_cast<size_t>(opCount));
++    size_t arenaBytes = 0;
++    {
++        Reader s{opsBytes, opsBytes + opsLen};
++        while (s.ok && s.p < s.end)
++        {
++            s.u8();
++            const uint32_t len = s.u32();
++            s.bytes(len);
++            arenaBytes += (static_cast<size_t>(len) + 15u) & ~size_t(15);
++        }
++    }
++    std::unique_ptr<uint8_t[]> arenaRaw(new uint8_t[arenaBytes + 16u]);
++    uint8_t *arena = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(arenaRaw.get()) + 15u) & ~uintptr_t(15));
++    size_t arenaPos = 0;
++    std::map<std::string, std::pair<uint64_t, uint64_t>> opStats;
++    {
++        Reader s{opsBytes, opsBytes + opsLen};
++        while (s.ok && s.p < s.end)
++        {
++            ReplayOp o;
++            o.op = static_cast<er142::Op>(s.u8());
++            const uint32_t len = s.u32();
++            const uint8_t *payload = s.bytes(len);
++            if (!payload)
++                break;
++            Reader q{payload, payload + len};
++            auto takeData = [&](uint32_t n) {
++                const uint8_t *b = q.bytes(n);
++                if (!b)
++                    return;
++                std::memcpy(arena + arenaPos, b, n);
++                o.data = n ? arena + arenaPos : nullptr;
++                o.size = n;
++                arenaPos += (static_cast<size_t>(n) + 15u) & ~size_t(15);
++            };
++            switch (o.op)
++            {
++            case er142::Op::GifPacket:
++                takeData(q.u32());
++                break;
++            case er142::Op::NativePackedGif:
++                o.liveResult = q.u8();
++                takeData(q.u32());
++                break;
++            case er142::Op::UploadImageNative:
++                o.a = q.u64(); o.b = q.u64(); o.c = q.u64(); o.d = q.u64();
++                takeData(q.u32());
++                break;
++            case er142::Op::WriteRegister:
++                o.a = q.u8(); o.b = q.u64();
++                break;
++            case er142::Op::ResetBackend:
++            case er142::Op::Reset:
++                break;
++            case er142::Op::Latch:
++                o.a = q.u64();
++                o.digest.hasFrame = q.u8();
++                o.digest.width = q.u32();
++                o.digest.height = q.u32();
++                o.digest.displayFbp = q.u32();
++                o.digest.sourceFbp = q.u32();
++                o.digest.usedPreferred = q.u8();
++                o.digest.pixelBytes = q.u32();
++                if (const uint8_t *sha = q.bytes(32))
++                    std::memcpy(o.digest.sha256, sha, 32);
++                break;
++            case er142::Op::ClearFbContext:
++                o.e = q.u32(); o.f = q.u32(); o.liveResult = q.u8();
++                break;
++            case er142::Op::ClearActiveFb:
++                o.e = q.u32(); o.liveResult = q.u8();
++                break;
++            case er142::Op::ConsumeLocalToHost:
++                o.e = q.u32(); o.f = q.u32();
++                if (const uint8_t *sha = q.bytes(32))
++                    std::memcpy(o.liveSha, sha, 32);
++                break;
++            case er142::Op::WriteVram:
++                o.a = q.u32(); o.b = q.u32(); o.c = q.u32(); o.d = q.u32(); o.e = q.u32(); o.f = q.u32();
++                break;
++            case er142::Op::Priv:
++                // pmode, smode2, dispfb1, display1, dispfb2, display2, bgcolor: kept in the arena
++                takeData(56);
++                break;
++            case er142::Op::Mxcsr:
++                o.e = q.u32();
++                break;
++            default:
++                std::cerr << "unknown op " << static_cast<int>(o.op) << " at record " << ops.size() << "\n";
++                return 2;
++            }
++            if (!q.ok || q.p != q.end)
++            {
++                std::cerr << "malformed record " << ops.size() << " (" << opName(o.op) << ")\n";
++                return 2;
++            }
++            auto &st = opStats[opName(o.op)];
++            st.first += 1;
++            st.second += o.size;
++            ops.push_back(o);
++        }
++        if (!s.ok || ops.size() != opCount)
++        {
++            std::cerr << "op stream: decoded " << ops.size() << " of " << opCount << " records\n";
++            return 2;
++        }
++    }
++
++    if (!quiet)
++    {
++        std::cout << "capture  " << capturePath << "\n";
++        std::cout << "file     " << file.size() << " bytes, SHA-256 " << er142::hex(fileSha, 32) << "\n";
++        std::cout << "meta     " << meta;
++        std::cout << "start    VBlank tick " << startTick << ", frames " << framesDone << " of " << framesWanted
++                  << ", MXCSR 0x" << std::hex << startMxcsr << std::dec << "\n";
++        std::cout << "ops      " << ops.size() << " records, " << opsLen << " bytes\n";
++        for (const auto &kv : opStats)
++            std::cout << "  " << kv.first << ": " << kv.second.first << " (" << kv.second.second << " payload bytes)\n";
++        std::cout << "live end VRAM SHA-256 " << er142::hex(liveEndSha, 32) << "\n";
++    }
++
++    std::vector<uint8_t> vram(startVram.size(), 0u);
++    std::unique_ptr<GSRegisters> regs(new GSRegisters());
++    std::memset(static_cast<void *>(regs.get()), 0, sizeof(GSRegisters));
++    regs->csr.store(0);
++    regs->vsyncTick.store(0);
++    std::unique_ptr<GS> gs(new GS());
++    gs->init(vram.data(), static_cast<uint32_t>(vram.size()), regs.get());
++
++    const uint32_t toolMxcsr = er142::readMxcsr();
++    std::vector<uint8_t> scratch;
++    std::vector<double> times, latchTimes;
++    std::vector<std::string> endHashes;
++    bool allMatch = true;
++    std::vector<uint8_t> lastVram;
++
++    for (int rep = 0; rep < repeat; ++rep)
++    {
++        er142::wordsToPriv(priv, *regs);
++        if (!gs->er142LoadState(feState, beState, startVram))
++        {
++            std::cerr << "cannot restore the captured state (layout or backend mismatch)\n";
++            return 2;
++        }
++        uint64_t latchMismatch = 0, resultMismatch = 0, l2hMismatch = 0;
++        int64_t firstMismatch = -1;
++        double latchSeconds = 0.0;
++
++        er142::writeMxcsr(startMxcsr);
++        const auto t0 = std::chrono::steady_clock::now();
++        for (size_t i = 0; i < ops.size(); ++i)
++        {
++            const ReplayOp &o = ops[i];
++            switch (o.op)
++            {
++            case er142::Op::GifPacket:
++                gs->processGIFPacket(o.data, o.size);
++                break;
++            case er142::Op::NativePackedGif:
++                if ((gs->processNativePackedGIFPacket(o.data, o.size) ? 1u : 0u) != o.liveResult)
++                {
++                    ++resultMismatch;
++                    if (firstMismatch < 0) firstMismatch = static_cast<int64_t>(i);
++                }
++                break;
++            case er142::Op::UploadImageNative:
++                gs->uploadImageNative(o.a, o.b, o.c, o.d, o.data, o.size);
++                break;
++            case er142::Op::WriteRegister:
++                gs->writeRegister(static_cast<uint8_t>(o.a), o.b);
++                break;
++            case er142::Op::ResetBackend:
++                gs->resetBackendState();
++                break;
++            case er142::Op::Reset:
++                gs->reset();
++                break;
++            case er142::Op::Latch:
++            {
++                const auto l0 = std::chrono::steady_clock::now();
++                regs->vsyncTick.store(o.a, std::memory_order_release);
++                gs->latchHostPresentationFrame();
++                er142::PresentDigest dg{};
++                gs->er142PresentationDigest(dg);
++                latchSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - l0).count();
++                if (!digestEqual(dg, o.digest))
++                {
++                    ++latchMismatch;
++                    if (firstMismatch < 0) firstMismatch = static_cast<int64_t>(i);
++                }
++                break;
++            }
++            case er142::Op::ClearFbContext:
++                if ((gs->clearFramebufferContext(o.e, o.f) ? 1u : 0u) != o.liveResult)
++                {
++                    ++resultMismatch;
++                    if (firstMismatch < 0) firstMismatch = static_cast<int64_t>(i);
++                }
++                break;
++            case er142::Op::ClearActiveFb:
++                if ((gs->clearActiveFramebuffer(o.e) ? 1u : 0u) != o.liveResult)
++                {
++                    ++resultMismatch;
++                    if (firstMismatch < 0) firstMismatch = static_cast<int64_t>(i);
++                }
++                break;
++            case er142::Op::ConsumeLocalToHost:
++            {
++                scratch.assign(o.e, 0u);
++                const uint32_t got = gs->consumeLocalToHostBytes(scratch.empty() ? nullptr : scratch.data(), o.e);
++                uint8_t sha[32];
++                er142::sha256(scratch.data(), got, sha);
++                if (got != o.f || std::memcmp(sha, o.liveSha, 32) != 0)
++                {
++                    ++l2hMismatch;
++                    if (firstMismatch < 0) firstMismatch = static_cast<int64_t>(i);
++                }
++                break;
++            }
++            case er142::Op::WriteVram:
++                gs->WriteVram(static_cast<uint32_t>(o.a), static_cast<uint32_t>(o.b), static_cast<uint32_t>(o.c),
++                              static_cast<uint32_t>(o.d), o.e, o.f);
++                break;
++            case er142::Op::Priv:
++            {
++                uint64_t v[7];
++                std::memcpy(v, o.data, sizeof(v));
++                regs->pmode = v[0];
++                regs->smode2 = v[1];
++                regs->dispfb1 = v[2];
++                regs->display1 = v[3];
++                regs->dispfb2 = v[4];
++                regs->display2 = v[5];
++                regs->bgcolor = v[6];
++                break;
++            }
++            case er142::Op::Mxcsr:
++                er142::writeMxcsr(o.e);
++                break;
++            }
++        }
++        const auto t1 = std::chrono::steady_clock::now();
++        er142::writeMxcsr(toolMxcsr);
++
++        std::vector<uint8_t> fe2, be2, vramNow;
++        gs->er142SaveState(fe2, be2, vramNow);
++        uint8_t sha[32];
++        er142::sha256(vramNow.data(), vramNow.size(), sha);
++        const bool liveMatch = std::memcmp(sha, liveEndSha, 32) == 0;
++        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
++        times.push_back(ms);
++        latchTimes.push_back(latchSeconds * 1000.0);
++        endHashes.push_back(er142::hex(sha, 32));
++        const bool repOk = liveMatch && latchMismatch == 0 && resultMismatch == 0 && l2hMismatch == 0;
++        allMatch = allMatch && repOk;
++
++        std::cout << "replay " << rep + 1 << ": " << ms << " ms (latches " << latchSeconds * 1000.0
++                  << " ms), end VRAM SHA-256 " << endHashes.back() << (liveMatch ? " = live" : " != LIVE")
++                  << ", latch mismatches " << latchMismatch << ", result mismatches " << resultMismatch
++                  << ", local-to-host mismatches " << l2hMismatch;
++        if (firstMismatch >= 0)
++            std::cout << " (first at record " << firstMismatch << ", " << opName(ops[firstMismatch].op) << ")";
++        std::cout << "\n";
++        if (!liveMatch && liveEndVram.size() == vramNow.size())
++        {
++            size_t diff = 0, first = SIZE_MAX;
++            for (size_t k = 0; k < vramNow.size(); ++k)
++                if (vramNow[k] != liveEndVram[k])
++                {
++                    ++diff;
++                    if (first == SIZE_MAX) first = k;
++                }
++            std::cout << "  " << diff << " bytes differ from the live end VRAM, first at byte 0x" << std::hex << first
++                      << std::dec << " (block 0x" << std::hex << (first / 256u) << std::dec << ")\n";
++        }
++        lastVram.swap(vramNow);
++    }
++
++    bool repsIdentical = true;
++    for (const std::string &h : endHashes)
++        repsIdentical = repsIdentical && (h == endHashes.front());
++
++    std::vector<double> sorted = times;
++    std::sort(sorted.begin(), sorted.end());
++    const double median = sorted[sorted.size() / 2];
++    std::vector<double> sortedLatch = latchTimes;
++    std::sort(sortedLatch.begin(), sortedLatch.end());
++    std::cout << "summary: " << repeat << " replays, ms per replay min " << sorted.front() << " median " << median
++              << " max " << sorted.back() << " (latches median " << sortedLatch[sortedLatch.size() / 2]
++              << " ms); replays identical: " << (repsIdentical ? "yes" : "NO")
++              << "; all match the live run: " << (allMatch ? "yes" : "NO") << "\n";
++
++    if (!dumpVram.empty())
++    {
++        std::ofstream o(dumpVram, std::ios::binary);
++        o.write(reinterpret_cast<const char *>(lastVram.data()), static_cast<std::streamsize>(lastVram.size()));
++    }
++    if (!dumpFrame.empty())
++    {
++        std::vector<uint8_t> px;
++        uint32_t w = 0, h = 0;
++        if (gs->copyLatchedHostPresentationFrame(px, w, h))
++        {
++            std::ofstream o(dumpFrame, std::ios::binary);
++            o << "P6\n" << w << " " << h << "\n255\n";
++            for (size_t k = 0; k + 3 < px.size(); k += 4)
++                o.write(reinterpret_cast<const char *>(&px[k]), 3);
++        }
++        else
++        {
++            std::cout << "no latched frame to dump\n";
++        }
++    }
++    return (allMatch && repsIdentical) ? 0 : 1;
++}

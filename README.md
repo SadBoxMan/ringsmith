@@ -11,7 +11,7 @@ up to the split (ER-110, Sun 22 Nov 2026); from then on this one holds only the 
 **No game data is included or ever will be.** You need your own copy of the US disc. Nothing from the disc, no
 executable, module, asset, capture or audio is in this repository or its history.
 
-## Status (Mon 23 Nov 2026, after ER-037)
+## Status (Mon 23 Nov 2026, after ER-142)
 
 The main executable's 3,609 functions (our decomp's split) go through PS2Recomp with 0 unhandled instructions:
 3,370 recompiled, 239 bound to the runtime's HLE stubs (ER-103's count); they link into a native Windows
@@ -23,14 +23,16 @@ movie (ER-030). PCSX2 memory cards can be imported as read-only copies (optional
 128-bit address alignment; `docs/recomp_opcodes.md`); the attack animations now play normally (the `cvt.w.s` fix
 did it: ER-037's blind A/B). ER-037's opcode test harness (`tools/recomp/optest/`) compares 34 opcode kernels with
 PCSX2 bit for bit: the fixed opcodes agree; the VU0 divide unit, float-to-int saturation, compares on edge values
-and the rounding mode still differ (`docs/recomp_opcodes.md` section 7).
+and the rounding mode still differ (`docs/recomp_opcodes.md` section 7). ER-142 added an optional GS capture
+(`PS2X_GS_CAPTURE`, F9) and an offline replay benchmark (`er142_gs_replay`): a captured gameplay frame replays to the
+live game's own VRAM hash every time, so GS speed work can be proven pixel-identical and timed.
 Details and every measurement: `docs/recomp_spike.md`.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `tools/recomp/` | our scripts (`syms_to_csv.py`, `make_configs.py`, `opcode_scan.py`, `ps2mc.py`, the two build `.bat` files; the ER-104 profiler `er104_sampler.cpp` with `er104_report.py` and `er104_fps.py`; the ER-037 A/B scripts `er037_ab_*`) and one note per runtime patch (`ER-*.md`) |
+| `tools/recomp/` | our scripts (`syms_to_csv.py`, `make_configs.py`, `opcode_scan.py`, `ps2mc.py`, the two build `.bat` files; the ER-104 profiler `er104_sampler.cpp` with `er104_report.py` and `er104_fps.py`; the ER-037 A/B scripts `er037_ab_*`; `build_gs_replay.bat` for the ER-142 replay tool) and one note per runtime patch (`ER-*.md`) |
 | `tools/recomp/optest/` | the opcode test harness (ER-037): kernel ELF generator, PCSX2 PINE runner, recomp runner, `compare.py` |
 | `patches/` | the local PS2Recomp patches, apply order and method in `patches/README.md` |
 | `docs/recomp_spike.md` | the port's main record: the spike, every boot fix, runs, what is not verified |

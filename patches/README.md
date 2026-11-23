@@ -22,23 +22,24 @@ Each card's notes are in `tools/recomp/ER-*.md` and `docs/recomp_spike.md` (the 
 | 11 | `er030_zte_off.patch` | fix | ER-030: TEST.ZTE = 0 means no depth test and no Z write (the movie pictures draw) (spike 16) | after 6 | 7f04cab9 |
 | 12 | `er104_speed.patch` | speed-up (no result change; `PS2X_SPEEDUPS=0` = original code) | ER-104: VU1 commit pass skipped while nothing is due, XGKICK without the 64 KiB clear, exact inline `lroundf` in bilinear filtering, CMake option `PS2X_RUNTIME_OB2` (`/Ob2` for the runtime; ON in `tools/recomp/build_game.bat`) (spike 17) | after 11 | e887a7b5 |
 | 13 | `er036_opcode_fixes.patch` | fix | ER-036: `sqrt.s` reads ft (was `$f0`), `cvt.w.s` truncates toward zero and saturates (was round to nearest), `lq` / `sq` / `lqc2` / `sqc2` drop the low 4 address bits, with a counter of unaligned addresses per PC (`PS2X_LOG_UNALIGNED128=1` prints them); translator and runtime macros, so `ps2_recomp` is rebuilt and the C++ regenerated (spike 18) | e563698 | abba3179 |
+| 14 | `er142_gs_capture.patch` | diagnostic (off by default) | ER-142: GS capture (`PS2X_GS_CAPTURE=<folder>`, F9 or `PS2X_GS_CAPTURE_AT` arms; one game frame per capture by default) and the offline replay benchmark `er142_gs_replay` (CMake target, not built by default; `tools/recomp/build_gs_replay.bat`): replays a capture through the same GS frontend and CPU backend, hashes local memory and compares it and every presented frame with the live run (spike 19, `tools/recomp/ER-142_gs_capture.md`) | after 13 | ee21782c |
 
 Patch 13 (ER-036) changes the translator as well as the runtime: after applying it, rebuild `ps2_recomp` and
 regenerate the C++ (`tools/recomp/ER-036_opcode_fixes.md`). The fixes keep the as-shipped path where the runtime offers a choice; the run conveniences change only how a local
-run looks (window position, input, sound) and are optional. The speed-up (12) changes host time only; `PS2X_SPEEDUPS=0`
+run looks (window position, input, sound) and are optional. The capture (14) does nothing unless `PS2X_GS_CAPTURE` is set. The speed-up (12) changes host time only; `PS2X_SPEEDUPS=0`
 runs the original code and `PS2X_SPEEDUPS=check` re-checks that nothing changes (spike 17.3).
 
 ## How to apply (checked by ER-110, Sun 22 Nov 2026)
 
 Two formats, because the cards wrote them two ways: files with `index` lines are `git diff` output with LF lines;
-the others (3, 5, 6, 7, ER-030's 11 and ER-104's 12) are `diff -u` output with CRLF lines, like the CRLF checkout they were made on. On a fresh
+the others (3, 5, 6, 7, ER-030's 11, ER-104's 12 and ER-142's 14) are `diff -u` output with CRLF lines (14 keeps each file's own line ends: `ps2_runtime.cpp` is LF), like the CRLF checkout they were made on. On a fresh
 CRLF checkout of e563698 (Git for Windows default `core.autocrlf=true`), in order:
 
 ```
 git -C C:\rs\recomp\PS2Recomp checkout e563698
 rem files with "index" lines (1, 2, 4, 8, 9, 10, 13):
 git apply --ignore-whitespace <patch>
-rem the plain diffs (3, 5, 6, 7, 11, 12), MSYS2 GNU patch:
+rem the plain diffs (3, 5, 6, 7, 11, 12, 14), MSYS2 GNU patch:
 patch -p1 --binary < <patch>
 ```
 
