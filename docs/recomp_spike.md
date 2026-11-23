@@ -1093,3 +1093,96 @@ isolated; the reading that it is MulMatrix is **Unconfirmed**. The sky is drawn 
   console (by the shipped code); the handler stops at the first unreadable vertex instead.
 - The vf0 fix: only that the six created threads exist; whether they run VU0 code was not checked.
 - `ps2x_tests` not run.
+
+## 16. ER-030: the movie pictures (Sun 22 and Mon 23 Nov 2026)
+
+Written by ER-030 (Opus 5.5, high), work Sun 22 Nov 2026, 18:04 Eastern, to Mon 23 Nov, about 02:45 Eastern (with a
+break from about 21:30 to 02:10, LuciDin away). Question: why are the movie pictures invisible since ER-058's
+presenter fix (12.5)? **Short answer: one runtime fault. The movie player's draw env sets TEST_1 = 0 (depth test
+off); PS2Recomp's CPU GS backend ignored TEST.ZTE and read ZTST 0 as NEVER, so not one movie sprite pixel was ever
+written. With ZTE honoured (eleventh local patch `patches/er030_zte_off.patch`, described in
+`tools/recomp/ER-030_zte_patch.md`) the Agetec logo, the opening FMV and the attract loop's movies show, matching
+PCSX2; the FromSoftware logo, the title and gameplay draw as before.** The "correct half picture" seen before ER-058
+was not the movie's output at all, but its raw texture upload in VRAM below the field buffers (16.2).
+
+### 16.1 How the player draws a picture (read from our split's asm; role names Unofficial)
+
+| Address | What it does |
+|---|---|
+| `func_001C53D8` | setup: `func_001C5F40(env D_0034D020, x 0, y 0, w 640, h 448, 640, 448)`, `func_001C6530` (clear), then per display slot two packets from `func_001C6160`: at slot + 0x40 with flag 0, at slot + 0x1AB40 with flag 1 |
+| `func_001C5F40` | env +0x28 = 0 and +0x2C = 0x46 (the two field buffers' FBP), `sceGsResetGraph(0, 1, 2, 1)`, `sceGsSetDefDispEnv(env, CT32, 640, 224, 0, 0)`, DISPFB FBW 10, `sceGsPutDispEnv`; then a GIF packet (D2 normal mode, 6 qwords) with PRMODECONT 1, **XYOFFSET_1 (0, 0)**, **FRAME_1 FBP 0 FBW 10 CT32**, **TEST_1 = 0**, CLAMP_1 clamp / clamp. No ZBUF write |
+| `func_001C6530` | GIF packet (7 qwords): SCISSOR_1 0..640 / 0..896, a clear sprite over 640 x 448, then **SCISSOR_1 0..639 / 0..447** |
+| `func_001C6160` flag 0 (slot + 0x40) | BITBLTBUF DBP 4480 DBW 10 CT32, TRXREG 16 x 16; then 40 columns x 28 rows of: TRXPOS (col * 16, row * 16), TRXDIR 0, IMAGE GIFtag of 64 qwords, REF to the macroblock (1 KiB each); then TEXFLUSH, TEX0_1 (TBP 4480, TBW 10, CT32, 1024 x 1024), TEX1_1 (bilinear), one sprite: XY (0, 224)-(640, 448), UV (0, 1.5)-(640, 449.5) |
+| `func_001C6160` flag 1 (slot + 0x1AB40) | no upload; the same texture state and one sprite XY (0, 0)-(640, 224), UV (0, 0.5)-(640, 448.5) |
+| `func_001C6E30` VBlank handler | reads CSR.FIELD (bit 13). Field 0 and slot state 2: DISPFB FBP = env +0x28 (0), sends the flag-1 packet (lines 0-223 = FBP 0, the picture's even lines), slot state 1. Field 1 and slot state 1: DISPFB FBP = env +0x2C (0x46), sends the flag-0 packet (upload, then lines 224-447 = FBP 0x46, the odd lines), slot state 0; the GIF-end handler `func_001C6F50` then frees the slot |
+
+So one 640-wide frame at FBP 0 holds both 224-line field buffers (FBP 0x46 starts at line 224: 0x46 pages = 7 page
+rows of 32 lines); the sprites shrink the 448-line picture to each field's 224 lines with half-line texture offsets,
+and each field shows the buffer drawn in its own VBlank. The texture at TBP 4480 sits right below the two buffers
+(lines 448-895 of the same 640-wide layout).
+
+### 16.2 Cause and fix
+
+`GSCpuBackend::WritePixel` took the depth method from TEST bits 17-18 (ZTST) alone. TEST_1 = 0 has ZTE 0 (no depth
+test), which the backend read as ZTST 0 = NEVER: every movie pixel was dropped. The GS manual describes ZTE 0 as depth
+test off; PCSX2's software renderer passes every pixel and writes no Z when ZTE = 0 (`GSRendererSW`,
+`GetScanlineGlobalData`). The patch does the same. Not writing Z matters: the player sets no ZBUF and inherits
+libgraph's (ZBP 0x8C after the logo and title, the same address as TBP 4480), so a Z write would overwrite the
+texture being sampled. Whether the console writes Z with ZTE = 0: **Unconfirmed** (PCSX2 does not).
+
+The earlier sightings fit: before ER-058 the presenter read 448 lines from DISPFB; with DISPFB = FBP 0x46 that is
+lines 224-671, whose lower half (lines 448-671) is the top half of the freshly uploaded texture. That is the "top half
+of the Agetec logo, correct, briefly" (ER-018, LuciDin) and the FMV "bottom half correct" (ER-043): the IMAGE upload
+was right all along; the sprites never drew.
+
+### 16.3 Runs (console hidden, killed by PID or closed by LuciDin; LuciDin's yes for each)
+
+| Run | Start (Eastern) | Build | Setup | Result |
+|---|---|---|---|---|
+| 1 | Sun 20:55, 150 s | fix + temporary ZTE counter | muted, secondary monitor, no pad | **Agetec logo (4-10 s), FromSoftware logo, opening FMV (24-98 s: lake, pier, pavilion, the hero, the ring), title, attract Agetec**; an FMV frame matches ER-058's PCSX2 capture (12.4) by eye. Counter: only the movie draws with ZTE 0 (FRAME FBP 0, ZTST 0; ZBUF 0 for the first movie, 0x8C later); logo and title draw with ZTE 1 |
+| 2 | Sun 21:00, 195 s | same | sound on, main monitor, pad on, card `p.ps2` (LuciDin's choice) | LuciDin loaded the Waterfall Cavern save: menus and gameplay draw with ZTE 1 only, so the fix does not change them. LuciDin: a subtle shake of the whole picture (16.4) |
+| 3 | Sun 21:05, 215 s | final (no counter) | muted, main monitor, pad on, `p.ps2` | **Start during the FMV froze the game** on an FMV frame (process alive, one core busy, window responding) (16.4) |
+| 4 | Sun 21:14, 115 s | A/B: without the fix (ER-102 state) | as run 3 | Start skipped the invisible FMV to the title; shake: LuciDin not sure |
+| 5 | Sun 21:23, 185 s | fix + temporary movie state log | as run 3 | Start skipped the FMV (decoder state 1 at VBlank 2978, display queue 5 to 0 in 10 VBlanks, state 3); the attract loop's demo movie (gameplay footage with HUD) shows too; LuciDin loaded the Tower of Storms save. Shake seen on logos and FMV |
+| 6 | Mon 02:21, 195 s | same | as run 3 | three Start skips (FMV, attract Agetec, attract demo), each clean in 10-11 VBlanks; no freeze |
+
+Screenshots `C:\rs\recomp\shots\er030_r*`, contact sheets `er030_r1_sheet.png` to `er030_r5_sheet.png`; logs
+`C:\rs\recomp\er030_r*_*.txt`.
+
+### 16.4 Left open (written down, not traced)
+
+- **Freeze after Start in the opening FMV:** once in five skips with the fix (run 3), none in the four later skips
+  (runs 5, 6), none in one skip without it (run 4). Where it hung is not known (run 3 had no log). A reading to test
+  (**Unconfirmed**): after a skip the decoder thread (priority 0) busy-waits without yielding at 0x001C8B80 until the
+  display queue is empty, and only the VBlank and GIF-end interrupt handlers (queued, run at guest checkpoints) can
+  empty it; the VBlank handler sends only when the HLE `sceGsSyncPath(1)` reports D2 / GIF idle. A window in which a
+  pending transfer is not processed while the decoder spins would hang it, and the extra drawing per field could
+  make that window likelier. The state log (`C:\rs\recomp\scripts\er030_diag2.py`) is ready for the next try.
+- **Subtle picture shake** on the logos and the movies (LuciDin, runs 2 and 5). Not caused by this fix (the logos
+  draw with ZTE 1). Reading (**Unconfirmed**): the display alternates two fields whose content sits half a line
+  apart (the movie's even / odd picture lines; libgraph's half offset for the logo), which a TV interleaves; ER-058's
+  presenter (12.2 item 4, Unofficial) line-doubles each field on its own, so the picture bobs by a line. A bob
+  offset by field in the presenter would be the likely fix.
+- Thin black edges at the left, right and bottom of the movie picture compared with PCSX2's frame: not checked.
+
+### 16.5 Files (outside git)
+
+| File | What |
+|---|---|
+| `C:\rs\recomp\patches\er030_zte_off.patch` | the fix (copy in `patches/`) |
+| `C:\rs\recomp\work_er030\` | `pre\` (the backend before the fix, patch base), `fixed_gs_cpu_backend.cpp`, `pre_diag2\` (scheduler and GS stub before the state log), `r6_state.txt` |
+| `C:\rs\recomp\scripts\er030_fix.py` | makes the fix from the base file (CRLF kept) |
+| `C:\rs\recomp\scripts\er030_diag.py`, `er030_diag2.py` | the temporary ZTE counter and movie state log (insert / `remove`) |
+| `C:\rs\recomp\scripts\er030_run.ps1` | run script (`er102_run.ps1` with `-Diag` for `PS2X_ER030_DIAG=1`) |
+| `C:\rs\recomp\er030_build*.txt`, `er030_r*_*.txt` | build logs (final build `er030_build7_final.txt`, 0 errors) and run logs |
+
+### 16.6 Not verified / Unconfirmed
+
+- Whether the console writes Z with ZTE = 0 (16.2); PCSX2's hardware renderer was not read.
+- The movies compared with PCSX2 by eye only (one FMV frame, the Agetec logo), not pixel by pixel; movie timing and
+  audio not checked (muted, or no sound in the recomp).
+- Gameplay unchanged: shown by the counter for the menus and one save location (run 2, Waterfall Cavern), not for
+  every scene; runs 5 and 6 (Tower of Storms and others) by eye only.
+- The cause of the run 3 freeze and of the shake (16.4).
+- The final build (no diagnostics) ran only in run 3; runs 5 and 6 used the same fix plus the state log.
+- `ps2x_tests` not run.

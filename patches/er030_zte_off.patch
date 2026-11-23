@@ -1,0 +1,28 @@
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-22 21:04:21.539447100 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-22 21:04:21.568587800 -0500
+@@ -892,7 +892,15 @@
+         return;
+     }
+ 
+-    const uint32_t ztestMethod = static_cast<uint32_t>((ctx.test >> 17) & 3u);
++    // ER-030 local: TEST.ZTE (bit 16) = 0 turns the depth test off: every pixel passes and Z is not written
++    // (PCSX2: ztst ALWAYS, zm = 0xffffffff). Upstream read ZTST alone, so TEST = 0 meant NEVER and nothing drew.
++    const bool depthTestEnabled = ((ctx.test >> 16) & 1u) != 0u;
++    const uint32_t ztestMethod = depthTestEnabled ? static_cast<uint32_t>((ctx.test >> 17) & 3u) : 1u;
++    const bool depthWrite = writeMask.writeDepth && depthTestEnabled && !ctx.zbuf.zmask;
++    if (!writeMask.writesFramebuffer() && !depthWrite)
++    {
++        return;
++    }
+     const bool alphaBlendEnabled = state.prim.abe;
+     const bool preserveDestinationAlpha = writeMask.writeRgb && !writeMask.writeAlpha && fpsm == GS_PSM_CT32;
+     const bool destinationAlphaTestNeedsRead = ((ctx.test >> 14) & 0x1u) != 0u && (fpsm == GS_PSM_CT32 || fpsm == GS_PSM_CT16 || fpsm == GS_PSM_CT16S);
+@@ -1021,7 +1029,7 @@
+         WriteVramUnlocked(fpsm, fbp, fbw, x, y, pixel);
+     }
+ 
+-    if (writeMask.writeDepth && !ctx.zbuf.zmask)
++    if (depthWrite)
+     {
+         WriteVramUnlocked(zpsm, zbp, fbw, x, y, z);
+     }

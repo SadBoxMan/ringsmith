@@ -11,13 +11,14 @@ up to the split (ER-110, Sun 22 Nov 2026); from then on this one holds only the 
 **No game data is included or ever will be.** You need your own copy of the US disc. Nothing from the disc, no
 executable, module, asset, capture or audio is in this repository or its history.
 
-## Status (Sun 22 Nov 2026)
+## Status (Mon 23 Nov 2026)
 
 The main executable's 3,609 functions (our decomp's split) go through PS2Recomp with 0 unhandled instructions:
 3,370 recompiled, 239 bound to the runtime's HLE stubs (ER-103's count); they link into a native Windows
-executable. It boots both movies, the FromSoftware logo and the title screen (as on PCSX2), runs the attract loop,
-runs past NEWGAME into the opening cutscene and draws its 3D models (ER-102 / ER-103). Not yet: movie pictures
-(invisible), speed (single-digit FPS), sound. PCSX2 memory cards can be imported as read-only copies (optional).
+executable. It boots and shows both movies (ER-030), the FromSoftware logo and the title screen (as on PCSX2), runs
+the attract loop, runs past NEWGAME into the opening cutscene and draws its 3D models (ER-102 / ER-103). Not yet:
+speed (single-digit FPS), sound; a subtle shake on logos and movies, and one unexplained freeze after skipping a
+movie (ER-030). PCSX2 memory cards can be imported as read-only copies (optional).
 Details and every measurement: `docs/recomp_spike.md`.
 
 ## Layout

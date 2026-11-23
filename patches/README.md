@@ -19,6 +19,7 @@ Each card's notes are in `tools/recomp/ER-*.md` and `docs/recomp_spike.md` (the 
 | 8 | `er074_local_run_audio.patch` | run convenience | ER-074: `PS2X_AUDIO=1` opens the audio device; muted stays the default (spike 13.6) | after 2 | f5997866 |
 | 9 | `er099_mc_import.patch` | feature (optional at run time) | ER-099: `PS2X_MC0_IMPORT` / `PS2X_MC1_IMPORT` import a PCSX2 card as a read-only copy (spike 14) | e563698 | 95efca17 |
 | 10 | `er103_libvu0_vf0.patch` | fix | ER-103 / ER-102: vf0 = (0, 0, 0, 1) in every CPU context (threads too), `sceVu0ClipScreen` / `ClipScreen3` / `ClipAll` handlers as the shipped code (spike 15; the other libvu0 fixes are in `make_configs.py`) | e563698 | 7a74024c |
+| 11 | `er030_zte_off.patch` | fix | ER-030: TEST.ZTE = 0 means no depth test and no Z write (the movie pictures draw) (spike 16) | after 6 | 7f04cab9 |
 
 The fixes keep the as-shipped path where the runtime offers a choice; the run conveniences change only how a local
 run looks (window position, input, sound) and are optional.
@@ -26,14 +27,14 @@ run looks (window position, input, sound) and are optional.
 ## How to apply (checked by ER-110, Sun 22 Nov 2026)
 
 Two formats, because the cards wrote them two ways: files with `index` lines are `git diff` output with LF lines;
-the others (3, 5, 6, 7) are `diff -u` output with CRLF lines, like the CRLF checkout they were made on. On a fresh
+the others (3, 5, 6, 7, and ER-030's 11) are `diff -u` output with CRLF lines, like the CRLF checkout they were made on. On a fresh
 CRLF checkout of e563698 (Git for Windows default `core.autocrlf=true`), in order:
 
 ```
 git -C C:\rs\recomp\PS2Recomp checkout e563698
 rem files with "index" lines (1, 2, 4, 8, 9, 10):
 git apply --ignore-whitespace <patch>
-rem the plain diffs (3, 5, 6, 7), MSYS2 GNU patch:
+rem the plain diffs (3, 5, 6, 7, 11), MSYS2 GNU patch:
 patch -p1 --binary < <patch>
 ```
 
