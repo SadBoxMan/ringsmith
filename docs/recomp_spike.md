@@ -1096,7 +1096,7 @@ isolated; the reading that it is MulMatrix is **Unconfirmed**. The sky is drawn 
 
 ## 16. ER-030: the movie pictures (Sun 22 and Mon 23 Nov 2026)
 
-Written by ER-030 (Opus 5.5, high), work Sun 22 Nov 2026, 18:04 Eastern, to Mon 23 Nov, about 02:45 Eastern (with a
+Written by ER-030 (Opus 5.5, high), work Sun 22 Nov 2026, 18:04 Eastern, to Mon 23 Nov, about 02:30 Eastern (with a
 break from about 21:30 to 02:10, LuciDin away). Question: why are the movie pictures invisible since ER-058's
 presenter fix (12.5)? **Short answer: one runtime fault. The movie player's draw env sets TEST_1 = 0 (depth test
 off); PS2Recomp's CPU GS backend ignored TEST.ZTE and read ZTST 0 as NEVER, so not one movie sprite pixel was ever
