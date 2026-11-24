@@ -11,7 +11,7 @@ up to the split (ER-110, Sun 22 Nov 2026); from then on this one holds only the 
 **No game data is included or ever will be.** You need your own copy of the US disc. Nothing from the disc, no
 executable, module, asset, capture or audio is in this repository or its history.
 
-## Status (Mon 23 Nov 2026, after ER-142)
+## Status (Mon 23 Nov 2026, after ER-178)
 
 The main executable's 3,609 functions (our decomp's split) go through PS2Recomp with 0 unhandled instructions:
 3,370 recompiled, 239 bound to the runtime's HLE stubs (ER-103's count); they link into a native Windows
@@ -26,6 +26,9 @@ PCSX2 bit for bit: the fixed opcodes agree; the VU0 divide unit, float-to-int sa
 and the rounding mode still differ (`docs/recomp_opcodes.md` section 7). ER-142 added an optional GS capture
 (`PS2X_GS_CAPTURE`, F9) and an offline replay benchmark (`er142_gs_replay`): a captured gameplay frame replays to the
 live game's own VRAM hash every time, so GS speed work can be proven pixel-identical and timed.
+ER-178 reads PlayStation pads (DualShock 4, DualSense; USB or Bluetooth, through the Windows HID API) and Xbox pads
+(XInput) directly: the pad pressed last drives the game, as a DualShock 2 with its ANALOG button, pressure and
+vibration (`docs/controls.md`).
 Details and every measurement: `docs/recomp_spike.md`.
 
 ## Layout
@@ -37,6 +40,7 @@ Details and every measurement: `docs/recomp_spike.md`.
 | `patches/` | the local PS2Recomp patches, apply order and method in `patches/README.md` |
 | `docs/recomp_spike.md` | the port's main record: the spike, every boot fix, runs, what is not verified |
 | `docs/recomp_opcodes.md` | the EE opcode audit (ER-020) |
+| `docs/controls.md` | controllers: the game's pad code, the pad mapping and options (ER-178) |
 | `LICENSE` | GPL-3.0 |
 
 ## What it needs from the decomp repository

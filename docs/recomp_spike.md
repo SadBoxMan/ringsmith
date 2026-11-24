@@ -1532,3 +1532,42 @@ running): compare medians of several replays, and alternate A and B.
 - That the recorder changes no result when off rests on reading the code (one atomic load and a branch per GS call);
   with it on, the live hashes equal the replays.
 - `ps2x_tests` not run.
+
+## 20. ER-178: PlayStation and Xbox controllers (Mon 23 Nov 2026)
+
+Written by ER-178 (Opus 5.5, high), work Mon 23 Nov 2026 from 17:25 Eastern. Question: make LuciDin's PS4 pad (it
+did nothing in the port) and his Xbox pad both drive the game, wired or Bluetooth, as a DualShock 2. **Short answer:
+done. A fifteenth local patch, `patches/er178_native_pads.patch`, reads Sony pads through the Windows HID API and
+Xbox pads through XInput; the pad pressed last drives pad 1, the keyboard always adds to it; the DualShock 2's
+ANALOG button (PS / Guide), pressure bytes and both motors are emulated from what the game asks (`scePadSetMainMode`,
+`scePadSetButtonInfo`, `scePadSetActAlign` / `scePadSetActDirect`). `PS2X_PAD=raylib` runs the old code.** Why the
+PS4 pad did nothing before: the runtime read only raylib / GLFW gamepad 0 (`ps2_pad.cpp`), which was the Xbox pad
+or a DualShock 4 only when GLFW mapped it (not traced further). Everything about the pad, the game's own pad code
+and the options: `docs/controls.md`; the change: `tools/recomp/ER-178_native_pads.md`.
+
+### 20.1 Run (Mon 23 Nov 2026, 19:48 Eastern; console hidden, muted, window on the secondary monitor, card 1 = `p.ps2`; LuciDin's yes; LuciDin drove)
+
+| Run | What | Result |
+|---|---|---|
+| 1 (19:48:32, window closed by LuciDin at about 500 s) | DualShock 4 (2nd model, PID 09CC) on Bluetooth and an Xbox pad on XInput slot 0, both connected | both found (the DualShock 4 a few seconds after the start, by the 2 s scan); pad 1 followed the pad pressed (Xbox, then DualShock 4); the PS button switched the game to analog (`0x73`) and the game re-detected the pad (it set the actuator align again); one vibration burst sent and felt (small 1, large 25 fading to 0 over about 31 game frames, Bluetooth output report 0x11 with its CRC). LuciDin: "It all worked", but the burst lasts far longer than on a PS2: the game counts the fade in frames and the port runs at 12-15 FPS (left as it is, his word) |
+
+A read-only HID probe (a scratch tool, not kept) confirmed the pad
+opens read / write while Steam runs and sends full reports (id 0x11, 547 bytes) at once.
+
+### 20.2 Files
+
+| File | What |
+|---|---|
+| `patches/er178_native_pads.patch` | the change (SHA-1 79629ce5...); working copy `C:\rs\recomp\patches\` |
+| `tools/recomp/ER-178_native_pads.md` | the change, file by file, and how to apply it |
+| `docs/controls.md` | the game's pad code, the mapping, the options, what was tested |
+| `C:\rs\recomp\work_er178\` | `a\` / `b\` (patch base and result), `chk\` (apply test) |
+| `C:\rs\recomp\scripts\er178_run.ps1` | run script (pad on, `p.ps2` as card 1; `-Raylib`, `-StartAnalog`, `-AnalogTriggers`, `-StickAsDpad`, `-NoPad`) |
+| `C:\rs\recomp\er178_build1.txt`, `er178_build2.txt`, `er178_r1_*` | build and run logs |
+
+### 20.3 Not verified / Unconfirmed
+
+- Not tested (LuciDin: assume they work, test if they become an issue): the DualShock 4 on USB, unplugging and
+  re-plugging either pad, Guide as ANALOG, Xbox vibration, any DualSense, the USB adapter, several Sony pads,
+  pressure mode, the EX options. The full list and the Unconfirmed readings: `docs/controls.md`, last section.
+- `ps2x_tests` not run; the raylib path (`PS2X_PAD=raylib`) was not run (its code is unchanged).

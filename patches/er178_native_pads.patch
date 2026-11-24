@@ -1,0 +1,1328 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-23 17:06:03.354121800 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-23 19:24:02.261165700 -0500
+@@ -387,6 +387,7 @@
+     src/lib/ps2_iop_host.cpp
+     src/lib/ps2_memory.cpp
+     src/lib/ps2_pad.cpp
++    src/lib/ps2_host_pads.cpp
+     src/lib/ps2_rom_device.cpp
+     src/lib/ps2_vfs.cpp
+     src/lib/ps2_runtime.cpp
+@@ -508,6 +509,10 @@
+ )
+ 
+ target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
++if(WIN32)
++    # ER-178 local (Ringsmith): native pads (Sony over HID; XInput is loaded at run time)
++    target_link_libraries(ps2_runtime PUBLIC hid setupapi)
++endif()
+ target_link_libraries(ps2EntryRunner
+     PRIVATE
+     ps2_runtime
+diff -ruN a/ps2xRuntime/include/runtime/ps2_host_pads.h b/ps2xRuntime/include/runtime/ps2_host_pads.h
+--- a/ps2xRuntime/include/runtime/ps2_host_pads.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/ps2_host_pads.h	2026-11-23 19:24:02.298786100 -0500
+@@ -0,0 +1,52 @@
++#ifndef PS2_HOST_PADS_H
++#define PS2_HOST_PADS_H
++
++// ER-178 (Ringsmith local patch): host controllers read natively for the game's pad 1, without raylib / GLFW.
++// Sony DualShock 4 and DualSense pads through the Windows HID API (USB and Bluetooth), Xbox pads through XInput
++// (any of the 4 slots). Every connected pad is read; the one pressed last drives pad 1. Hot-plug both ways.
++// This header stays free of <windows.h> and raylib.h (they clash), so ps2_pad.cpp can include it.
++
++#include <cstdint>
++
++namespace ps2_host_pads
++{
++    // DualShock 2 button bits, libpad order (as in scePadRead bytes 2..3), ACTIVE HIGH here.
++    constexpr uint16_t kSelect = 0x0001u;
++    constexpr uint16_t kL3 = 0x0002u;
++    constexpr uint16_t kR3 = 0x0004u;
++    constexpr uint16_t kStart = 0x0008u;
++    constexpr uint16_t kUp = 0x0010u;
++    constexpr uint16_t kRight = 0x0020u;
++    constexpr uint16_t kDown = 0x0040u;
++    constexpr uint16_t kLeft = 0x0080u;
++    constexpr uint16_t kL2 = 0x0100u;
++    constexpr uint16_t kR2 = 0x0200u;
++    constexpr uint16_t kL1 = 0x0400u;
++    constexpr uint16_t kR1 = 0x0800u;
++    constexpr uint16_t kTriangle = 0x1000u;
++    constexpr uint16_t kCircle = 0x2000u;
++    constexpr uint16_t kCross = 0x4000u;
++    constexpr uint16_t kSquare = 0x8000u;
++
++    struct State
++    {
++        bool connected = false; // a host pad drives pad 1
++        uint16_t buttons = 0;   // DualShock 2 bits, active high
++        uint8_t lx = 0x80u, ly = 0x80u, rx = 0x80u, ry = 0x80u; // 0x00 = left / up, 0x80 = centre
++        uint8_t l2 = 0u, r2 = 0u; // the triggers' analog travel 0..255 (Sony L2 / R2, Xbox LT / RT)
++    };
++
++    // Starts the Sony enumerator, reader and vibration threads and loads XInput, once. Called by read().
++    void start();
++
++    // The state of the pad that was pressed last (all zero / centred when none is connected or none pressed yet).
++    State read();
++
++    // How many times the ANALOG button (PS on Sony pads, Guide on Xbox pads) was pressed on the driving pad.
++    uint32_t analogToggleCount();
++
++    // DualShock 2 motors for the driving pad: small = the small motor (on when non-zero), large = 0..255.
++    void setMotors(uint8_t small, uint8_t large);
++}
++
++#endif
+diff -ruN a/ps2xRuntime/include/runtime/ps2_pad.h b/ps2xRuntime/include/runtime/ps2_pad.h
+--- a/ps2xRuntime/include/runtime/ps2_pad.h	2026-11-17 16:07:15.012764500 -0500
++++ b/ps2xRuntime/include/runtime/ps2_pad.h	2026-11-23 19:22:28.366086200 -0500
+@@ -11,6 +11,18 @@
+     ~PSPadBackend() = default;
+ 
+     bool readState(int port, int slot, uint8_t *data, size_t size);
++
++    // ER-178 (Ringsmith local patch): native host pads (Sony over HID, Xbox over XInput, keyboard), the default.
++    // PS2X_PAD=raylib keeps the runtime's original path (one raylib / GLFW gamepad, slot 0, or the keyboard).
++    static bool nativeMode();
++    // The ANALOG button (PS / Guide) was pressed on the pad driving pad 1 since the last call.
++    bool consumeAnalogToggle(int port);
++    // DualShock 2 motors of pad 1: small (on when non-zero) and large (0..255).
++    void setMotors(int port, uint8_t small, uint8_t large);
++
++private:
++    void readStateNative(int port, uint8_t *data);
++    uint32_t m_analogTogglesSeen = 0;
+ };
+ 
+ #endif
+diff -ruN a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp	2026-11-17 16:07:15.021948800 -0500
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp	2026-11-23 19:24:02.051962600 -0500
+@@ -1,6 +1,10 @@
+ #include "Common.h"
+ #include "Pad.h"
+ 
++#include <cstdarg> // ER-178
++#include <cstdio>
++#include <cstdlib>
++
+ namespace ps2_stubs
+ {
+     namespace
+@@ -58,6 +62,10 @@
+             uint8_t lastData[32]{};
+             uint32_t readCount = 0u;
+             uint32_t lastReadDataAddr = 0u;
++            // ER-178 (native pad path only)
++            bool modeLocked = false;      // scePadSetMainMode lock == 3: the ANALOG button does nothing
++            uint32_t pressureMask = 0u;   // scePadSetButtonInfo mask: bit i = pressure byte 8 + i
++            uint8_t actAlign[6] = {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu}; // scePadSetActAlign
+         };
+ 
+         std::mutex g_padOverrideMutex;
+@@ -266,12 +274,177 @@
+             data[19] = pressureValue(state, portState, kPadBtnR2);
+         }
+ 
++        // ---- ER-178 (Ringsmith local patch): the native pad path, PSPadBackend::nativeMode() (PS2X_PAD=raylib is
++        // the runtime's original path, above and below, unchanged) ----
++        bool padEnvFlag(const char *name)
++        {
++            const char *v = std::getenv(name);
++            return v != nullptr && v[0] != 0 && v[0] != '0';
++        }
++
++        void padLog(const char *fmt, ...)
++        {
++            char buf[256];
++            va_list ap;
++            va_start(ap, fmt);
++            std::vsnprintf(buf, sizeof(buf), fmt, ap);
++            va_end(ap);
++            std::fprintf(stdout, "[pad] %s\n", buf);
++            std::fflush(stdout);
++        }
++
++        bool padNative(PS2Runtime *runtime)
++        {
++            return runtime != nullptr && PSPadBackend::nativeMode();
++        }
++
++        // What a DualShock 2 sends: mode 0x41 (digital: buttons only), 0x73 (analog: + both sticks) or 0x79 (analog
++        // with pressure: + 12 pressure bytes, each enabled by its scePadSetButtonInfo bit). Byte 0 stays 0 (the
++        // game's reader ignores a read whose byte 0 is not 0). In digital mode the stick bytes are given centred and
++        // the pressure bytes 0 (Unconfirmed: what libpad leaves there when the pad sends no such bytes).
++        void fillPadStatusNative(uint8_t *data, const PadInputState &state, const uint8_t pressure[12],
++                                 const PadPortState &portState)
++        {
++            std::memset(data, 0, 32);
++            const bool pressureOn = portState.analogMode && portState.pressureEnabled;
++            data[1] = portState.analogMode ? (pressureOn ? 0x79u : kPadModeDualShock) : kPadModeDigital;
++            data[2] = static_cast<uint8_t>(state.buttons & 0xFFu);
++            data[3] = static_cast<uint8_t>((state.buttons >> 8) & 0xFFu);
++            if (portState.analogMode)
++            {
++                data[4] = state.rx;
++                data[5] = state.ry;
++                data[6] = state.lx;
++                data[7] = state.ly;
++            }
++            else
++            {
++                data[4] = data[5] = data[6] = data[7] = kPadAnalogCenter;
++            }
++            if (pressureOn)
++            {
++                for (int i = 0; i < 12; ++i)
++                {
++                    data[8 + i] = ((portState.pressureMask >> i) & 1u) ? pressure[i] : 0u;
++                }
++            }
++        }
++
++        bool readPadPortDataNative(int port, int slot, PS2Runtime *runtime, uint8_t *outData, uint32_t dataAddr)
++        {
++            PadInputState state;
++            uint8_t pressure[12]{};
++            bool useOverride = false;
++            {
++                std::lock_guard<std::mutex> lock(g_padOverrideMutex);
++                if (g_padOverrideEnabled)
++                {
++                    state = g_padOverrideState;
++                    useOverride = true;
++                }
++            }
++
++            bool usedBackend = false;
++            if (!useOverride)
++            {
++                uint8_t backendData[32]{};
++                if (runtime->padBackend().readState(port, slot, backendData, sizeof(backendData)))
++                {
++                    state.buttons = static_cast<uint16_t>(backendData[2] | (backendData[3] << 8));
++                    state.rx = backendData[4];
++                    state.ry = backendData[5];
++                    state.lx = backendData[6];
++                    state.ly = backendData[7];
++                    std::memcpy(pressure, backendData + 8, sizeof(pressure));
++                    usedBackend = true;
++                }
++            }
++            else
++            {
++                // the debug panel's override: digital buttons at full pressure
++                static const uint16_t kOrder[12] = {kPadBtnRight, kPadBtnLeft, kPadBtnUp, kPadBtnDown,
++                                                    kPadBtnTriangle, kPadBtnCircle, kPadBtnCross, kPadBtnSquare,
++                                                    kPadBtnL1, kPadBtnR1, kPadBtnL2, kPadBtnR2};
++                for (int i = 0; i < 12; ++i)
++                {
++                    pressure[i] = ((state.buttons & kOrder[i]) == 0u) ? 0xFFu : 0u;
++                }
++            }
++
++            PadPortState portState;
++            {
++                std::lock_guard<std::mutex> lock(g_padStateMutex);
++                PadPortState *sharedPortState = lookupPadPortStateLocked(port, slot);
++                if (!sharedPortState || !sharedPortState->open)
++                {
++                    return false;
++                }
++                // the DualShock 2's ANALOG button (PS on Sony pads, Guide on Xbox pads): flips digital / analog
++                // unless the game locked the mode; a flip drops pressure mode, as on the pad
++                if (!useOverride && runtime->padBackend().consumeAnalogToggle(port))
++                {
++                    if (sharedPortState->modeLocked)
++                    {
++                        padLog("ANALOG pressed: the game has locked the mode (%s)",
++                               sharedPortState->analogMode ? "analog" : "digital");
++                    }
++                    else
++                    {
++                        sharedPortState->analogMode = !sharedPortState->analogMode;
++                        sharedPortState->pressureEnabled = false;
++                        sharedPortState->pressureMask = 0u;
++                        padLog("ANALOG pressed: pad %d now %s", port + 1,
++                               sharedPortState->analogMode ? "analog (0x73)" : "digital (0x41)");
++                    }
++                }
++                portState = *sharedPortState;
++            }
++
++            // EX, PS2X_PAD_STICK_AS_DPAD=1: in digital mode the left stick also presses the d-pad (Twinblade's
++            // stick_as_dpad); off by default, as on the console, where a digital pad's sticks are not read
++            static const bool s_stickAsDpad = padEnvFlag("PS2X_PAD_STICK_AS_DPAD");
++            if (s_stickAsDpad && !portState.analogMode && !useOverride)
++            {
++                auto press = [&](uint16_t mask, int pressureIndex)
++                {
++                    state.buttons = static_cast<uint16_t>(state.buttons & ~mask);
++                    pressure[pressureIndex] = 0xFFu;
++                };
++                if (state.lx < 0x40) press(kPadBtnLeft, 1);
++                if (state.lx > 0xC0) press(kPadBtnRight, 0);
++                if (state.ly < 0x40) press(kPadBtnUp, 2);
++                if (state.ly > 0xC0) press(kPadBtnDown, 3);
++            }
++
++            fillPadStatusNative(outData, state, pressure, portState);
++
++            {
++                std::lock_guard<std::mutex> lock(g_padStateMutex);
++                if (PadPortState *sharedPortState = lookupPadPortStateLocked(port, slot))
++                {
++                    sharedPortState->lastInput = state;
++                    std::memcpy(sharedPortState->lastData, outData, sizeof(sharedPortState->lastData));
++                    sharedPortState->lastUsedOverride = useOverride;
++                    sharedPortState->lastUsedBackend = usedBackend;
++                    sharedPortState->lastReadOk = true;
++                    sharedPortState->lastReadDataAddr = dataAddr;
++                    ++sharedPortState->readCount;
++                }
++            }
++            return true;
++        }
++        // ---- end of ER-178's native pad path ----
++
+         bool readPadPortData(int port, int slot, PS2Runtime *runtime, uint8_t *outData, uint32_t dataAddr)
+         {
+             if (!outData)
+             {
+                 return false;
+             }
++            if (padNative(runtime))
++            {
++                return readPadPortDataNative(port, slot, runtime, outData, dataAddr);
++            }
+ 
+             PadPortState portState;
+             {
+@@ -343,7 +516,10 @@
+     void scePadEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         (void)rdram;
+-        (void)runtime;
++        if (padNative(runtime))
++        {
++            runtime->padBackend().setMotors(0, 0u, 0u); // ER-178: motors off with the library
++        }
+         {
+             std::lock_guard<std::mutex> lock(g_padStateMutex);
+             resetPadStateLocked();
+@@ -592,6 +768,10 @@
+         portState->pressureEnabled = false;
+         portState->reqState = 0u;
+         portState->transientState = 0u;
++        if (padNative(runtime))
++        {
++            runtime->padBackend().setMotors(static_cast<int>(getRegU32(ctx, 4)), 0u, 0u); // ER-178: motors off
++        }
+         setReturnS32(ctx, 1);
+     }
+ 
+@@ -616,6 +796,17 @@
+         portState->dmaAddr = dmaAddr;
+         portState->reqState = 0u;
+         portState->transientState = 0u;
++        if (padNative(runtime))
++        {
++            // ER-178: EX, PS2X_PAD_START_ANALOG=1 opens the pad in analog mode (as if ANALOG had been pressed)
++            static const bool s_startAnalog = padEnvFlag("PS2X_PAD_START_ANALOG");
++            portState->analogMode = s_startAnalog;
++            portState->modeLocked = false;
++            portState->pressureMask = 0u;
++            std::memset(portState->actAlign, 0xFF, sizeof(portState->actAlign));
++            padLog("port %d opened, %s mode", static_cast<int>(getRegU32(ctx, 4)),
++                   s_startAnalog ? "analog (PS2X_PAD_START_ANALOG, EX)" : "digital (as a DualShock 2 powers up)");
++        }
+         if (dmaStr)
+         {
+             ps2TraceGuestRangeWrite(rdram, dmaAddr, 32u, "scePadPortOpen", ctx);
+@@ -689,6 +880,20 @@
+     {
+         (void)rdram;
+         (void)runtime;
++        if (padNative(runtime))
++        {
++            // ER-178: data[i] of scePadSetActDirect drives actuator align[i] (0 = small motor, 1 = large, 0xFF none)
++            const uint8_t *align = getMemPtr(rdram, getRegU32(ctx, 6));
++            std::lock_guard<std::mutex> lock(g_padStateMutex);
++            PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
++                                                               static_cast<int>(getRegU32(ctx, 5)));
++            if (portState && align)
++            {
++                std::memcpy(portState->actAlign, align, sizeof(portState->actAlign));
++                padLog("vibration: actuator align %02X %02X %02X %02X %02X %02X", align[0], align[1], align[2],
++                       align[3], align[4], align[5]);
++            }
++        }
+         setReturnS32(ctx, 1);
+     }
+ 
+@@ -696,6 +901,44 @@
+     {
+         (void)rdram;
+         (void)runtime;
++        if (padNative(runtime))
++        {
++            // ER-178: the DualShock 2's motors to the host pad: small (on / off; the game sends 0 or 1) and large
++            // (0..255); the game calls this every frame while its vibration is set up
++            const int port = static_cast<int>(getRegU32(ctx, 4));
++            const uint8_t *act = getMemPtr(rdram, getRegU32(ctx, 6));
++            uint8_t small = 0u;
++            uint8_t large = 0u;
++            bool ok = false;
++            {
++                std::lock_guard<std::mutex> lock(g_padStateMutex);
++                const PadPortState *portState = lookupPadPortStateLocked(port, static_cast<int>(getRegU32(ctx, 5)));
++                if (portState && portState->open && act)
++                {
++                    for (int i = 0; i < 6; ++i)
++                    {
++                        if (portState->actAlign[i] == 0u)
++                            small = act[i];
++                        else if (portState->actAlign[i] == 1u)
++                            large = act[i];
++                    }
++                    ok = true;
++                }
++            }
++            if (ok)
++            {
++                static uint8_t s_lastSmall = 0u, s_lastLarge = 0u;
++                static int s_logged = 0;
++                if ((small != s_lastSmall || large != s_lastLarge) && s_logged < 40)
++                {
++                    padLog("vibration: small %u large %u", small, large);
++                    ++s_logged;
++                }
++                s_lastSmall = small;
++                s_lastLarge = large;
++                runtime->padBackend().setMotors(port, small, large);
++            }
++        }
+         setReturnS32(ctx, 1);
+     }
+ 
+@@ -711,6 +954,16 @@
+             portState->buttonMask = static_cast<uint16_t>(getRegU32(ctx, 6));
+             portState->reqState = 0u;
+             queueExecCmdStateLocked(*portState);
++            if (padNative(runtime))
++            {
++                // ER-178: libpad's scePadEnterPressMode is scePadSetButtonInfo(port, slot, 0xFFF) and
++                // scePadExitPressMode the same with 0 (the game's own copies at 0x1D7060 / 0x1D7080); bit i enables
++                // pressure byte 8 + i (right, left, up, down, triangle, circle, cross, square, L1, R1, L2, R2)
++                portState->pressureMask = getRegU32(ctx, 6);
++                portState->pressureEnabled = (portState->pressureMask & 0xFFFu) != 0u;
++                padLog("pressure mode %s (button info 0x%X)", portState->pressureEnabled ? "on" : "off",
++                       portState->pressureMask);
++            }
+         }
+         setReturnS32(ctx, 1);
+     }
+@@ -731,6 +984,13 @@
+         portState->analogMode = (getRegU32(ctx, 6) != 0u);
+         portState->reqState = 0u;
+         queueExecCmdStateLocked(*portState);
++        if (padNative(runtime))
++        {
++            // ER-178: lock 3 locks the mode (the ANALOG button then does nothing); Eternal Ring passes 0
++            // (func_001CB478), read here as unlocked (Unconfirmed: only 3 locks)
++            portState->modeLocked = (getRegU32(ctx, 7) == 3u);
++            padLog("game set %s mode, lock %u", portState->analogMode ? "analog" : "digital", getRegU32(ctx, 7));
++        }
+         setReturnS32(ctx, 1);
+     }
+ 
+diff -ruN a/ps2xRuntime/src/lib/ps2_host_pads.cpp b/ps2xRuntime/src/lib/ps2_host_pads.cpp
+--- a/ps2xRuntime/src/lib/ps2_host_pads.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/ps2_host_pads.cpp	2026-11-23 19:24:56.054537400 -0500
+@@ -0,0 +1,734 @@
++// ER-178 (Ringsmith local patch): host controllers for the game's pad 1 (header: runtime/ps2_host_pads.h).
++//
++// Sony pads are read directly through the Windows HID API (no driver, no download): DualShock 4 (both models and the
++// USB wireless adapter) and DualSense / DualSense Edge, over USB or Bluetooth, each on its own reader thread. The HID
++// code is adapted from Project Twinblade's pc/win/sony_pad.c (same author), extended to several pads at once and to
++// the Bluetooth simple reports of either pad.
++//
++// Input reports (byte 0 is the report id):
++//   DualShock 4, USB (and the USB adapter):   id 0x01, sticks [1..4], buttons [5..7], triggers [8..9]
++//   DualShock 4, Bluetooth full mode:         id 0x11, the same layout two bytes later (sticks [3..6])
++//   DualSense, USB:                           id 0x01, sticks [1..4], triggers [5..6], buttons [8..10]
++//   DualSense, Bluetooth full mode:           id 0x31, the USB layout one byte later
++//   either pad, Bluetooth simple mode:        id 0x01 with the DualShock 4 USB layout (the report is 10 bytes, but
++//                                             ReadFile pads it to the device's longest input report)
++// Buttons: [b0] low nibble = d-pad hat (0 up, clockwise to 7, 8 = released), 0x10 square, 0x20 cross, 0x40 circle,
++// 0x80 triangle; [b1] 0x01 L1, 0x02 R1, 0x04 L2, 0x08 R2, 0x10 share / create, 0x20 options, 0x40 L3, 0x80 R3;
++// [b2] 0x01 PS, 0x02 touchpad click.
++// Reading feature report 0x02 switches a Bluetooth DualShock 4 to its full reports; for a Bluetooth DualSense the
++// same is done with feature report 0x05 (Unconfirmed: no DualSense was tested; the simple reports are parsed too).
++//
++// Output reports (vibration; weak = the DualShock 2's small on/off motor, strong = its large one):
++//   DualShock 4, USB:       id 0x05, 32 bytes: [1] valid flags (0x01 rumble), [4] weak, [5] strong
++//   DualShock 4, Bluetooth: id 0x11, 78 bytes: [1] 0xC0 | rate, [3] flags, [6] weak, [7] strong, CRC-32 at [74]
++//   DualSense, USB:         id 0x02, 48 bytes: [1] flags (0x01 rumble emulation, 0x02 motors not haptics),
++//                           [3] weak, [4] strong
++//   DualSense, Bluetooth:   id 0x31, 78 bytes: [1] sequence << 4, [2] 0x10, then the USB layout from [3],
++//                           CRC-32 at [74]
++// The Bluetooth CRC covers the byte 0xA2 (the HID output header) and bytes 0..73. Writes go through a second handle
++// on their own thread, since each reader's handle is busy in a blocking ReadFile.
++//
++// Xbox pads go through XInput (xinput1_4.dll, else 1_3, else 9_1_0, loaded at run time), slots 0..3; the Guide button
++// comes from the undocumented XInputGetStateEx (ordinal 100; Unofficial), when the DLL has it.
++
++#include "runtime/ps2_host_pads.h"
++
++#if defined(_WIN32)
++
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <setupapi.h>
++#include <hidsdi.h>
++#include <xinput.h>
++
++#include <atomic>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <set>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace ps2_host_pads
++{
++    namespace
++    {
++        void logLine(const char *fmt, ...)
++        {
++            char buf[512];
++            va_list ap;
++            va_start(ap, fmt);
++            std::vsnprintf(buf, sizeof(buf), fmt, ap);
++            va_end(ap);
++            std::fprintf(stdout, "[pad] %s\n", buf);
++            std::fflush(stdout);
++        }
++
++        // ---- Sony pads over HID ----
++        constexpr USHORT kSonyVid = 0x054C;
++        struct KnownPad
++        {
++            USHORT pid;
++            bool dualsense;
++            const char *name;
++        };
++        const KnownPad kKnown[] = {
++            {0x05C4, false, "DualShock 4"},
++            {0x09CC, false, "DualShock 4 (2nd model)"},
++            {0x0BA0, false, "DualShock 4 USB wireless adapter"},
++            {0x0CE6, true, "DualSense"},
++            {0x0DF2, true, "DualSense Edge"},
++        };
++
++        constexpr int kMaxSony = 4;
++        constexpr uint32_t kPsBit = 1u << 16; // in SonyPad::buttons, above the 16 DualShock 2 bits
++
++        struct SonyPad
++        {
++            std::atomic<bool> open{false};
++            std::atomic<bool> dualsense{false};
++            std::atomic<bool> bluetooth{false};
++            std::atomic<int> outLen{0};
++            std::atomic<uint32_t> generation{0};
++            std::atomic<uint32_t> buttons{0};          // DualShock 2 bits, active high, | kPsBit
++            std::atomic<uint32_t> sticks{0x80808080u}; // LX | LY << 8 | RX << 16 | RY << 24
++            std::atomic<uint32_t> triggers{0};         // L2 | R2 << 8
++            std::atomic<int> wantWeak{0};
++            std::atomic<int> wantStrong{0};
++            std::string path; // guarded by g_sonyMutex
++            std::string name; // guarded by g_sonyMutex
++            // vibration writer (writer thread only, under g_writerMutex)
++            HANDLE writeHandle = INVALID_HANDLE_VALUE;
++            uint32_t writerGen = 0xFFFFFFFFu;
++            int sentWeak = -1;
++            int sentStrong = -1;
++            std::vector<uint8_t> writeBuf;
++        };
++
++        SonyPad g_sony[kMaxSony];
++        std::mutex g_sonyMutex;
++        std::mutex g_writerMutex;
++        std::set<std::string> g_notSony; // HID paths already seen not to be a known Sony pad
++        HANDLE g_rumbleEvent = nullptr;
++
++        uint16_t hatBits(int hat)
++        {
++            static const uint16_t dirs[8] = {kUp, kUp | kRight, kRight, kDown | kRight,
++                                             kDown, kDown | kLeft, kLeft, kUp | kLeft};
++            return (hat >= 0 && hat < 8) ? dirs[hat] : 0u;
++        }
++
++        void decode(SonyPad &pad, const uint8_t *sticks, const uint8_t *b, const uint8_t *trig)
++        {
++            uint32_t out = hatBits(b[0] & 0x0F);
++            if (b[0] & 0x10) out |= kSquare;
++            if (b[0] & 0x20) out |= kCross;
++            if (b[0] & 0x40) out |= kCircle;
++            if (b[0] & 0x80) out |= kTriangle;
++            if (b[1] & 0x01) out |= kL1;
++            if (b[1] & 0x02) out |= kR1;
++            if (b[1] & 0x04) out |= kL2;
++            if (b[1] & 0x08) out |= kR2;
++            if (b[1] & 0x10) out |= kSelect; // share / create
++            if (b[1] & 0x20) out |= kStart;  // options
++            if (b[1] & 0x40) out |= kL3;
++            if (b[1] & 0x80) out |= kR3;
++            if (b[2] & 0x01) out |= kPsBit;
++            pad.buttons.store(out);
++            pad.sticks.store(static_cast<uint32_t>(sticks[0]) | (static_cast<uint32_t>(sticks[1]) << 8) |
++                             (static_cast<uint32_t>(sticks[2]) << 16) | (static_cast<uint32_t>(sticks[3]) << 24));
++            pad.triggers.store(static_cast<uint32_t>(trig[0]) | (static_cast<uint32_t>(trig[1]) << 8));
++        }
++
++        void parse(SonyPad &pad, const uint8_t *r, DWORD n, bool dualsense, bool bluetooth)
++        {
++            if (n < 10)
++                return;
++            switch (r[0])
++            {
++            case 0x01:
++                if (dualsense && !bluetooth)
++                {
++                    if (n >= 11)
++                        decode(pad, r + 1, r + 8, r + 5); // DualSense USB
++                }
++                else
++                {
++                    decode(pad, r + 1, r + 5, r + 8); // DualShock 4 USB, or either pad's Bluetooth simple report
++                }
++                break;
++            case 0x11:
++                if (!dualsense && n >= 12)
++                    decode(pad, r + 3, r + 7, r + 10); // DualShock 4 Bluetooth full report
++                break;
++            case 0x31:
++                if (dualsense && n >= 12)
++                    decode(pad, r + 2, r + 9, r + 6); // DualSense Bluetooth full report
++                break;
++            default:
++                break;
++            }
++        }
++
++        void readerLoop(int slot, HANDLE h)
++        {
++            SonyPad &pad = g_sony[slot];
++            const bool dualsense = pad.dualsense.load();
++            std::string name;
++            {
++                std::lock_guard<std::mutex> lock(g_sonyMutex);
++                name = pad.name;
++            }
++            HIDP_CAPS caps{};
++            caps.InputReportByteLength = 64;
++            PHIDP_PREPARSED_DATA pp = nullptr;
++            if (HidD_GetPreparsedData(h, &pp))
++            {
++                HidP_GetCaps(pp, &caps);
++                HidD_FreePreparsedData(pp);
++            }
++            // a read must take a whole report: 64 bytes over USB, longer over Bluetooth (547 for a DualShock 4)
++            const DWORD size = caps.InputReportByteLength ? caps.InputReportByteLength : 64;
++            const bool bluetooth = size != 64;
++            std::vector<uint8_t> report(size);
++            {
++                // DualShock 4: reading feature report 0x02 switches it to the full Bluetooth reports (0x11);
++                // DualSense: feature report 0x05 does the same for 0x31 (Unconfirmed, see the top of the file)
++                std::vector<uint8_t> feature(caps.FeatureReportByteLength > 64 ? caps.FeatureReportByteLength : 64);
++                feature[0] = dualsense ? 0x05 : 0x02;
++                if (!dualsense || bluetooth)
++                    HidD_GetFeature(h, feature.data(), static_cast<ULONG>(feature.size()));
++            }
++            pad.bluetooth.store(bluetooth);
++            pad.outLen.store(caps.OutputReportByteLength);
++            pad.generation.fetch_add(1);
++            logLine("%s connected (%s), Sony slot %d", name.c_str(), bluetooth ? "Bluetooth" : "USB", slot);
++            if (g_rumbleEvent)
++                SetEvent(g_rumbleEvent);
++            for (;;)
++            {
++                DWORD got = 0;
++                if (!ReadFile(h, report.data(), size, &got, nullptr))
++                {
++                    logLine("%s: read failed (error %lu): disconnected", name.c_str(), GetLastError());
++                    break; // unplugged or out of range
++                }
++                parse(pad, report.data(), got, dualsense, bluetooth);
++            }
++            CloseHandle(h);
++            pad.buttons.store(0);
++            pad.sticks.store(0x80808080u);
++            pad.triggers.store(0);
++            {
++                std::lock_guard<std::mutex> lock(g_sonyMutex);
++                pad.path.clear();
++                pad.open.store(false);
++            }
++            if (g_rumbleEvent)
++                SetEvent(g_rumbleEvent);
++        }
++
++        // finds Sony pads that are not open yet and starts a reader for each
++        void scanSony()
++        {
++            GUID guid;
++            HidD_GetHidGuid(&guid);
++            HDEVINFO set = SetupDiGetClassDevsA(&guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
++            if (set == INVALID_HANDLE_VALUE)
++                return;
++            SP_DEVICE_INTERFACE_DATA ifd;
++            ifd.cbSize = sizeof(ifd);
++            for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, nullptr, &guid, i, &ifd); ++i)
++            {
++                alignas(8) char buf[1024];
++                auto *detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_A *>(buf);
++                detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
++                if (!SetupDiGetDeviceInterfaceDetailA(set, &ifd, detail, sizeof(buf), nullptr, nullptr))
++                    continue;
++                const std::string path = detail->DevicePath;
++                int freeSlot = -1;
++                {
++                    std::lock_guard<std::mutex> lock(g_sonyMutex);
++                    if (g_notSony.count(path))
++                        continue;
++                    bool already = false;
++                    for (int s = 0; s < kMaxSony; ++s)
++                    {
++                        if (g_sony[s].open.load() && g_sony[s].path == path)
++                            already = true;
++                        else if (!g_sony[s].open.load() && freeSlot < 0)
++                            freeSlot = s;
++                    }
++                    if (already || freeSlot < 0)
++                        continue;
++                }
++                // attributes need no access rights, so keyboards and mice are not opened for reading
++                HANDLE q = CreateFileA(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
++                if (q == INVALID_HANDLE_VALUE)
++                    continue;
++                HIDD_ATTRIBUTES attr;
++                attr.Size = sizeof(attr);
++                const bool gotAttr = HidD_GetAttributes(q, &attr) != FALSE;
++                CloseHandle(q);
++                if (!gotAttr)
++                    continue;
++                const KnownPad *known = nullptr;
++                if (attr.VendorID == kSonyVid)
++                {
++                    for (const KnownPad &k : kKnown)
++                        if (k.pid == attr.ProductID)
++                            known = &k;
++                }
++                if (!known)
++                {
++                    std::lock_guard<std::mutex> lock(g_sonyMutex);
++                    g_notSony.insert(path);
++                    continue;
++                }
++                HANDLE h = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                                       nullptr, OPEN_EXISTING, 0, nullptr);
++                if (h == INVALID_HANDLE_VALUE)
++                    continue; // e.g. a paired pad that is switched off: tried again on the next scan
++                {
++                    std::lock_guard<std::mutex> lock(g_sonyMutex);
++                    SonyPad &pad = g_sony[freeSlot];
++                    pad.path = path;
++                    pad.name = known->name;
++                    pad.dualsense.store(known->dualsense);
++                    pad.buttons.store(0);
++                    pad.open.store(true);
++                }
++                std::thread(readerLoop, freeSlot, h).detach();
++            }
++            SetupDiDestroyDeviceInfoList(set);
++        }
++
++        // ---- vibration (Sony) ----
++        uint32_t crc32Bytes(uint32_t crc, const uint8_t *p, size_t n)
++        {
++            crc = ~crc;
++            while (n--)
++            {
++                crc ^= *p++;
++                for (int k = 0; k < 8; ++k)
++                    crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
++            }
++            return ~crc;
++        }
++
++        bool buildRumble(uint8_t *buf, int len, bool dualsense, bool bt, uint8_t weak, uint8_t strong)
++        {
++            static uint8_t seq;
++            std::memset(buf, 0, static_cast<size_t>(len));
++            if (!dualsense && !bt)
++            {
++                if (len < 32)
++                    return false;
++                buf[0] = 0x05; buf[1] = 0x01; buf[4] = weak; buf[5] = strong;
++                return true;
++            }
++            if (dualsense && !bt)
++            {
++                if (len < 48)
++                    return false;
++                buf[0] = 0x02; buf[1] = 0x03; buf[3] = weak; buf[4] = strong;
++                return true;
++            }
++            if (len < 78)
++                return false;
++            if (!dualsense)
++            {
++                buf[0] = 0x11; buf[1] = 0xC4; buf[3] = 0x01; buf[6] = weak; buf[7] = strong;
++            }
++            else
++            {
++                buf[0] = 0x31; buf[1] = static_cast<uint8_t>(seq++ << 4); buf[2] = 0x10; buf[3] = 0x03; buf[5] = weak; buf[6] = strong;
++            }
++            const uint8_t hdr = 0xA2;
++            const uint32_t c = crc32Bytes(crc32Bytes(0, &hdr, 1), buf, 74);
++            buf[74] = static_cast<uint8_t>(c); buf[75] = static_cast<uint8_t>(c >> 8);
++            buf[76] = static_cast<uint8_t>(c >> 16); buf[77] = static_cast<uint8_t>(c >> 24);
++            return true;
++        }
++
++        // sends a pad's wanted motor values if they changed (or it was reconnected)
++        void rumbleSend(int slot)
++        {
++            SonyPad &pad = g_sony[slot];
++            std::lock_guard<std::mutex> lock(g_writerMutex);
++            if (!pad.open.load())
++            {
++                if (pad.writeHandle != INVALID_HANDLE_VALUE)
++                {
++                    CloseHandle(pad.writeHandle);
++                    pad.writeHandle = INVALID_HANDLE_VALUE;
++                }
++                pad.writerGen = 0xFFFFFFFFu;
++                pad.sentWeak = pad.sentStrong = -1;
++                return;
++            }
++            const uint32_t gen = pad.generation.load();
++            if (gen == 0)
++                return; // the reader has not set the pad up yet
++            if (pad.writerGen != gen)
++            {
++                if (pad.writeHandle != INVALID_HANDLE_VALUE)
++                    CloseHandle(pad.writeHandle);
++                std::string path;
++                {
++                    std::lock_guard<std::mutex> plock(g_sonyMutex);
++                    path = pad.path;
++                }
++                pad.writeHandle = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
++                                              OPEN_EXISTING, 0, nullptr);
++                pad.writerGen = gen;
++                const int outLen = pad.outLen.load();
++                pad.writeBuf.assign(static_cast<size_t>(outLen > 78 ? outLen : 78), 0);
++                pad.sentWeak = pad.sentStrong = -1;
++                if (pad.writeHandle == INVALID_HANDLE_VALUE)
++                    logLine("vibration: could not open Sony slot %d for writing (error %lu)", slot, GetLastError());
++            }
++            const int weak = pad.wantWeak.load();
++            const int strong = pad.wantStrong.load();
++            const int len = pad.outLen.load();
++            if (pad.writeHandle != INVALID_HANDLE_VALUE && (weak != pad.sentWeak || strong != pad.sentStrong) &&
++                buildRumble(pad.writeBuf.data(), len, pad.dualsense.load(), pad.bluetooth.load(),
++                            static_cast<uint8_t>(weak), static_cast<uint8_t>(strong)))
++            {
++                DWORD n = 0;
++                if (WriteFile(pad.writeHandle, pad.writeBuf.data(), static_cast<DWORD>(len), &n, nullptr))
++                {
++                    if (pad.sentWeak < 0)
++                        logLine("vibration ready on Sony slot %d (output report %02X, %d bytes)", slot, pad.writeBuf[0], len);
++                    pad.sentWeak = weak;
++                    pad.sentStrong = strong;
++                }
++                else
++                {
++                    static int failures;
++                    if (failures++ < 3)
++                        logLine("vibration write failed on Sony slot %d (error %lu, %d bytes)", slot, GetLastError(), len);
++                    CloseHandle(pad.writeHandle);
++                    pad.writeHandle = INVALID_HANDLE_VALUE;
++                    pad.writerGen = 0xFFFFFFFFu;
++                }
++            }
++        }
++
++        // ---- Xbox pads over XInput ----
++        using XInputGetStateFn = DWORD(WINAPI *)(DWORD, XINPUT_STATE *);
++        using XInputSetStateFn = DWORD(WINAPI *)(DWORD, XINPUT_VIBRATION *);
++        constexpr WORD kXGuide = 0x0400; // only from XInputGetStateEx (Unofficial)
++
++        XInputGetStateFn g_xGetState = nullptr;
++        XInputSetStateFn g_xSetState = nullptr;
++        bool g_xHasGuide = false;
++
++        struct XPad
++        {
++            bool connected = false;
++            ULONGLONG nextProbe = 0;
++            XINPUT_STATE st{};
++            int sentLow = -1;
++            int sentHigh = -1;
++        };
++        XPad g_x[XUSER_MAX_COUNT];
++
++        void loadXInput()
++        {
++            const char *dlls[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
++            for (const char *dll : dlls)
++            {
++                HMODULE lib = LoadLibraryA(dll);
++                if (!lib)
++                    continue;
++                auto ex = reinterpret_cast<XInputGetStateFn>(GetProcAddress(lib, reinterpret_cast<LPCSTR>(100)));
++                auto plain = reinterpret_cast<XInputGetStateFn>(GetProcAddress(lib, "XInputGetState"));
++                g_xSetState = reinterpret_cast<XInputSetStateFn>(GetProcAddress(lib, "XInputSetState"));
++                g_xGetState = ex ? ex : plain;
++                g_xHasGuide = ex != nullptr;
++                if (g_xGetState)
++                {
++                    logLine("XInput: %s%s", dll, g_xHasGuide ? " (Guide button through XInputGetStateEx)" : " (no Guide button)");
++                    return;
++                }
++            }
++            logLine("XInput: not available");
++        }
++
++        void xSetMotors(int slot, int low, int high)
++        {
++            XPad &x = g_x[slot];
++            if (!g_xSetState || !x.connected || (low == x.sentLow && high == x.sentHigh))
++                return;
++            XINPUT_VIBRATION v;
++            v.wLeftMotorSpeed = static_cast<WORD>(low);
++            v.wRightMotorSpeed = static_cast<WORD>(high);
++            if (g_xSetState(static_cast<DWORD>(slot), &v) == ERROR_SUCCESS)
++            {
++                x.sentLow = low;
++                x.sentHigh = high;
++            }
++        }
++
++        // ---- the driving pad ----
++        // device ids: 0..kMaxSony-1 = Sony slots, kXBase + n = XInput slot n, -1 = none
++        constexpr int kXBase = 100;
++        constexpr int kMaxDev = kXBase + XUSER_MAX_COUNT;
++
++        struct Dev
++        {
++            bool present = false;
++            uint32_t bits = 0; // DualShock 2 bits | kPsBit | stick pseudo bits (for "pressed last")
++            State st;
++        };
++
++        std::mutex g_mutex; // read() and setMotors() (the game's pad calls)
++        std::once_flag g_startOnce;
++        int g_active = -1;
++        uint32_t g_prevBits[kMaxDev]{};
++        std::atomic<uint32_t> g_toggles{0};
++        uint8_t g_wantSmall = 0;
++        uint8_t g_wantLarge = 0;
++
++        uint32_t stickBits(const State &s)
++        {
++            // a stick counts as "pressed" past about half its travel, so drift does not take pad 1
++            uint32_t b = 0;
++            auto pushed = [](uint8_t v) { return v < 0x40 || v > 0xC0; };
++            if (pushed(s.lx)) b |= 1u << 17;
++            if (pushed(s.ly)) b |= 1u << 18;
++            if (pushed(s.rx)) b |= 1u << 19;
++            if (pushed(s.ry)) b |= 1u << 20;
++            return b;
++        }
++
++        const char *devName(int id, char *buf, size_t n)
++        {
++            if (id < 0)
++                std::snprintf(buf, n, "none");
++            else if (id < kXBase)
++            {
++                std::lock_guard<std::mutex> lock(g_sonyMutex);
++                std::snprintf(buf, n, "%s (Sony slot %d)", g_sony[id].name.c_str(), id);
++            }
++            else
++                std::snprintf(buf, n, "Xbox pad (XInput slot %d)", id - kXBase);
++            return buf;
++        }
++
++        void applyMotors(int id, uint8_t small, uint8_t large)
++        {
++            if (id < 0)
++                return;
++            if (id < kXBase)
++            {
++                SonyPad &pad = g_sony[id];
++                pad.wantWeak.store(small ? 0xFF : 0);
++                pad.wantStrong.store(large);
++                if (g_rumbleEvent)
++                    SetEvent(g_rumbleEvent);
++            }
++            else
++            {
++                // XInput: the left motor is the low-frequency (large) one, the right the high-frequency (small) one
++                xSetMotors(id - kXBase, large * 257, small ? 0xFFFF : 0);
++            }
++        }
++
++        void stopAllMotors()
++        {
++            for (int s = 0; s < kMaxSony; ++s)
++            {
++                g_sony[s].wantWeak.store(0);
++                g_sony[s].wantStrong.store(0);
++                rumbleSend(s);
++            }
++            for (int s = 0; s < static_cast<int>(XUSER_MAX_COUNT); ++s)
++                xSetMotors(s, 0, 0);
++        }
++
++        void startOnce()
++        {
++            loadXInput();
++            g_rumbleEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
++            std::thread([]()
++                        {
++                            for (;;)
++                            {
++                                scanSony();
++                                Sleep(2000); // hot-plug: new or re-paired Sony pads are found within 2 s
++                            }
++                        })
++                .detach();
++            std::thread([]()
++                        {
++                            for (;;)
++                            {
++                                WaitForSingleObject(g_rumbleEvent, 1000);
++                                for (int s = 0; s < kMaxSony; ++s)
++                                    rumbleSend(s);
++                            }
++                        })
++                .detach();
++            std::atexit([]() { stopAllMotors(); });
++        }
++    }
++
++    void start()
++    {
++        std::call_once(g_startOnce, startOnce);
++    }
++
++    State read()
++    {
++        start();
++        std::lock_guard<std::mutex> lock(g_mutex);
++        static Dev devs[kMaxDev];
++        const ULONGLONG now = GetTickCount64();
++
++        for (int s = 0; s < kMaxSony; ++s)
++        {
++            SonyPad &pad = g_sony[s];
++            Dev &d = devs[s];
++            d.present = pad.open.load() && pad.generation.load() != 0;
++            if (!d.present)
++                continue;
++            const uint32_t b = pad.buttons.load();
++            const uint32_t sticks = pad.sticks.load();
++            const uint32_t trig = pad.triggers.load();
++            d.st.connected = true;
++            d.st.buttons = static_cast<uint16_t>(b & 0xFFFFu);
++            d.st.lx = static_cast<uint8_t>(sticks);
++            d.st.ly = static_cast<uint8_t>(sticks >> 8);
++            d.st.rx = static_cast<uint8_t>(sticks >> 16);
++            d.st.ry = static_cast<uint8_t>(sticks >> 24);
++            d.st.l2 = static_cast<uint8_t>(trig);
++            d.st.r2 = static_cast<uint8_t>(trig >> 8);
++            d.bits = (b & (0xFFFFu | kPsBit)) | stickBits(d.st);
++        }
++
++        for (int s = 0; s < static_cast<int>(XUSER_MAX_COUNT); ++s)
++        {
++            XPad &x = g_x[s];
++            Dev &d = devs[kXBase + s];
++            d.present = false;
++            if (!g_xGetState)
++                continue;
++            if (!x.connected && now < x.nextProbe)
++                continue; // empty slots are probed once a second (XInputGetState is slow on them)
++            XINPUT_STATE st{};
++            if (g_xGetState(static_cast<DWORD>(s), &st) != ERROR_SUCCESS)
++            {
++                if (x.connected)
++                    logLine("Xbox pad disconnected (XInput slot %d)", s);
++                x.connected = false;
++                x.sentLow = x.sentHigh = -1;
++                x.nextProbe = now + 1000;
++                continue;
++            }
++            if (!x.connected)
++                logLine("Xbox pad connected (XInput slot %d)", s);
++            x.connected = true;
++            x.st = st;
++            const XINPUT_GAMEPAD &g = st.Gamepad;
++            uint32_t out = 0;
++            if (g.wButtons & XINPUT_GAMEPAD_DPAD_UP) out |= kUp;
++            if (g.wButtons & XINPUT_GAMEPAD_DPAD_DOWN) out |= kDown;
++            if (g.wButtons & XINPUT_GAMEPAD_DPAD_LEFT) out |= kLeft;
++            if (g.wButtons & XINPUT_GAMEPAD_DPAD_RIGHT) out |= kRight;
++            if (g.wButtons & XINPUT_GAMEPAD_START) out |= kStart;
++            if (g.wButtons & XINPUT_GAMEPAD_BACK) out |= kSelect;
++            if (g.wButtons & XINPUT_GAMEPAD_LEFT_THUMB) out |= kL3;
++            if (g.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB) out |= kR3;
++            if (g.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) out |= kL1;
++            if (g.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) out |= kR1;
++            if (g.wButtons & XINPUT_GAMEPAD_A) out |= kCross;
++            if (g.wButtons & XINPUT_GAMEPAD_B) out |= kCircle;
++            if (g.wButtons & XINPUT_GAMEPAD_X) out |= kSquare;
++            if (g.wButtons & XINPUT_GAMEPAD_Y) out |= kTriangle;
++            if (g.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) out |= kL2;
++            if (g.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) out |= kR2;
++            if (g.wButtons & kXGuide) out |= kPsBit;
++            // XInput sticks are -32768..32767 with +Y up; the DualShock 2's bytes are 0..255 with 0 = up / left
++            auto axis = [](SHORT v) { return static_cast<uint8_t>((static_cast<int>(v) + 32768) >> 8); };
++            d.present = true;
++            d.st.connected = true;
++            d.st.buttons = static_cast<uint16_t>(out & 0xFFFFu);
++            d.st.lx = axis(g.sThumbLX);
++            d.st.ly = static_cast<uint8_t>(255 - axis(g.sThumbLY));
++            d.st.rx = axis(g.sThumbRX);
++            d.st.ry = static_cast<uint8_t>(255 - axis(g.sThumbRY));
++            d.st.l2 = g.bLeftTrigger;
++            d.st.r2 = g.bRightTrigger;
++            d.bits = out | stickBits(d.st);
++        }
++
++        char nameBuf[96];
++        if (g_active >= 0 && !devs[g_active].present)
++        {
++            logLine("pad 1 lost its controller (%s)", devName(g_active, nameBuf, sizeof(nameBuf)));
++            g_active = -1;
++        }
++        for (int id = 0; id < kMaxDev; ++id)
++        {
++            if (id >= kMaxSony && id < kXBase)
++                continue;
++            const Dev &d = devs[id];
++            const uint32_t bits = d.present ? d.bits : 0u;
++            const uint32_t pressed = bits & ~g_prevBits[id];
++            g_prevBits[id] = bits;
++            if (!pressed)
++                continue;
++            if (id != g_active)
++            {
++                applyMotors(g_active, 0, 0);
++                g_active = id;
++                logLine("pad 1 is now %s", devName(id, nameBuf, sizeof(nameBuf)));
++                applyMotors(g_active, g_wantSmall, g_wantLarge);
++            }
++            if (pressed & kPsBit)
++                g_toggles.fetch_add(1);
++        }
++
++        if (g_active < 0)
++            return State{};
++        return devs[g_active].st;
++    }
++
++    uint32_t analogToggleCount()
++    {
++        return g_toggles.load();
++    }
++
++    void setMotors(uint8_t small, uint8_t large)
++    {
++        start();
++        std::lock_guard<std::mutex> lock(g_mutex);
++        if (small == g_wantSmall && large == g_wantLarge)
++            return;
++        g_wantSmall = small;
++        g_wantLarge = large;
++        applyMotors(g_active, small, large);
++    }
++}
++
++#else // not Windows: no native pads (the runtime falls back to its raylib path)
++
++namespace ps2_host_pads
++{
++    void start() {}
++    State read() { return State{}; }
++    uint32_t analogToggleCount() { return 0; }
++    void setMotors(uint8_t, uint8_t) {}
++}
++
++#endif
+diff -ruN a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp	2026-11-22 04:39:46.289496400 -0500
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp	2026-11-23 19:22:34.437313500 -0500
+@@ -1,4 +1,5 @@
+ #include "runtime/ps2_pad.h"
++#include "runtime/ps2_host_pads.h"
+ #include "ps2_host_backend.h"
+ #include <cstdlib>
+ #include <cstring>
+@@ -24,9 +25,118 @@
+     constexpr uint16_t PAD_L1 = 0x0400u;
+     constexpr uint16_t PAD_R2 = 0x0200u;
+     constexpr uint16_t PAD_L2 = 0x0100u;
++
++    bool envFlag(const char *name)
++    {
++        const char *v = std::getenv(name);
++        return v != nullptr && v[0] != 0 && v[0] != '0';
++    }
++
++    bool noPadInput()
++    {
++        static const bool s_noPadInput = envFlag("PS2X_NO_PAD_INPUT");
++        return s_noPadInput;
++    }
++
++    // The runtime's original keyboard mapping (used alone when no gamepad is connected, before ER-178).
++    uint16_t keyboardBits()
++    {
++        uint16_t b = 0;
++        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
++            b |= PAD_UP;
++        if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
++            b |= PAD_DOWN;
++        if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
++            b |= PAD_LEFT;
++        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
++            b |= PAD_RIGHT;
++        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
++            b |= PAD_CROSS;
++        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
++            b |= PAD_CIRCLE;
++        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
++            b |= PAD_SQUARE;
++        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
++            b |= PAD_TRIANGLE;
++        if (IsKeyDown(KEY_Q))
++            b |= PAD_L1;
++        if (IsKeyDown(KEY_E))
++            b |= PAD_R1;
++        if (IsKeyDown(KEY_LEFT_SHIFT))
++            b |= PAD_L2;
++        if (IsKeyDown(KEY_RIGHT_SHIFT))
++            b |= PAD_R2;
++        if (IsKeyDown(KEY_ENTER))
++            b |= PAD_START;
++        if (IsKeyDown(KEY_TAB))
++            b |= PAD_SELECT;
++        return b;
++    }
++}
++
++// ER-178: PS2X_PAD=raylib selects the runtime's original pad path; anything else (the default) the native one.
++bool PSPadBackend::nativeMode()
++{
++    static const bool s_native = []()
++    {
++        const char *v = std::getenv("PS2X_PAD");
++        return !(v != nullptr && (std::strcmp(v, "raylib") == 0 || std::strcmp(v, "RAYLIB") == 0));
++    }();
++    return s_native;
++}
++
++bool PSPadBackend::consumeAnalogToggle(int port)
++{
++    if (port != 0 || noPadInput())
++        return false;
++    const uint32_t n = ps2_host_pads::analogToggleCount();
++    if (n == m_analogTogglesSeen)
++        return false;
++    m_analogTogglesSeen = n;
++    return true;
++}
++
++void PSPadBackend::setMotors(int port, uint8_t small, uint8_t large)
++{
++    // scripted runs (PS2X_NO_PAD_INPUT=1) never buzz the pad on the desk
++    if (port != 0 || noPadInput())
++        return;
++    ps2_host_pads::setMotors(small, large);
++}
++
++// ER-178: pad 1 from the host pad pressed last (Sony / Xbox) with the keyboard's buttons added; pad 2 neutral (the
++// game opens port 0 only). Bytes 8..19 carry each button's pressure in libpad's order (right, left, up, down,
++// triangle, circle, cross, square, L1, R1, L2, R2): 0xFF when pressed (a digital button at full pressure), or with
++// PS2X_PAD_ANALOG_TRIGGERS=1 (EX) the triggers' travel for L2 / R2. Pad.cpp decides what the game is given.
++void PSPadBackend::readStateNative(int port, uint8_t *data)
++{
++    if (port != 0)
++        return;
++    const ps2_host_pads::State host = ps2_host_pads::read();
++    const uint16_t bits = static_cast<uint16_t>(host.buttons | (IsWindowReady() ? keyboardBits() : 0u));
++    const uint16_t lowActive = static_cast<uint16_t>(~bits);
++    data[2] = static_cast<uint8_t>(lowActive & 0xFF);
++    data[3] = static_cast<uint8_t>(lowActive >> 8);
++    data[4] = host.rx;
++    data[5] = host.ry;
++    data[6] = host.lx;
++    data[7] = host.ly;
++
++    static const bool s_analogTriggers = envFlag("PS2X_PAD_ANALOG_TRIGGERS");
++    static const uint16_t kOrder[12] = {PAD_RIGHT, PAD_LEFT, PAD_UP, PAD_DOWN, PAD_TRIANGLE, PAD_CIRCLE,
++                                        PAD_CROSS, PAD_SQUARE, PAD_L1, PAD_R1, PAD_L2, PAD_R2};
++    for (int i = 0; i < 12; ++i)
++        data[8 + i] = (bits & kOrder[i]) ? 0xFFu : 0x00u;
++    if (s_analogTriggers && host.connected)
++    {
++        const bool kbL2 = IsWindowReady() && IsKeyDown(KEY_LEFT_SHIFT);
++        const bool kbR2 = IsWindowReady() && IsKeyDown(KEY_RIGHT_SHIFT);
++        data[18] = kbL2 ? 0xFFu : host.l2;
++        data[19] = kbR2 ? 0xFFu : host.r2;
++    }
+ }
+ 
+-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
++bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
+ {
+     if (!data || size < 32)
+         return false;
+@@ -40,13 +150,14 @@
+ 
+     // ER-058 local run convenience: PS2X_NO_PAD_INPUT=1 ignores the host controller and keyboard (no button
+     // pressed, sticks centred), so scripted runs are not steered by whoever is at the desk.
+-    static const bool s_noPadInput = []()
++    if (noPadInput())
++        return true;
++
++    if (nativeMode())
+     {
+-        const char *v = std::getenv("PS2X_NO_PAD_INPUT");
+-        return v != nullptr && v[0] != 0 && v[0] != '0';
+-    }();
+-    if (s_noPadInput)
++        readStateNative(port, data);
+         return true;
++    }
+ 
+     uint16_t btns = 0xFFFFu;
+     constexpr int kGamepad = 0;
