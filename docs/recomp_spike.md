@@ -1525,7 +1525,8 @@ running): compare medians of several replays, and alternate A and B.
 ### 19.6 Not verified / Unconfirmed
 
 - Replay paths for native packed packets, native uploads, clears, resets and a non-empty local-to-host read were
-  decoded but never met a live result (none occurred in the five frames).
+  decoded but never met a live result (none occurred in the five frames). Correction (ER-177, 21.3): four of the
+  five captures do hold a non-empty (128-byte) local-to-host read, which the replays matched.
 - Multi-frame captures and `PS2X_GS_CAPTURE_AT` not run; one gameplay scene only (standing, one area).
 - Run 1's missing control: not traced (relaunched at LuciDin's word).
 - The slower gameplay frame while recording (19.2): cause not measured.
@@ -1571,3 +1572,66 @@ opens read / write while Steam runs and sends full reports (id 0x11, 547 bytes) 
   re-plugging either pad, Guide as ANALOG, Xbox vibration, any DualSense, the USB adapter, several Sony pads,
   pressure mode, the EX options. The full list and the Unconfirmed readings: `docs/controls.md`, last section.
 - `ps2x_tests` not run; the raylib path (`PS2X_PAD=raylib`) was not run (its code is unchanged).
+
+## 21. ER-177: comparing two GS captures (Tue 24 Nov 2026)
+
+Written by ER-177 (Opus 5.5, medium), work Tue 24 Nov 2026 from 12:15 Eastern. Question: a host-side tool that
+diffs the op streams of two ER-142 captures (format 1) and names the first differing packet, GS register write or
+VRAM region, with a summary mode for many frames, for ER-139's VU1 proofs and any GS speed-up. **Short answer:
+done. `tools/recomp/er177_gs_diff.py` (Python, standard library) reads both files, compares the start state, pairs
+the op records and compares end local memory; inside a GIF packet it walks the tags as `GS::processGIFPacket`
+does and names the tag, loop, register (A+D target included) and both qword values. A capture against itself or a
+byte copy gives 0 differences; copies with one byte changed by the tool's own `mutate` command are each named at
+the right record and field.** Usage: `tools/recomp/ER-177_gs_diff.md`. No game run, no build, no patch change.
+
+### 21.1 What it compares
+
+| Part | How |
+|---|---|
+| Header | Format version and layout fingerprint (a different fingerprint is named per struct and flagged: the blobs are then not comparable); start tick, frames recorded, start MXCSR, the 20 privileged registers. The meta text (writer, local time) is printed by `info` only, never counted |
+| Start state | Frontend (`FE01`) and backend (`CPU1`) blobs: first differing byte; start local memory: regions |
+| Op stream | Records paired by index (after `--ignore` drops Mxcsr / Priv records); the first pair whose kind or payload differs is decoded on both sides; then up to `--max` more indices |
+| End local memory | Regions of differing bytes (merged under 64 bytes apart) with GS page, block, word address and 16 bytes each side; the stored SHA-256 is rechecked |
+
+`--ignore ticks` exists because two live runs of one frame start at different VBlank ticks (header tick,
+`vsyncTick`, the tick in each Latch). `summary --frames` splits a stream into frames at Priv records that change
+DISPFB1; a one-frame capture has none inside its stream (the swap ends it), so all five existing captures are one
+frame. Multi-frame splitting is therefore untested on a real file (none exists).
+
+### 21.2 Tests (the five ER-142 captures on `E:\Claude\Project Ringsmith\captures\gs\`; mutated copies in the session scratch folder, deleted after)
+
+| Test | Result |
+|---|---|
+| `info` on all five | All parse; op counts equal section 19.2's table (1,334 / 1,335 / 747 / 1,332 / 3,284); every GIF packet walks to its last byte (1,344 / 1,346 / 1,423 / 1,346 / 3,418 tags); each stored end SHA-256 matches, and capture 4's and capture 0's equal 19.3's live hashes (`1cb6ae4e...247c`, `30af66e6...45c0`). About 0.3 s per file |
+| Capture 4 against itself, and against a byte copy | IDENTICAL, exit 0; `summary --dirs` of the folder against itself: five IDENTICAL lines |
+| Op 2000 (GIF packet), payload byte 60 XOR 0x10 | First difference at record 2000, packet offset 56 (qword 3), "tag 0 loop 2 reg 0 (A+D CLAMP_1)", B decodes it as A+D XYOFFSET_1, both qwords printed; end VRAM equal; exit 1 |
+| Op 5, GIF tag bit 62 (NREG 1 to 5) | Named at tag 0 with both decodings (NREG=1 against NREG=5) and raw qwords |
+| Op 5, GIF tag bit 30 (unused) | Named at tag 0, decodings equal, raw qwords differ, called out as a bit the frontend does not read |
+| Op 7 (Mxcsr) byte 1 | `MXCSR: A 0x00007FB2 / B 0x00001FB2`; with `--ignore mxcsr`: IDENTICAL |
+| Op 135 (first Latch), tick byte 0 | `VBlank tick: A 0x120F / B 0x120E`; with `--ignore ticks`: IDENTICAL |
+| End local memory byte 0x123456 XOR 0xFF | One region, 0x123456, GS page 145, block 4660, `00` / `ff`; the stale stored SHA-256 of the copy is warned about |
+| Start local memory byte 0x2000 | Start state DIFFERS, one region at 0x2000 (page 1, block 32) |
+| Real pairs: menu captures 0 against 1, 0 against 3 | DIFFERENT as expected (different frames): start tick, DISPFB1 / DISPFB2 (0x1400 against 0x1446: the other buffer of the pair), both blobs, about 1.2 MB of local memory; first op difference record 0, an A+D FRAME_1 write (FBP 0x46 against 0); record counts differ (1,334 / 1,335), so the tool warns that later pairing is not aligned |
+
+Two captures of the same frame from two separate live runs do not exist (two runs do not reach the same frame state
+by themselves, 19.4); "same frame diffs to 0" was checked with the same file and a byte copy only.
+
+### 21.3 A correction to section 19
+
+ER-142 wrote that the captures held "one empty local-to-host read". They do not: captures 0, 1, 3 and 4 each have
+one `ConsumeLocalToHost` record (op 3) that asked for 128 bytes and got 128, with digests that differ between
+captures and are not the SHA-256 of 128 zero bytes (capture 2 has no such record). `er142_gs_replay` compares count
+and digest with the live result, and section 19.3 reports no mismatch, so the non-empty local-to-host path has been
+checked against live results. Noted in 19.6 and `ER-142_gs_capture.md`. What those 128 bytes are (which game code
+reads GS memory back) is not traced.
+
+### 21.4 Not verified / limits
+
+- Two independent live captures of one frame (none exist); multi-frame captures (none exist); records other than
+  GIF packets, latches, MXCSR and local-to-host in a real file (none exist; their field decoding follows the record
+  table and `er142_gs_capture.cpp` but met no real data).
+- Pairing is by index: after an inserted or dropped record only the first difference is exact (the tool says so).
+- The GIF path (PATH1 / PATH2 / PATH3) of a packet is not in format 1, so the tool cannot say whether a differing
+  packet came from VU1. A capture hook for it (a format-2 record kind carrying the path) is designed in
+  `ER-177_gs_diff.md` and left as a follow-up; ER-177 did not touch `patches/`.
+- VRAM regions are raw byte offsets in the CPU backend's linear local memory, not x / y in a buffer.

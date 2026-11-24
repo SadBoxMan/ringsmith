@@ -36,6 +36,7 @@ any GS fix) can be proven pixel-identical, and timed, on exactly the same input,
 | When it records | From the first GS call after the next buffer swap (DISPFB1 changes: one finished game frame) to the N-th swap after that. The console log (stderr) prints `[er142] capture K started / written: <file>, ops, bytes, end VRAM SHA-256` |
 | Replay | `er142_gs_replay <file> [--repeat N] [--dump-vram FILE] [--dump-frame FILE.ppm] [--quiet]`: N replays (default 5), each from the captured start state; prints ms per replay, the presenter's share, the end-VRAM SHA-256 and every mismatch with the live run. Exit 0 = all replays equal the live run and each other, 1 = a mismatch, 2 = file or usage error |
 | A/B | Build A, replay; build B (or set a runtime switch such as `PS2X_SPEEDUPS`), replay the same file; the hash must stay the live one, the time is the comparison |
+| Compare two captures | `er177_gs_diff.py diff A B` (ER-177, `ER-177_gs_diff.md`): names the first differing start-state field, op record (GIF tag, register, value) or local-memory region; `summary` for many pairs or frames |
 
 ## What is recorded
 
@@ -114,6 +115,11 @@ whose fingerprint differs from its own build. A change that alters those structs
 - A capture whose stream contains native packed packets, native uploads, clears, resets or a non-empty local-to-host
   read: none of the five captures so far had one (their ops are GIF packets, latches, MXCSR changes and one empty
   local-to-host read), so those replay paths ran only in the decoder, not against a live result.
+  **Correction (ER-177, Tue 24 Nov 2026):** the local-to-host read is not empty. Captures 0, 1, 3 and 4 each hold
+  one `ConsumeLocalToHost` record (op 3) that asked for 128 bytes and returned 128, with a digest that is not the
+  SHA-256 of 128 zero bytes (capture 2 has none). Since `er142_gs_replay` compares the returned count and digest
+  with the live ones and reported no mismatch (section 19.3), the non-empty local-to-host path has met a live result
+  four times. The other paths listed above still have not.
 - Multi-frame captures (`PS2X_GS_CAPTURE_FRAMES` > 1) and `PS2X_GS_CAPTURE_AT` were not run.
 - The swap boundary assumes one DISPFB1 change per game frame (as ER-104's counters found in gameplay); a scene that
   changes DISPFB1 more often would give shorter captures.
