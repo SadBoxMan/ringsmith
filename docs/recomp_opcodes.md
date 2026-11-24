@@ -420,11 +420,11 @@ hardware's (Unconfirmed; 7.5).
 
 | # | Observation | Evidence | Which side is right |
 |---|---|---|---|
-| N1 | FPU `add.s` / `sub.s` / `mul.s` / `div.s` and VU0 `vadd` / `vmul` overflow (and FPU x / 0) give +-0x7FFFFFFF in the recomp, +-0x7F7FFFFF in PCSX2 (both modes). ER-020 rated `mul.s` / `div.s` "OK for range" by reading | 7.2 rank 6 rows | **Unconfirmed**: 0x7FFFFFFF is an ordinary number on the PS2, and PCSX2 cannot hold exponent-255 values in host floats (a reading of why it clamps, not checked in its source); needs a hardware reference |
+| N1 | FPU `add.s` / `sub.s` / `mul.s` / `div.s` and VU0 `vadd` / `vmul` overflow (and FPU x / 0) give +-0x7FFFFFFF in the recomp, +-0x7F7FFFFF in PCSX2 (both modes). ER-020 rated `mul.s` / `div.s` "OK for range" by reading | 7.2 rank 6 rows | **FPU: the recomp is right** (hardware gives +-0x7FFFFFFF, 7.6, ER-169). VU0: no hardware answer (unanswerable from ps2autotests) |
 | N2 | VU0 `vdiv` overflow gives host inf (0x7F800000), which is neither PCSX2's value nor a PS2 overflow value | `vdiv` cases 15, 17 | the recomp is wrong on either reading; belongs with F5 (ER-038) |
-| N3 | Denormal operands take part with their host value in FPU and VU0 arithmetic, compares and min / max (PCSX2 with DAZ / FTZ: as zero). Section 6 listed this as "not assessed" | rank 5 and 6 rows | PCSX2's reading (the PS2 has no denormals) is the expected one; Unconfirmed against hardware |
-| N4 | `sqrt.s` of an exponent-255 operand: the recomp takes the root of the PS2 value, PCSX2 clamps the operand to max first; `sqrt.s` of -0 gives +0 (interpreter: -0) | `sqrt_s` cases 9, 12, 18-21 | Unconfirmed (PCSX2's own modes split on -0) |
-| N5 | The HLE `StartThread` returns 0 and `SleepThread` 0; the BIOS returns the thread id and the wakeup count | thread test, not compared | the BIOS values are the as-shipped ones; whether the game reads them: not checked |
+| N3 | Denormal operands take part with their host value in FPU and VU0 arithmetic, compares and min / max (PCSX2 with DAZ / FTZ: as zero). Section 6 listed this as "not assessed" | rank 5 and 6 rows | **FPU: PCSX2's reading is right** (hardware reads exponent-0 operands as zero with their sign, 7.6, ER-169); the recomp is wrong (compares confirmed; arithmetic by the rule). VU0: no hardware answer |
+| N4 | `sqrt.s` of an exponent-255 operand: the recomp takes the root of the PS2 value, PCSX2 clamps the operand to max first; `sqrt.s` of -0 gives +0 (interpreter: -0) | `sqrt_s` cases 9, 12, 18-21 | **The recomp is right** on all of it (7.6, ER-169); PCSX2 is wrong on exponent 255, its interpreter on -0 |
+| N5 | The HLE `StartThread` returns 0 and `SleepThread` 0; the BIOS returns the thread id and the wakeup count | thread test, not compared | **No effect on the game** (7.7, ER-170): one of the five call sites reads the result, as a `< 0` error check that 0 passes like a thread id; no fix needed |
 | N6 | PCSX2 2.5.185's EE interpreter crashes the emulator on `lqc2` from an unaligned address | run p2b | PCSX2's limit, not ours; its recompiler masks like the recomp |
 
 ### 7.4 A/B: which ER-036 fix mended the attack animations (ER-036 follow-up 2)
@@ -455,7 +455,8 @@ whether the game's `sqrt.s` sites matter anywhere visible is still open. Logs an
 
 - **No hardware reference.** PCSX2 is the reference here, and on the F8 items its two modes disagree. Which of
   N1 / N3 / N4 and the F8 last bits is the hardware's is Unconfirmed; ps2autotests' real-hardware `.expected` files
-  were not read (a follow-up).
+  were not read (a follow-up). **Answered for the FPU by ER-169 (7.6); the VU0 items still have no hardware
+  reference.**
 - **Method C was not built** (the game's own leaf functions with the game image loaded at run time). Rank 1 is
   proved with A only (and with the A/B in the game itself).
 - The VU0 status word, the MAC flags and the FPU flags were not compared (status recorded only).
@@ -463,3 +464,76 @@ whether the game's `sqrt.s` sites matter anywhere visible is still open. Logs an
 - The `vmatrix` kernel uses random ordinary inputs; no game matrices were used.
 - Ranks 7 and 8 (sdk-vudev F9-F11, MMI) were not run.
 - The A/B is one player's eye on one save, about a minute per run; no frame comparison with PCSX2.
+
+### 7.6 Hardware answers from ps2autotests (ER-169, Tue 24 Nov 2026)
+
+Written by ER-169 (Opus 5.5, medium). Source: the real-hardware `.expected` files of ps2autotests
+(github.com/unknownbrackets/ps2autotests, `tests/cpu/ee_fpu/`: `arithmetic`, `muldiv`, `sqrt`, `convert`, `compare`,
+with their `.cpp` sources to read the inputs), read through the GitHub REST API with LuciDin's yes (robots.txt allows
+Claude agents; nothing copied into git except the selected numbers below). **The repository has no VU0 macro-mode
+float tests** (`tests/cpu/vu0_macro/` holds `integer` and `transfer` only; `tests/vu/` covers VU1 micro mode:
+clip, EFU, branches, FDIV timing), so every VU0 question below stays without a hardware answer.
+
+**Short answer: on the FPU the recomp is right on N1 and N4 and wrong on N3 and on the compares of exponent-255
+values; PCSX2 is wrong on N1, N4 and the exponent-255 compares and right on N3. The hardware's rounding is chop for
+`add.s` and `cvt.s.w`, but not one rule for everything (`div.s` and `mul.s` differ).**
+
+| Item | Hardware (ps2autotests) | Recomp (ER-037 r2) | PCSX2 (p1b rec / p2c int) | Verdict |
+|---|---|---|---|---|
+| N1 FPU overflow, x / 0 | exponent-255 values are ordinary numbers: 0x7FFFFFFF + 1.0 = 0x7FFFFFFF, 0x7F800000 + 0x7F800000 = 0x7FFFFFFF (overflow saturates at +-0x7FFFFFFF), 0x7FFFFFFF + 0xFFFFFFFF = 0, 0x7FFFFFFF / 0x7FFFFFFF = 1.0; x / 0 = +-0x7FFFFFFF with sign(fs) xor sign(ft), 0 / 0 included (+0 / -0 = 0xFFFFFFFF) | +-0x7FFFFFFF (6 overlapping cases match) | +-0x7F7FFFFF (6 differ) | **recomp right**; PCSX2's clamp is not the hardware's |
+| N1 VU0 overflow | not tested | +-0x7FFFFFFF | +-0x7F7FFFFF | **unanswerable** from this source |
+| N3 FPU denormals | exponent-0 operands are read as zero, keeping their sign: 0x00000001 x 1.0 = +0, 1.0 / 0x00000001 = 0x7FFFFFFF (a divide by zero), sqrt(0x00000001) = 0, 0x00001337 x 0xDEADBEEF = -0, 0x00000001 + 1.0 = 1.0; c.eq(0, 0x00000001) true, c.lt(0, 0x00000001) false, c.le(0x00000001, 0) true | compares by value: 4 overlapping compare cases differ (`c_lt_s` 8, `c_le_s` 7, `c_eq_s` 7, 8); `sqrt.s` gives 0 (matches) | as zero (all overlapping cases match) | **PCSX2 right, recomp wrong** (compares confirmed; the arithmetic cases are in the new `hw_*` kernels, not run yet) |
+| N3 VU0 denormals | not tested | | | **unanswerable** |
+| F7 FPU compares of exponent-255 values | ordered as numbers: c.lt(0x7F800000, 0x7F800001) true, c.eq(0x7F800000, 0x7F800001) false, c.eq(0x7FFFFFFF, 0x7FFFFFFF) true, c.le(0x7F800001, 0x7F800000) false | host NaN rules: 4 overlapping cases differ (`c_lt_s` 14, `c_le_s` 14, 18, `c_eq_s` 18) | clamps to max first: 4 differ (`c_lt_s` 14, `c_le_s` 15, `c_eq_s` 14, 15) | **neither is right**; the hardware rule implied by the data (Unofficial wording): exponent 0 reads as zero, everything else compares as a sign-magnitude number |
+| N4 `sqrt.s` | the root of the PS2 value: sqrt(0x7FFFFFFF) = 0x5FB504F3, sqrt(0x7F800000) = sqrt(0x7F800001) = 0x5F800000; sign ignored: sqrt(-x) = sqrt(abs(x)), sqrt(-0) = +0; sqrt(den) = +0 | matches all 10 overlapping cases (x2 kernels) | rec: exponent 255 wrong (0x5F7FFFFF); int: that and sqrt(-0) = -0 | **recomp right** |
+| F8 `add.s` rounding | chop: 0x3FFFFFFF + 1.0 = 0x403FFFFF (nearest: 0x40400000), both operand orders; `adda.s` the same | not in the overlap (ER-037's random pairs: last-bit differences vs PCSX2) | | chop |
+| F8 `cvt.s.w` rounding | chop on all 5 telling cases: 0x7FFFFFFF -> 0x4EFFFFFF (nearest 0x4F000000), 0x4EFFFFFF -> 0x4E9DFFFF, 0x3FFFFFFF -> 0x4E7FFFFF, 0x3FC147AE -> 0x4E7F051E, 0xBFC147AE -> 0xCE807D70 (toward zero for negatives too) | 0x7FFFFFFF -> 0x4F000000: **wrong** (1 overlapping case) | both modes match | chop |
+| F8 `div.s` rounding | the one telling case rounds to nearest: 1.0 / 0x3FFFFFFF = 0x3F000001 (chop: 0x3F000000) | | (PCSX2's interpreter chops `div.s`: 1 / 3 = 0x3EAAAAAA; its recompiler rounds to nearest) | **not chop** on one case; the rule (nearest always?) is Unconfirmed |
+| F8 `mul.s` rounding | neither nearest nor chop: 1.0 x 0x3FFFFFFF = 0x3FFFFFFE, 1.0 x 0x7FFFFFFF = 0x7FFFFFFE, 1.0 x 0xFFFFFFFF = 0xFFFFFFFE, but 0x3FFFFFFF x 1.0 = 0x3FFFFFFF: one ulp low when ft (the second operand) has an all-ones mantissa, so the multiplier is not even commutative in the last bit | exact (IEEE gives x for 1.0 x x) | | **a hardware quirk no rounding mode reproduces**; the general rule is Unconfirmed (three cases, all with fs = 1.0) |
+| F8 `sub.s`, `sqrt.s` rounding | no telling case in the files | | | unanswered |
+| F8 VU0 rounding (`vadd` ... `vmadd`) | not tested | | | **unanswerable** |
+| F5 / F6 / F7 VU0 (`vdiv`, `vsqrt`, `vrsqrt`, `vftoi0/4`, `vmax`, `vmini`) | not tested | | | **unanswerable** from this source |
+
+Rounding check: every telling hardware result (where nearest and chop give different bits) was compared with both
+modes computed in exact rational arithmetic (a throwaway script, not kept). Signs of zero follow IEEE on the
+hardware: +0 + -0 = +0, -0 + -0 = -0, -0 - +0 = -0, +0 x -0 = -0.
+
+What this means for the fixes (input for ER-038 and ER-039, LuciDin's rulings):
+- N1 / N4: keep the recomp's FPU behaviour; nothing to fix.
+- N3 and the exponent-255 compares (F7, FPU): the as-shipped fix reads exponent-0 operands as zero (sign kept) in
+  FPU arithmetic, compares and `sqrt.s`, and compares the remaining values as sign-magnitude numbers instead of host
+  floats. VU0 has no hardware answer; PCSX2's reading stays the reference there.
+- F8: a global round toward zero (MXCSR RZ) would match `add.s` and `cvt.s.w` but get the telling `div.s` case and
+  the `mul.s` quirk wrong; exact `mul.s` needs more than a rounding mode. The VU0 rounding has no hardware answer.
+
+New harness cases (tests only; nothing in the recompiler or runtime changed): `kernels.py` rank 9, table `HW` (115
+entries for the FPU opcodes the game uses: `add.s`, `sub.s`, `mul.s`, `div.s`, `sqrt.s`, `cvt.s.w`, `cvt.w.s`,
+`neg.s`, `c.eq.s`, `c.lt.s`, `c.le.s`; each entry is the inputs and the hardware's result, checked against the
+fetched files: 115 / 115 equal) and 11 kernels `hw_*` built from it. `hw_check.py` compares any dump with the table
+(the `hw_*` kernels and every older case whose opcode and inputs match). The ELF builds (`build_optest.bat
+C:\rs\recomp\optest\build_er169`: 45 kernels + the thread test, 678 cases, layout hash 8059F2EF, SHA-1
+`530AA09F0C20...`). The ER-037 kernels keep their inputs, but the layout hash changed, so the ER-037 dumps compare
+only against `C:\rs\recomp\optest\build\layout.json`. On those dumps `hw_check.py` gives: recomp 36 / 45 overlapping
+cases match the hardware, PCSX2 recompiler 28 / 45, interpreter 26 / 45. **The `hw_*` kernels have not been run**
+on the recomp or PCSX2 (the recomp side needs the generator from `game_build`, which ER-200 owns; PCSX2 needs
+LuciDin's yes): a follow-up.
+
+### 7.7 HLE `StartThread` / `SleepThread` return values (N5, ER-170, Tue 24 Nov 2026)
+
+The BIOS returns the thread id (or a negative error) from `StartThread` (syscall 0x22) and the wakeup count from
+`SleepThread` (syscall 0x32); the port's HLE returns 0 for both. The game's syscall stubs (decomp, read only):
+`func_001CFF80` = `StartThread` (`addiu $3, $0, 0x22`), `func_001D0080` = `SleepThread` (0x32). Call sites (every
+`jal` to them in `asm/`; no `j` tail call, no pointer to either in the data, no C caller in `src/`):
+
+| Site | Function (region) | Calls | Is `$v0` read? |
+|---|---|---|---|
+| 0x001D82B4 | `func_001D8148` (sdk libcdvd) | `StartThread` | no: the delay slot of the following `b` overwrites `$2` with `$19` |
+| 0x001E2B84 | `func_001E2AE0` (sdk libsdr) | `StartThread` | **yes**: `bgez $2`; a negative result prints an error (`func_001E9C10`, string `D_00357CE0`) and returns -1, otherwise the function returns the thread id it saved from `CreateThread`. HLE 0 takes the success path, as the BIOS's thread id does |
+| 0x001C5604 | `func_001C53D8` (game) | `StartThread` | no: the next `lui` overwrites `$2` (the `CreateThread` id is stored to `D_0035C3CC` in the delay slot, before the call) |
+| 0x001C564C | `func_001C53D8` (game) | `StartThread` | no: the next call `func_001C7470` takes `$4` / `$5` and does not read `$2`; its result replaces `$2` (the `CreateThread` id goes to `D_0035C3C8` in the delay slot) |
+| 0x001D2A10 | `func_001D29E0` (sdk libkernl) | `SleepThread` | no: the loop branches back to `func_001D27B0`, which writes `$2` (from `mfc0 $12`) before reading it |
+
+**Result: the game never depends on either value; 0 behaves like the BIOS values at every site. No runtime fix is
+needed** (nothing built). Not verified: indirect calls through a computed address other than the data words
+searched, and whether the HLE replaces any of the five calling functions as a whole (those sites would then never
+run, which changes nothing above).

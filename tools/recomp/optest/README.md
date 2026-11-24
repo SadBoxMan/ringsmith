@@ -12,6 +12,7 @@ Results and the pass / fail table: `docs/recomp_opcodes.md` section 7.
 | `pcsx2_run.ps1`, `pine_dump.py` | PCSX2 runner: PCSX2.ini backup, PINE on, volume 0 (and `-Mode int`: EE + VU0 interpreters), boot the ELF, window to the secondary monitor, wait for DONE over PINE and dump the result region, kill by PID, restore the ini. **Ask LuciDin before every launch** |
 | `runner_main.cpp`, `setup_runner.ps1`, `build_runner.bat`, `recomp_run.ps1` | recomp runner: recompile the ELF with the patched generator (`game_build\out\recomp`), put the C++ into the harness's own PS2Recomp tree (`C:\rs\recomp\optest\tree`, never game_build), build `ps2EntryRunner` with `runner_main.cpp` as `main` (the normal runtime path plus a watchdog that dumps the result region at DONE), run it hidden |
 | `compare.py` | bitwise compare of two or more dumps; markdown table per kernel plus every differing case |
+| `hw_check.py` | ER-169: compares dumps with the real-hardware answers in `kernels.HW` (ps2autotests' `.expected` files, `docs/recomp_opcodes.md` 7.6): the rank 9 `hw_*` kernels and every older case whose opcode and inputs match |
 
 ## Kernel ELF
 
@@ -39,6 +40,7 @@ powershell -File recomp_run.ps1 -Tag r1
 powershell -File pcsx2_run.ps1 -Tag p1 -Mode rec    rem LuciDin's yes first
 powershell -File pcsx2_run.ps1 -Tag p2 -Mode int -Elf C:\rs\recomp\optest\build_int\optest.elf
 python compare.py C:\rs\recomp\optest\build\layout.json PCSX2int=...\pcsx2_p2.bin recomp=...\recomp_r1.bin PCSX2rec=...\pcsx2_p1.bin --md out.md
+python hw_check.py C:\rs\recomp\optest\build\layout.json recomp=...\recomp_r1.bin PCSX2rec=...\pcsx2_p1.bin --md hw.md
 ```
 
 The harness tree is a one-time copy of game_build's sources (all local patches) without `out\`, `.git` and the

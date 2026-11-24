@@ -277,3 +277,84 @@ K('vmatrix', 6, 'F8', 'vmulax+vmadday+vmaddaz+vmaddw',
   ['m%d.%s' % (r, c) for r in range(4) for c in 'xyzw'] + ['v.%s' % c for c in 'xyzw'], ['x', 'y', 'z', 'w'],
   [sum(mq[5 * i:5 * i + 5], []) for i in range(12)],
   note='rows vf1-vf4 times vf5 through ACC, as the game does')
+
+
+# ---------------------------------------------------------------- rank 9: real-hardware answers (ER-169)
+# HW: inputs -> the result a real PS2 gives, read by ER-169 (Tue 24 Nov 2026) from the real-hardware `.expected`
+# files of ps2autotests (github.com/unknownbrackets/ps2autotests, tests/cpu/ee_fpu: arithmetic, muldiv, sqrt,
+# convert, compare). A selection of the edge cases only (zero signs, exponent 0 and 255, overflow, x / 0, the cases
+# that tell round-to-nearest from chop); the values are the hardware's, the selection and layout are ours.
+# Only FPU opcodes the game uses (docs/recomp_opcodes.md 3.4). ps2autotests has no VU0 macro float tests (its
+# tests/cpu/vu0_macro holds integer and transfer only), so vdiv / vsqrt / vrsqrt / vftoi / vmax / vmini and the VU0
+# rounding have no hardware answer here.
+# Each entry: (inputs, expected first output word). For c.*.s the expected word is C (1 / 0).
+# hw_check.py compares any dump against this table: the hw_* kernels below and every other kernel whose opcode and
+# leading inputs match an entry (so the ER-037 dumps can be checked too).
+ONE_ = 0x3F800000
+HW = {
+    'add.s': [((PZERO, NZERO), PZERO), ((E255M, ONE_), E255M),
+              ((NZERO, NZERO), NZERO), ((E255M, E255M), E255M), ((E255M, NE255M), PZERO),
+              ((E255, E255), E255M), ((PZERO, E255), E255), ((E255_1, ONE_), E255_1), ((DEN_MIN, ONE_), ONE_),
+              ((0x3FFFFFFF, ONE_), 0x403FFFFF), ((NE255M, ONE_), NE255M), ((0x00001337, 0xDEADBEEF), 0xDEADBEEF)],
+    'sub.s': [((NZERO, PZERO), NZERO), ((E255M, ONE_), E255M),
+              ((PZERO, PZERO), PZERO), ((NZERO, NZERO), PZERO), ((E255M, E255M), PZERO),
+              ((E255M, NE255M), E255M), ((PZERO, E255), NE255), ((DEN_MIN, ONE_), 0xBF800000),
+              ((0x3FFFFFFF, ONE_), 0x3F7FFFFE), ((ONE_, E255M), NE255M), ((0x00001337, 0xDEADBEEF), 0x5EADBEEF)],
+    'mul.s': [((PZERO, NZERO), NZERO), ((E255M, ONE_), E255M),
+              ((E255M, E255M), E255M), ((E255M, NE255M), NE255M), ((E255M, PZERO), PZERO),
+              ((E255, E255), E255M), ((DEN_MIN, ONE_), PZERO), ((ONE_, DEN_MIN), PZERO), ((0x40400000, 0x40400000),
+              0x41100000), ((0x3FFFFFFF, ONE_), 0x3FFFFFFF), ((ONE_, 0x3FFFFFFF), 0x3FFFFFFE),
+              ((ONE_, E255M), 0x7FFFFFFE), ((ONE_, NE255M), 0xFFFFFFFE), ((E255_1, ONE_), E255_1),
+              ((0x00001337, 0xDEADBEEF), NZERO)],
+    'div.s': [((PZERO, PZERO), E255M), ((E255M, ONE_), E255M),
+              ((PZERO, NZERO), NE255M), ((NZERO, PZERO), NE255M), ((NZERO, NZERO), E255M),
+              ((ONE_, PZERO), E255M), ((E255M, PZERO), E255M), ((E255M, E255M), ONE_), ((E255M, NE255M), 0xBF800000),
+              ((PZERO, E255), PZERO), ((ONE_, DEN_MIN), E255M), ((DEN_MIN, ONE_), PZERO),
+              ((ONE_, 0x3FFFFFFF), 0x3F000001), ((ONE_, NE255M), NZERO), ((0x00001337, 0xDEADBEEF), NZERO)],
+    'sqrt.s': [((PZERO,), PZERO), ((NZERO,), PZERO), ((E255M,), 0x5FB504F3), ((NE255M,), 0x5FB504F3),
+               ((E255,), 0x5F800000), ((NE255,), 0x5F800000), ((E255_1,), 0x5F800000), ((DEN_MIN,), PZERO),
+               ((0xBF800000,), ONE_), ((0x3FFFFFFF,), 0x3FB504F3), ((0x40400000,), 0x3FDDB3D7),
+               ((0xDEADBEEF,), 0x4F152108), ((0x00001337,), PZERO)],
+    'cvt.s.w': [((0x7FFFFFFF,), 0x4EFFFFFF), ((0x4EFFFFFF,), 0x4E9DFFFF), ((0x3FFFFFFF,), 0x4E7FFFFF),
+                ((0x3FC147AE,), 0x4E7F051E), ((0xBFC147AE,), 0xCE807D70), ((0x80000000,), 0xCF000000),
+                ((0xFFFFFFFF,), 0xBF800000), ((0x0000FFFF,), 0x477FFF00)],
+    'cvt.w.s': [((0x3FBEB852,), 1), ((0x3FC147AE,), 1), ((0xBFC147AE,), 0xFFFFFFFF), ((0x4EFFFFFF,), 0x7FFFFF80),
+                ((E255_1,), 0x7FFFFFFF), ((NE255M,), 0x80000000), ((0x00000005,), 0), ((0x3FFFFFFF,), 1)],
+    'neg.s': [((PZERO,), NZERO), ((E255M,), NE255M), ((NE255,), E255), ((DEN_MIN,), 0x80000001),
+              ((0x00001337,), 0x80001337)],
+    'c.eq.s': [((PZERO, NZERO), 1), ((PZERO, DEN_MIN), 1), ((DEN_MIN, PZERO), 1), ((E255M, E255M), 1),
+               ((E255M, NE255M), 0), ((E255, E255_1), 0), ((E255, E255), 1), ((NE255M, NE255M), 1),
+               ((PZERO, E255M), 0)],
+    'c.lt.s': [((PZERO, DEN_MIN), 0), ((DEN_MIN, PZERO), 0), ((NE255M, E255M), 1), ((PZERO, E255M), 1),
+               ((E255, E255_1), 1), ((E255_1, E255), 0), ((E255M, E255M), 0), ((ONE_, E255_1), 1),
+               ((ONE_, NE255M), 0), ((PZERO, NZERO), 0)],
+    'c.le.s': [((DEN_MIN, PZERO), 1), ((PZERO, DEN_MIN), 1), ((E255M, E255M), 1), ((E255M, NE255M), 0),
+               ((NE255M, E255M), 1), ((E255, E255_1), 1), ((E255_1, E255), 0), ((E255M, PZERO), 0),
+               ((NZERO, PZERO), 1)],
+}
+HW_PREFILL = 0x00001337     # destination prefill, as ps2autotests does (shows an unwritten destination)
+
+for mnem, rows in HW.items():
+    kname = 'hw_' + mnem.replace('.', '_')
+    if mnem.startswith('c.'):
+        K(kname, 9, 'HW', mnem,
+          ['lwc1 $f1, 0($8)', 'lwc1 $f2, 4($8)', 'or $11, $0, $0',
+           '%s $f1, $f2' % mnem,
+           'bc1f {L}c', 'nop', 'ori $11, $0, 1',
+           '{L}c:', 'sw $11, 0($9)'],
+          ['fs', 'ft'], ['C'], [list(i) for i, _ in rows],
+          note='%s $f1, $f2 on the ER-169 hardware cases (ps2autotests)' % mnem)
+    elif len(rows[0][0]) == 2:
+        K(kname, 9, 'HW', mnem,
+          ['lwc1 $f1, 0($8)', 'lwc1 $f2, 4($8)', 'lwc1 $f3, 8($8)',
+           '%s $f3, $f1, $f2' % mnem,
+           'swc1 $f3, 0($9)'],
+          ['fs', 'ft', 'fd0'], ['fd'], [list(i) + [HW_PREFILL] for i, _ in rows],
+          note='%s $f3, $f1, $f2 on the ER-169 hardware cases (ps2autotests)' % mnem)
+    else:
+        K(kname, 9, 'HW', mnem,
+          ['lwc1 $f1, 0($8)', 'lwc1 $f3, 4($8)',
+           '%s $f3, $f1' % mnem,
+           'swc1 $f3, 0($9)'],
+          ['fs', 'fd0'], ['fd'], [list(i) + [HW_PREFILL] for i, _ in rows],
+          note='%s $f3, $f1 on the ER-169 hardware cases (ps2autotests)' % mnem)
