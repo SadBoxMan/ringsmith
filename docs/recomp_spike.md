@@ -1635,3 +1635,112 @@ reads GS memory back) is not traced.
   packet came from VU1. A capture hook for it (a format-2 record kind carrying the path) is designed in
   `ER-177_gs_diff.md` and left as a follow-up; ER-177 did not touch `patches/`.
 - VRAM regions are raw byte offsets in the CPU backend's linear local memory, not x / y in a buffer.
+
+## 22. ER-200: graphical faults: the shake (written down) and mirrored sprites (fixed) (Tue 24 Nov 2026)
+
+Written by ER-200 (Opus 5.5, high), work Tue 24 Nov 2026, 12:03 to about 15:00 Eastern. Question: fix the port's
+graphical faults LuciDin has seen. **Short answer: the mirrored menu corners are fixed (sixteenth local patch
+`patches/er200_sprite_flip.patch`, `tools/recomp/ER-200_sprite_flip.md`; LuciDin: "Corners look right now, borders
+are in place"). The shake was traced and partly fixed on the movies, then reverted in full at LuciDin's word (it
+still shakes on menus, logos and some gameplay, and speed and sound come first); its findings and the draft change
+are kept for a later card. The rest of the list was not started.**
+
+### 22.1 The agreed list (LuciDin, about 12:20 Eastern)
+
+1. Subtle shake on logos and movies (ER-135). 2. 2D UI off vs PCSX2: letters too far apart, UI shifted / misplaced,
+blurry / jagged, wrong colours / alpha (ER-129); during run 6 LuciDin added that the borders of various elements look
+like the same top-right corner repeated with no translation or rotation. 3. Flicker at the start of the opening
+cutscene (ER-127). Not a fault: the "thin black edges" of ER-030 are the other way round, the port fills the window
+edge to edge where PCSX2 shows borders, and LuciDin likes it.
+
+### 22.2 The shake: what was found (all reverted; nothing of it is in the build)
+
+- **The movies' two field buffers sit half a line apart; ER-058's presenter shows them at the same height.** The
+  movie player (16.1) draws a picture's even lines into FBP 0 and its odd lines into FBP 0x46, and its VBlank
+  handler shows FBP 0 in field 0 (CSR.FIELD 0) and FBP 0x46 in field 1. ER-058's presenter line-doubles whichever
+  buffer is on display at the same output rows, so the odd lines show one output row too high: the picture moves a
+  row whenever the buffer changes. A pixel column across consecutive presented frames of the Agetec movie shows it:
+  with the odd field put one row lower, picture lines 210-214 interleave cleanly (1, 34, 140, 219, 226); with
+  ER-058's presenter the odd field's edge sits a row above the even field's.
+- **The buffer on display changes every 2 to 4 fields, not every field.** In the captures a new picture arrives
+  every 2 or 4 fields (capture runs only, so the recorder may slow it: Unconfirmed); the player shows FBP 0 for one
+  field, then keeps FBP 0x46 up until the next picture. So "the current field" is the wrong key for a shift; "the
+  field the buffer was put on display in" is the right one.
+- **A draft presenter rule fixed the movies and nothing else** (draft in `C:\rs\recomp\work_er200\patch_draft\`,
+  edit script modes `field` + `lock`): each circuit remembers, at every VBlank, the field in which each DISPFB value
+  was put on display; only when the last 4 to 8 swaps are exactly two buffers each locked to its own field (the
+  movie pattern) is the field-1 buffer shown one row lower; everything else keeps plain line doubling. Proof: ER-142's
+  five gameplay / menu captures and the FromSoftware logo capture replayed to their live presented frames exactly
+  (no change there); the movies changed only on their odd-field frames. LuciDin (run 11): Agetec stable, FMV stable.
+  A first version without the lock (shift by the field each buffer was put up in, on every screen) made the save menu
+  "very shaky" (run 6): menus and gameplay swap whenever a frame is done, after 4 or 5 fields in the port, so that
+  field flips at random while their content does not depend on the field.
+- **The FromSoftware logo's two buffers are pixel-identical** (it swaps every 2 fields at a constant parity; libgraph's
+  half-line offset changes nothing for its nearest-sampled sprite), so its presented frames do not move in the
+  replays: whatever shakes there is not in the presented pixels. Unconfirmed: what LuciDin still sees there.
+- **VSync** (LuciDin's idea, relayed by DISP-05): a draft switch `PS2X_VSYNC=1|2` (window swapped in step with the
+  monitor, with or without the 60 FPS limiter; the runtime calls `SetTargetFPS(60)` without VSync). Runs 9 and 10
+  (ER-058 presenter + VSync, secondary monitor at 60 Hz, then 144 Hz): movies shook, everything else stable, the
+  same at both rates; run 11 (draft rule, no VSync): menus, logos and gameplay shook; run 12 (draft rule + VSync):
+  shakes in the main menu, the opening logos and some gameplay. So VSync did not settle it either way.
+- **The HLE `sceGsSyncV` returns the opposite field to the shipped code** (confirmed by reading both): the shipped
+  `sceGsSyncV` (0x001CEBE8) waits for the VBlank and, in interlaced mode, returns CSR.FIELD
+  (`ld 0x12001000; dsrl 13; andi 1`); the runtime's `EeScheduler::completeVSync` returns `(tick - 1) & 1` while
+  CSR.FIELD is `tick & 1` at that point. The game feeds the result to libgraph's `sceGsSetHalfOffset` (0x001CFAD8:
+  OFY + 8 when set) in `func_00104378` (halfoff = !field), so the half-line offset goes to the buffer shown in the
+  other field. A one-line fix was in the draft (mode `syncv`); reverted with the rest, untested on its own.
+- LuciDin: something started the shaking a few cards ago (it was mild before). Not traced: which card. Candidates to
+  bisect with ER-142 captures and LuciDin's eye: ER-104 (speed), ER-142 (capture), ER-178 (pads), ER-036 (opcodes).
+
+### 22.3 Mirrored sprites: cause and fix
+
+`GSCpuBackend::DrawSprite` sorted a sprite's corners (x0 > x1 or y0 > y1 swapped) but kept u0 / v0 at the new
+left / top edge. On the GS each sprite vertex has its own texture coordinate, so a sprite given right to left is
+drawn mirrored; the game's menu boxes draw their right-hand corner and edge pieces that way. The fix swaps the
+texture ends with the corners (details: `tools/recomp/ER-200_sprite_flip.md`).
+
+Proof (`er142_gs_replay`, ER-142's five captures of Mon 23 Nov): with the fix, captures 0, 1, 3 (menus) and 4
+(gameplay) replay to their live end VRAM and every presented frame; capture 2 (the pause menu: Cain Morgan's status,
+Waterfall Cavern) differs only in the back buffer it draws (FBP 0x46, about 32,000 pixels, all around the box
+frames): every corner piece now faces its corner and the right-hand borders sit on the box edges instead of through
+the text ("73" had a line through it). With `PS2X_SPRITE_FLIP=0` all five equal the live run. Images:
+`C:\rs\recomp\work_er200\vr_compare.png`, `vr_zoom.png`. LuciDin on screen (run 13): "Corners look right now,
+borders are in place".
+
+### 22.4 Runs (Tue 24 Nov 2026; console hidden, muted, window on the secondary monitor; scripted runs at LuciDin's yes, driven runs each confirmed by him first)
+
+| Run | Start | Build | What | Result |
+|---|---|---|---|---|
+| 1-3 | 12:27, 12:28, 12:28 | before ER-200 | scripted, no pad: GS captures of the Agetec movie, FromSoftware logo, opening FMV (40 frames each, `PS2X_GS_CAPTURE_AT` 600 / 1050 / 2100) | baseline captures |
+| 4, 5 | 12:41, 12:42 | draft (field rule, no lock) + sceGsSyncV fix | scripted captures (format 2, display fields recorded) | replay = live 3 / 3; movie buffers get field 0 / 1 as expected |
+| 6 | 12:46 | same | LuciDin drove | Agetec stable; save menu "very shaky" (worse than before); the border-corner remark |
+| 7 | about 12:50 | same | LuciDin, to capture the save menu | froze on the Agetec movie after Start (ER-030's known freeze after a skip); killed at LuciDin's word |
+| 8 | about 13:05 | same | meant as a VSync test; my run script dropped the switches | invalid (same as run 6) |
+| 9, 10 | about 13:15, 13:30 | + VSync switch | ER-058 presenter + VSync, monitor at 60 Hz, then 144 Hz | movies shook, the rest stable, at both rates |
+| 11 | about 14:00 | draft with the field lock | default settings | Agetec and FMV stable; main menu, save menu, logos, gameplay shook |
+| 12 | about 14:10 | same | + VSync | shakes in the main menu, opening logos, some gameplay; LuciDin parked the shake and asked to revert all of it |
+| 13 | about 14:40 | before ER-200 + the sprite fix only | LuciDin drove | corners and borders right |
+
+No F9 capture was taken in runs 6-12 (not traced; F9 needs the window focused). Shots `C:\rs\recomp\shots\er200_r*`,
+logs `C:\rs\recomp\er200_r*_*.txt`, captures `E:\Claude\Project Ringsmith\captures\gs\er200\` (`base_*`, `fix_*`).
+
+### 22.5 Files (outside git)
+
+| File | What |
+|---|---|
+| `patches/er200_sprite_flip.patch` | the fix (SHA-1 a218291f...); working copy `C:\rs\recomp\patches\` |
+| `C:\rs\recomp\work_er200\pre\` | the runtime files before ER-200 (the build tree is back to these, plus the sprite fix) |
+| `C:\rs\recomp\work_er200\patch_draft\er200_all_draft.diff` | the reverted shake draft, all of it (sceGsSyncV, field rule with the field lock, capture format 2 with display fields, replay `--dump-frames` and format-1 emulation, `PS2X_VSYNC`); the files themselves in `work_er200\b\` |
+| `C:\rs\recomp\work_er200\scripts\` | `er200_edits.py` (modes `syncv`, `field`, `vsync`, `lock`, `spriteflip`), `er200_ops.py` (lists a capture's DISPFB / latch records), `er200_steady.py` / `er200_subrow.py` (frame-shift measures; the sub-row one saturates on fades and is not reliable) |
+| `C:\rs\recomp\scripts\er200_run.ps1` | run script (`er142_run.ps1` plus `-Vsync`, `-OldField`, `-OldSyncV`, which only act on the draft build) |
+
+### 22.6 Not verified / left open
+
+- The sprite rule (22.3) is from the GS's sprite definition, not a hardware test or PCSX2's source; only the pause
+  menu was proven by replay, the save / Load and title boxes by eye.
+- Gameplay and the title with the sprite fix: unchanged in the replays (ER-142's gameplay capture equal to live);
+  not checked by eye (LuciDin looked at the menus in run 13).
+- Left open from the list: the shake (22.2); letters too far apart, blurry / jagged UI, wrong colours / alpha (whether
+  the sprite fix changed any of them was not checked); the cutscene flicker (ER-127, not started).
+- ER-030's freeze after Start in a movie happened again (run 7): still not traced.
+- `ps2x_tests` not run.

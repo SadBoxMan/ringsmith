@@ -24,23 +24,24 @@ Each card's notes are in `tools/recomp/ER-*.md` and `docs/recomp_spike.md` (the 
 | 13 | `er036_opcode_fixes.patch` | fix | ER-036: `sqrt.s` reads ft (was `$f0`), `cvt.w.s` truncates toward zero and saturates (was round to nearest), `lq` / `sq` / `lqc2` / `sqc2` drop the low 4 address bits, with a counter of unaligned addresses per PC (`PS2X_LOG_UNALIGNED128=1` prints them); translator and runtime macros, so `ps2_recomp` is rebuilt and the C++ regenerated (spike 18) | e563698 | abba3179 |
 | 14 | `er142_gs_capture.patch` | diagnostic (off by default) | ER-142: GS capture (`PS2X_GS_CAPTURE=<folder>`, F9 or `PS2X_GS_CAPTURE_AT` arms; one game frame per capture by default) and the offline replay benchmark `er142_gs_replay` (CMake target, not built by default; `tools/recomp/build_gs_replay.bat`): replays a capture through the same GS frontend and CPU backend, hashes local memory and compares it and every presented frame with the live run (spike 19, `tools/recomp/ER-142_gs_capture.md`) | after 13 | ee21782c |
 | 15 | `er178_native_pads.patch` | feature (the default pad path; `PS2X_PAD=raylib` = the original code) | ER-178: Sony pads (DualShock 4, DualSense) over the Windows HID API, USB and Bluetooth, and Xbox pads over XInput; the pad pressed last drives pad 1, keyboard added; the DualShock 2's ANALOG button (PS / Guide), pressure bytes after `scePadSetButtonInfo` and both motors (`scePadSetActAlign` / `SetActDirect`); EX options `PS2X_PAD_START_ANALOG`, `PS2X_PAD_ANALOG_TRIGGERS`, `PS2X_PAD_STICK_AS_DPAD` (spike 20, `docs/controls.md`, `tools/recomp/ER-178_native_pads.md`) | after 14 | 79629ce5 |
+| 16 | `er200_sprite_flip.patch` | fix (as-shipped path, default on; `PS2X_SPRITE_FLIP=0` = the original code) | ER-200: a sprite whose two vertices come right to left or bottom to top is drawn with its texture mirrored, as on the GS (each vertex keeps its own texture coordinate); upstream sorted the corners but not the texture coordinates, so the menu boxes showed the same corner piece everywhere (spike 22, `tools/recomp/ER-200_sprite_flip.md`) | after 15 | a218291f |
 
 Patch 13 (ER-036) changes the translator as well as the runtime: after applying it, rebuild `ps2_recomp` and
 regenerate the C++ (`tools/recomp/ER-036_opcode_fixes.md`). The fixes keep the as-shipped path where the runtime offers a choice; the run conveniences change only how a local
-run looks (window position, input, sound) and are optional. The capture (14) does nothing unless `PS2X_GS_CAPTURE` is set. The pads (15) are the default input path; `PS2X_PAD=raylib` runs the runtime's original pad code. The speed-up (12) changes host time only; `PS2X_SPEEDUPS=0`
+run looks (window position, input, sound) and are optional. The capture (14) does nothing unless `PS2X_GS_CAPTURE` is set. The sprite fix (16) is on by default; `PS2X_SPRITE_FLIP=0` runs the original sprite code. The pads (15) are the default input path; `PS2X_PAD=raylib` runs the runtime's original pad code. The speed-up (12) changes host time only; `PS2X_SPEEDUPS=0`
 runs the original code and `PS2X_SPEEDUPS=check` re-checks that nothing changes (spike 17.3).
 
 ## How to apply (checked by ER-110, Sun 22 Nov 2026)
 
 Two formats, because the cards wrote them two ways: files with `index` lines are `git diff` output with LF lines;
-the others (3, 5, 6, 7, ER-030's 11, ER-104's 12, ER-142's 14 and ER-178's 15) are `diff -u` output with CRLF lines (14 keeps each file's own line ends: `ps2_runtime.cpp` is LF), like the CRLF checkout they were made on. On a fresh
+the others (3, 5, 6, 7, ER-030's 11, ER-104's 12, ER-142's 14, ER-178's 15 and ER-200's 16) are `diff -u` output with CRLF lines (14 keeps each file's own line ends: `ps2_runtime.cpp` is LF), like the CRLF checkout they were made on. On a fresh
 CRLF checkout of e563698 (Git for Windows default `core.autocrlf=true`), in order:
 
 ```
 git -C C:\rs\recomp\PS2Recomp checkout e563698
 rem files with "index" lines (1, 2, 4, 8, 9, 10, 13):
 git apply --ignore-whitespace <patch>
-rem the plain diffs (3, 5, 6, 7, 11, 12, 14, 15), MSYS2 GNU patch:
+rem the plain diffs (3, 5, 6, 7, 11, 12, 14, 15, 16), MSYS2 GNU patch:
 patch -p1 --binary < <patch>
 ```
 

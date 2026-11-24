@@ -1,0 +1,52 @@
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-24 14:47:03.983754300 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-24 14:47:04.001268000 -0500
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iostream>
+@@ -1266,6 +1267,19 @@
+            (static_cast<uint32_t>(a) << 24);
+ }
+ 
++namespace
++{
++    // ER-200 local: PS2X_SPRITE_FLIP=0 gives the original code (texture not mirrored with reversed corners).
++    bool er200SpriteFlipEnabled()
++    {
++        static const bool on = [] {
++            const char *v = std::getenv("PS2X_SPRITE_FLIP");
++            return !(v && v[0] == '0' && v[1] == '\0');
++        }();
++        return on;
++    }
++}
++
+ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+ {
+     const GSDrawState &state = batch.state;
+@@ -1282,6 +1296,10 @@
+     int y1 = static_cast<int>(v1.y) - ofy;
+     u32 z1 = static_cast<u32>(v1.z);
+ 
++    // ER-200 local: each sprite vertex keeps its own texture coordinate on the GS, so a sprite given right to left
++    // (or bottom to top) is drawn mirrored; the swap below sorts the corners, so the texture ends swap with them.
++    const bool er200FlipU = x0 > x1;
++    const bool er200FlipV = y0 > y1;
+     if (x0 > x1)
+         std::swap(x0, x1);
+     if (y0 > y1)
+@@ -1333,6 +1351,10 @@
+             u1f = (v1.s / q1) * static_cast<float>(texW);
+             v1f = (v1.t / q1) * static_cast<float>(texH);
+         }
++        if (er200FlipU && er200SpriteFlipEnabled())
++            std::swap(u0f, u1f);
++        if (er200FlipV && er200SpriteFlipEnabled())
++            std::swap(v0f, v1f);
+ 
+         float spriteW = static_cast<float>(spanX);
+         float spriteH = static_cast<float>(spanY);

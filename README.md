@@ -11,7 +11,7 @@ up to the split (ER-110, Sun 22 Nov 2026); from then on this one holds only the 
 **No game data is included or ever will be.** You need your own copy of the US disc. Nothing from the disc, no
 executable, module, asset, capture or audio is in this repository or its history.
 
-## Status (Mon 23 Nov 2026, after ER-178)
+## Status (Tue 24 Nov 2026, after ER-200)
 
 The main executable's 3,609 functions (our decomp's split) go through PS2Recomp with 0 unhandled instructions:
 3,370 recompiled, 239 bound to the runtime's HLE stubs (ER-103's count); they link into a native Windows
@@ -29,6 +29,8 @@ live game's own VRAM hash every time, so GS speed work can be proven pixel-ident
 ER-178 reads PlayStation pads (DualShock 4, DualSense; USB or Bluetooth, through the Windows HID API) and Xbox pads
 (XInput) directly: the pad pressed last drives the game, as a DualShock 2 with its ANALOG button, pressure and
 vibration (`docs/controls.md`).
+ER-200 fixed mirrored sprites (the menu boxes' corner and border pieces now face the right way); the shake on
+menus, logos and movies is traced but not fixed (`docs/recomp_spike.md` section 22).
 Details and every measurement: `docs/recomp_spike.md`.
 
 ## Layout
