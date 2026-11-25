@@ -1,0 +1,1580 @@
+diff -ruN --binary a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-23 19:24:02.261165700 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-24 15:27:34.144469500 -0500
+@@ -384,6 +384,7 @@
+     src/lib/gs/gs_frontend.cpp
+     src/lib/gs/gs_cpu_backend.cpp
+     src/lib/gs/er142_gs_capture.cpp
++    src/lib/gs/er141_gs_thread.cpp
+     src/lib/ps2_iop_host.cpp
+     src/lib/ps2_memory.cpp
+     src/lib/ps2_pad.cpp
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/er141_gs_thread.h b/ps2xRuntime/include/runtime/gs/er141_gs_thread.h
+--- a/ps2xRuntime/include/runtime/gs/er141_gs_thread.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/gs/er141_gs_thread.h	2026-11-24 15:27:05.972880100 -0500
+@@ -0,0 +1,142 @@
++// ER-141 local (Ringsmith): the GS raster backend on its own host thread (an MTGS-style command ring, as PCSX2).
++//
++// The GS frontend (GS in gs_frontend.cpp) keeps running on the calling thread: GIF tag parsing, register state,
++// vertex assembly, SIGNAL / FINISH / LABEL and the privileged registers, the ER-142 capture hook. Only its calls into
++// the raster backend (draw, CLUT load, transfers, uploads, texture flush, clears, resets) are written into this ring
++// and executed, in the same order and with the same arguments, by one worker thread. Every call that returns
++// something from the backend (local-to-host bytes, ReadVram, state save, VRAM snapshot) first waits until the worker
++// has executed everything queued before it, then runs on the calling thread as before. The presenter's VRAM
++// snapshot is itself a ring command, so it is taken at the same point of the stream as the single-thread path took
++// it.
++//
++// The host MXCSR is part of the backend's input (PATH1 drawing runs inside the VU1 interpreter's round-toward-zero,
++// PATH3 in round-to-nearest): the producer writes a record whenever its MXCSR control bits differ from the last
++// record's, and the worker loads them before the following commands.
++//
++// PS2X_GS_THREAD: unset or 1 = on (the default), 0 = the original single-thread path, check = on, plus a shadow
++// backend run synchronously on the calling thread (the original path) and compared with the threaded one at every
++// presented frame and every readback (VRAM, backend state, returned values). PS2X_GS_THREAD_LAG = how many guest
++// VBlanks the worker may fall behind before the producer waits (default 8).
++#pragma once
++
++#include <atomic>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <mutex>
++#include <thread>
++
++namespace er141
++{
++    enum class Mode : int
++    {
++        Off = 0,
++        On = 1,
++        Check = 2,
++    };
++
++    // PS2X_GS_THREAD, read once.
++    Mode modeFromEnv();
++    const char *modeName(Mode mode);
++    // PS2X_GS_THREAD_LAG (1 to 120 VBlanks), read once; default 8.
++    uint32_t lagFromEnv();
++
++    // Ring commands. 0 to 15 are the worker's own; the rest are passed to the executor.
++    enum Cmd : uint32_t
++    {
++        CmdWrap = 0,  // filler to the end of the ring
++        CmdMxcsr = 1, // u32 MXCSR control bits
++        CmdTick = 2,  // u64 guest VBlank tick (lag accounting only)
++        CmdFirstUser = 16,
++    };
++
++    class Worker
++    {
++    public:
++        using ExecFn = void (*)(void *ctx, uint32_t cmd, const uint8_t *payload, uint32_t payloadBytes);
++
++        static constexpr size_t kRingBytes = size_t(32) << 20;
++        // A command larger than this is not queued: the caller drains and runs it directly.
++        static constexpr uint32_t kMaxPayload = 8u << 20;
++
++        Worker() = default;
++        ~Worker();
++        Worker(const Worker &) = delete;
++        Worker &operator=(const Worker &) = delete;
++
++        bool start(ExecFn exec, void *ctx, const std::atomic<uint64_t> *tickSource, uint32_t maxLagTicks);
++        // Executes everything queued, then ends the thread.
++        void stop();
++
++        // Producer side. The caller serialises every producer call (the GS state lock). begin() returns the payload
++        // pointer of a new record (it may wait for ring space, or for the worker to come within the lag limit);
++        // commit() publishes it and returns the ring position just after it.
++        uint8_t *begin(uint32_t cmd, uint32_t payloadBytes);
++        uint64_t commit();
++        // The ring position after the last committed record.
++        uint64_t written() const { return m_write; }
++        // Waits until the worker has executed every record before position pos (any thread).
++        void waitConsumed(uint64_t pos);
++        void drain() { waitConsumed(m_write); }
++
++        struct Stats
++        {
++            uint64_t records = 0;
++            uint64_t bytes = 0;
++            uint64_t mxcsrRecords = 0;
++            uint64_t spaceWaits = 0;
++            uint64_t lagWaits = 0;
++            uint64_t drains = 0;     // waitConsumed calls that had to wait
++            uint64_t waitNs = 0;     // time spent in those waits (all threads)
++            uint64_t workerSleeps = 0;
++            uint64_t workerBusyNs = 0;
++        };
++        Stats stats() const;
++
++    private:
++        struct Header
++        {
++            uint32_t cmd;
++            uint32_t recordBytes; // header + payload, rounded up to 16
++            uint32_t payloadBytes;
++            uint32_t reserved;
++        };
++        static_assert(sizeof(Header) == 16, "ring header is one qword");
++
++        uint8_t *beginRaw(uint32_t cmd, uint32_t payloadBytes);
++        void noteMxcsrAndTick();
++        void threadMain();
++
++        ExecFn m_exec = nullptr;
++        void *m_ctx = nullptr;
++        const std::atomic<uint64_t> *m_tickSource = nullptr;
++        uint32_t m_maxLag = 8u;
++
++        uint8_t *m_ring = nullptr;
++        uint64_t m_mask = 0u;
++
++        // producer state (under the caller's lock)
++        uint64_t m_write = 0u;
++        uint32_t m_pendingRecord = 0u;
++        uint32_t m_lastMxcsr = 0xFFFFFFFFu;
++        uint64_t m_lastTick = UINT64_MAX;
++        std::deque<uint64_t> m_tickEnds;
++
++        std::atomic<uint64_t> m_published{0u};
++        std::atomic<uint64_t> m_read{0u};
++        std::atomic<uint64_t> m_wakeAt{UINT64_MAX};
++        std::atomic<bool> m_workerSleeping{false};
++        std::atomic<bool> m_quit{false};
++        std::atomic<bool> m_workerAlive{false};
++
++        std::mutex m_waitMutex;
++        std::condition_variable m_dataCv;
++        std::condition_variable m_progressCv;
++        std::thread m_thread;
++
++        // stats
++        uint64_t m_statRecords = 0u, m_statBytes = 0u, m_statMxcsr = 0u, m_statSpaceWaits = 0u, m_statLagWaits = 0u;
++        std::atomic<uint64_t> m_statDrains{0u}, m_statWaitNs{0u}, m_statSleeps{0u}, m_statBusyNs{0u};
++    };
++}
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/gs_backend.h b/ps2xRuntime/include/runtime/gs/gs_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-11-23 17:03:32.124428700 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-11-24 15:22:34.838982700 -0500
+@@ -35,4 +35,12 @@
+     // ER-142 local: GS capture / replay. A backend that cannot save its internal state cannot be captured.
+     virtual bool SaveCaptureState(std::vector<uint8_t> &) const { return false; }
+     virtual bool LoadCaptureState(const uint8_t *, size_t) { return false; }
++
++    // ER-141 local: the GS thread (runtime/gs/er141_gs_thread.h). A backend that returns true here may have its calls
++    // executed on another host thread, in order, while the frontend runs on: it must also say in advance what
++    // ClearFramebuffer will return (from its arguments and fixed state only), and convert a presented frame from a
++    // VRAM snapshot taken earlier (Present = SnapshotVram + PresentFromSnapshot).
++    virtual bool SupportsWorkerThread() const { return false; }
++    virtual bool PredictClearFramebuffer(const GSContext &) const { return false; }
++    virtual PresentationFrame PresentFromSnapshot(std::vector<uint8_t> &, const GSPresentationRequest &) { return {}; }
+ };
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-23 17:03:32.125428900 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-24 15:22:34.899873200 -0500
+@@ -34,8 +34,13 @@
+     GSTransferSnapshot GetTransferSnapshot() const override;
+     bool SaveCaptureState(std::vector<uint8_t> &out) const override;
+     bool LoadCaptureState(const uint8_t *data, size_t size) override;
++    // ER-141 local: the GS thread.
++    bool SupportsWorkerThread() const override { return true; }
++    bool PredictClearFramebuffer(const GSContext &context) const override;
++    PresentationFrame PresentFromSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request) override;
+ 
+ private:
++    static bool ClearFramebufferWrites(const GSContext &context);
+     void ResetUnlocked();
+     void LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
+     uint32_t ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/gs_frontend.h b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_frontend.h	2026-11-24 14:30:17.263750200 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_frontend.h	2026-11-24 16:06:06.032480700 -0500
+@@ -2,10 +2,12 @@
+ #define PS2_GS_FRONTEND_H
+ 
+ #include <array>
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
++#include <string>
+ #include <vector>
+ 
+ #include "runtime/gs/gs_backend.h"
+@@ -15,6 +17,11 @@
+     struct PresentDigest;
+ }
+ 
++namespace er141
++{
++    class Worker;
++}
++
+ struct GSDebugSnapshot
+ {
+     GSContext ctx[2]{};
+@@ -105,7 +112,7 @@
+ {
+ public:
+     GS();
+-    ~GS() = default;
++    ~GS(); // ER-141 local: ends the GS thread
+ 
+     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
+     void reset();
+@@ -164,7 +171,36 @@
+     void er142PresentationDigest(er142::PresentDigest &out) const;
+     uint64_t er142PrivTick() const;
+ 
++    // ER-141 local: the GS thread (runtime/gs/er141_gs_thread.h). er141Drain waits until the GS thread has executed
++    // every backend call queued so far (nothing to do when it is off); er141Mode is the PS2X_GS_THREAD mode in force
++    // (0 off, 1 on, 2 check); er141Report prints the thread's counters (and the check results) to stderr.
++    void er141Drain();
++    int er141Mode() const;
++    void er141Report(const char *when);
++
+ private:
++    // ER-141 local: every frontend call into the raster backend goes through these. With the GS thread on they queue
++    // the call (or, for the ones that return backend state, drain and call directly); with it off they call the
++    // backend as before.
++    void er141Start();
++    void er141Stop();
++    static void er141Exec(void *ctx, uint32_t cmd, const uint8_t *payload, uint32_t payloadBytes);
++    void er141ShadowSyncUnlocked();
++    void er141CheckStateUnlocked(const char *where);
++    void er141CheckFail(const char *where, const std::string &what);
++    static std::string er141CompareBackendStates(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b);
++    void beFlush();
++    void beSync(GSSyncReason reason);
++    void beReset();
++    void beSubmit(const GSPrimitiveBatch &batch);
++    void beLoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
++    void beBeginTransfer(const GSTransferCommand &command);
++    void beUploadImage(const uint8_t *data, uint32_t sizeBytes);
++    void beTextureFlush();
++    bool beClearFramebuffer(const GSContext &context, uint32_t rgba);
++    void beWriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
++    void beDrainUnlocked();
++
+     void snapshotVRAM();
+     void writeRegisterUnlocked(uint8_t regAddr, uint64_t value);
+     void writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi);
+@@ -258,6 +294,18 @@
+     bool m_debugHistoryPaused = true;
+ 
+     std::unique_ptr<GSRasterBackend> m_backend;
++
++    // ER-141 local
++    std::unique_ptr<er141::Worker> m_er141;
++    int m_er141Mode = 0;
++    std::unique_ptr<GSRasterBackend> m_er141Shadow; // check mode: the same calls, run synchronously
++    std::vector<uint8_t> m_er141ShadowVram;
++    uint64_t m_er141Checks = 0;      // full VRAM + backend state compares
++    uint64_t m_er141FrameChecks = 0; // presented frames compared
++    uint64_t m_er141ValueChecks = 0; // returned values compared (clears, local-to-host, ReadVram)
++    uint64_t m_er141Mismatches = 0;
++    uint64_t m_er141PaddingOnly = 0; // backend state blobs that differ in struct padding only
++    std::atomic<uint64_t> m_er141ClearMispredicts{0};
+ };
+ 
+ #endif
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp
+--- a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp	2026-11-24 15:27:05.972880100 -0500
+@@ -0,0 +1,376 @@
++// ER-141 local (Ringsmith): the GS raster backend on its own host thread. See runtime/gs/er141_gs_thread.h.
++#include "runtime/gs/er141_gs_thread.h"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <exception>
++#include <iostream>
++#include <string>
++
++#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
++#include <immintrin.h>
++#define ER141_HAVE_MXCSR 1
++#else
++#define ER141_HAVE_MXCSR 0
++#endif
++
++#if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++namespace er141
++{
++    namespace
++    {
++        // MXCSR bits 0 to 5 are the sticky exception flags (status, not input); 6 to 15 are DAZ, the masks, the
++        // rounding mode and FTZ.
++        constexpr uint32_t kMxcsrStatusBits = 0x3Fu;
++        // Spin this many pause iterations before sleeping (worker) or blocking (waiters).
++        constexpr int kSpin = 1024;
++
++        inline uint32_t readMxcsrControl()
++        {
++#if ER141_HAVE_MXCSR
++            return static_cast<uint32_t>(_mm_getcsr()) & ~kMxcsrStatusBits;
++#else
++            return 0u;
++#endif
++        }
++
++        inline void loadMxcsrControl(uint32_t control)
++        {
++#if ER141_HAVE_MXCSR
++            _mm_setcsr((static_cast<uint32_t>(_mm_getcsr()) & kMxcsrStatusBits) | (control & ~kMxcsrStatusBits));
++#else
++            (void)control;
++#endif
++        }
++
++        inline void cpuPause()
++        {
++#if ER141_HAVE_MXCSR
++            _mm_pause();
++#endif
++        }
++
++        inline uint64_t nowNs()
++        {
++            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                             std::chrono::steady_clock::now().time_since_epoch())
++                                             .count());
++        }
++    }
++
++    Mode modeFromEnv()
++    {
++        static const Mode s_mode = []
++        {
++            const char *v = std::getenv("PS2X_GS_THREAD");
++            if (!v || !*v)
++                return Mode::On;
++            const std::string s(v);
++            if (s == "0" || s == "off")
++                return Mode::Off;
++            if (s == "check")
++                return Mode::Check;
++            return Mode::On;
++        }();
++        return s_mode;
++    }
++
++    const char *modeName(Mode mode)
++    {
++        switch (mode)
++        {
++        case Mode::Off:
++            return "off (single thread, the original path)";
++        case Mode::On:
++            return "on";
++        case Mode::Check:
++            return "check (threaded, compared with a synchronous shadow backend)";
++        }
++        return "?";
++    }
++
++    uint32_t lagFromEnv()
++    {
++        static const uint32_t s_lag = []
++        {
++            const char *v = std::getenv("PS2X_GS_THREAD_LAG");
++            if (!v || !*v)
++                return 8u;
++            const long n = std::strtol(v, nullptr, 10);
++            return (n >= 1 && n <= 120) ? static_cast<uint32_t>(n) : 8u;
++        }();
++        return s_lag;
++    }
++
++    Worker::~Worker()
++    {
++        stop();
++        delete[] m_ring;
++        m_ring = nullptr;
++    }
++
++    bool Worker::start(ExecFn exec, void *ctx, const std::atomic<uint64_t> *tickSource, uint32_t maxLagTicks)
++    {
++        if (m_thread.joinable() || !exec)
++            return false;
++        static_assert((kRingBytes & (kRingBytes - 1u)) == 0u, "ring size is a power of two");
++        if (!m_ring)
++            m_ring = new uint8_t[kRingBytes];
++        m_mask = kRingBytes - 1u;
++        m_exec = exec;
++        m_ctx = ctx;
++        m_tickSource = tickSource;
++        m_maxLag = maxLagTicks ? maxLagTicks : 1u;
++        m_write = 0u;
++        m_pendingRecord = 0u;
++        m_lastMxcsr = 0xFFFFFFFFu;
++        m_lastTick = UINT64_MAX;
++        m_tickEnds.clear();
++        m_published.store(0u);
++        m_read.store(0u);
++        m_wakeAt.store(UINT64_MAX);
++        m_workerSleeping.store(false);
++        m_quit.store(false);
++        m_workerAlive.store(true);
++        m_thread = std::thread(&Worker::threadMain, this);
++        return true;
++    }
++
++    void Worker::stop()
++    {
++        if (!m_thread.joinable())
++            return;
++        {
++            std::lock_guard<std::mutex> lock(m_waitMutex);
++            m_quit.store(true, std::memory_order_seq_cst);
++            m_dataCv.notify_all();
++        }
++        m_thread.join();
++    }
++
++    uint8_t *Worker::begin(uint32_t cmd, uint32_t payloadBytes)
++    {
++        noteMxcsrAndTick();
++        return beginRaw(cmd, payloadBytes);
++    }
++
++    void Worker::noteMxcsrAndTick()
++    {
++        const uint32_t mx = readMxcsrControl();
++        if (mx != m_lastMxcsr)
++        {
++            uint8_t *p = beginRaw(CmdMxcsr, sizeof(mx));
++            std::memcpy(p, &mx, sizeof(mx));
++            commit();
++            m_lastMxcsr = mx;
++            ++m_statMxcsr;
++        }
++        if (!m_tickSource)
++            return;
++        const uint64_t tick = m_tickSource->load(std::memory_order_relaxed);
++        if (tick != m_lastTick)
++        {
++            m_lastTick = tick;
++            uint8_t *p = beginRaw(CmdTick, sizeof(tick));
++            std::memcpy(p, &tick, sizeof(tick));
++            m_tickEnds.push_back(commit());
++        }
++        uint64_t done = m_read.load(std::memory_order_acquire);
++        while (!m_tickEnds.empty() && m_tickEnds.front() <= done)
++            m_tickEnds.pop_front();
++        if (m_tickEnds.size() > m_maxLag)
++        {
++            ++m_statLagWaits;
++            waitConsumed(m_tickEnds[m_tickEnds.size() - 1u - m_maxLag]);
++            done = m_read.load(std::memory_order_acquire);
++            while (!m_tickEnds.empty() && m_tickEnds.front() <= done)
++                m_tickEnds.pop_front();
++        }
++    }
++
++    uint8_t *Worker::beginRaw(uint32_t cmd, uint32_t payloadBytes)
++    {
++        const uint64_t ringSize = m_mask + 1u;
++        const uint32_t record = static_cast<uint32_t>((sizeof(Header) + static_cast<uint64_t>(payloadBytes) + 15u) & ~uint64_t(15u));
++        uint64_t pos = m_write & m_mask;
++        const uint64_t toEnd = ringSize - pos;
++        const bool wrap = record > toEnd;
++        const uint64_t need = record + (wrap ? toEnd : 0u);
++        if (m_write + need - m_read.load(std::memory_order_acquire) > ringSize)
++        {
++            ++m_statSpaceWaits;
++            waitConsumed(m_write + need - ringSize);
++        }
++        if (wrap)
++        {
++            Header *filler = reinterpret_cast<Header *>(m_ring + pos);
++            filler->cmd = CmdWrap;
++            filler->recordBytes = static_cast<uint32_t>(toEnd);
++            filler->payloadBytes = 0u;
++            filler->reserved = 0u;
++            m_write += toEnd; // published together with the record
++            pos = 0u;
++        }
++        Header *h = reinterpret_cast<Header *>(m_ring + pos);
++        h->cmd = cmd;
++        h->recordBytes = record;
++        h->payloadBytes = payloadBytes;
++        h->reserved = 0u;
++        m_pendingRecord = record;
++        return reinterpret_cast<uint8_t *>(h + 1);
++    }
++
++    uint64_t Worker::commit()
++    {
++        m_write += m_pendingRecord;
++        ++m_statRecords;
++        m_statBytes += m_pendingRecord;
++        m_pendingRecord = 0u;
++        m_published.store(m_write, std::memory_order_seq_cst);
++        if (m_workerSleeping.load(std::memory_order_seq_cst))
++        {
++            std::lock_guard<std::mutex> lock(m_waitMutex);
++            m_dataCv.notify_one();
++        }
++        return m_write;
++    }
++
++    void Worker::waitConsumed(uint64_t pos)
++    {
++        if (m_read.load(std::memory_order_acquire) >= pos)
++            return;
++        const uint64_t t0 = nowNs();
++        bool done = false;
++        for (int i = 0; i < kSpin; ++i)
++        {
++            cpuPause();
++            if (m_read.load(std::memory_order_acquire) >= pos)
++            {
++                done = true;
++                break;
++            }
++        }
++        if (!done)
++        {
++            std::unique_lock<std::mutex> lock(m_waitMutex);
++            for (;;)
++            {
++                // Register the target first, then look at the read position (the worker stores the read position,
++                // then looks at the target): one of the two always sees the other.
++                if (pos < m_wakeAt.load(std::memory_order_seq_cst))
++                    m_wakeAt.store(pos, std::memory_order_seq_cst);
++                if (m_read.load(std::memory_order_seq_cst) >= pos || !m_workerAlive.load(std::memory_order_seq_cst))
++                    break;
++                m_progressCv.wait(lock);
++            }
++        }
++        m_statDrains.fetch_add(1u, std::memory_order_relaxed);
++        m_statWaitNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
++    }
++
++    Worker::Stats Worker::stats() const
++    {
++        Stats s{};
++        s.records = m_statRecords;
++        s.bytes = m_statBytes;
++        s.mxcsrRecords = m_statMxcsr;
++        s.spaceWaits = m_statSpaceWaits;
++        s.lagWaits = m_statLagWaits;
++        s.drains = m_statDrains.load(std::memory_order_relaxed);
++        s.waitNs = m_statWaitNs.load(std::memory_order_relaxed);
++        s.workerSleeps = m_statSleeps.load(std::memory_order_relaxed);
++        s.workerBusyNs = m_statBusyNs.load(std::memory_order_relaxed);
++        return s;
++    }
++
++    void Worker::threadMain()
++    {
++#if defined(_WIN32)
++        SetThreadDescription(GetCurrentThread(), L"GsThread");
++#endif
++        uint64_t r = m_read.load(std::memory_order_relaxed);
++        uint64_t busyStart = nowNs();
++        for (;;)
++        {
++            uint64_t w = m_published.load(std::memory_order_acquire);
++            if (r == w)
++            {
++                for (int i = 0; i < kSpin && r == w; ++i)
++                {
++                    cpuPause();
++                    w = m_published.load(std::memory_order_acquire);
++                }
++                if (r == w)
++                {
++                    m_statBusyNs.fetch_add(nowNs() - busyStart, std::memory_order_relaxed);
++                    {
++                        std::unique_lock<std::mutex> lock(m_waitMutex);
++                        m_workerSleeping.store(true, std::memory_order_seq_cst);
++                        while ((w = m_published.load(std::memory_order_seq_cst)) == r &&
++                               !m_quit.load(std::memory_order_seq_cst))
++                            m_dataCv.wait(lock);
++                        m_workerSleeping.store(false, std::memory_order_relaxed);
++                    }
++                    m_statSleeps.fetch_add(1u, std::memory_order_relaxed);
++                    busyStart = nowNs();
++                    if (r == w)
++                        break; // asked to quit, nothing left
++                }
++            }
++
++            const Header *h = reinterpret_cast<const Header *>(m_ring + (r & m_mask));
++            const uint32_t cmd = h->cmd;
++            const uint32_t record = h->recordBytes;
++            switch (cmd)
++            {
++            case CmdWrap:
++            case CmdTick:
++                break;
++            case CmdMxcsr:
++            {
++                uint32_t control = 0u;
++                std::memcpy(&control, h + 1, sizeof(control));
++                loadMxcsrControl(control);
++                break;
++            }
++            default:
++                try
++                {
++                    m_exec(m_ctx, cmd, reinterpret_cast<const uint8_t *>(h + 1), h->payloadBytes);
++                }
++                catch (const std::exception &e)
++                {
++                    std::cerr << "[er141] exception in the GS thread (command " << cmd << "): " << e.what() << std::endl;
++                }
++                catch (...)
++                {
++                    std::cerr << "[er141] exception in the GS thread (command " << cmd << ")" << std::endl;
++                }
++                break;
++            }
++            r += record;
++            m_read.store(r, std::memory_order_seq_cst);
++            if (r >= m_wakeAt.load(std::memory_order_seq_cst))
++            {
++                std::lock_guard<std::mutex> lock(m_waitMutex);
++                m_wakeAt.store(UINT64_MAX, std::memory_order_seq_cst);
++                m_progressCv.notify_all();
++            }
++        }
++        m_statBusyNs.fetch_add(nowNs() - busyStart, std::memory_order_relaxed);
++        std::lock_guard<std::mutex> lock(m_waitMutex);
++        m_workerAlive.store(false, std::memory_order_seq_cst);
++        m_progressCv.notify_all();
++    }
++}
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-24 14:35:07.192917700 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-24 15:22:50.268842700 -0500
+@@ -1835,10 +1835,26 @@
+     return static_cast<uint32_t>(count);
+ }
+ 
++// ER-141 local: whether ClearFramebuffer writes (and returns true) depends on the context alone, so the GS thread
++// can answer the caller before the clear runs. ClearFramebuffer uses the same test.
++bool GSCpuBackend::ClearFramebufferWrites(const GSContext &context)
++{
++    if (context.frame.fbw == 0u)
++        return false;
++    return context.frame.psm == GS_PSM_CT32 || context.frame.psm == GS_PSM_CT24 ||
++           context.frame.psm == GS_PSM_CT16 || context.frame.psm == GS_PSM_CT16S;
++}
++
++bool GSCpuBackend::PredictClearFramebuffer(const GSContext &context) const
++{
++    // m_vram changes only in Initialize, which the frontend calls with the GS thread drained.
++    return m_vram != nullptr && ClearFramebufferWrites(context);
++}
++
+ bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
+-    if (!m_vram || context.frame.fbw == 0u)
++    if (!m_vram || !ClearFramebufferWrites(context))
+         return false;
+ 
+     const uint32_t x0 = context.scissor.x0;
+@@ -1978,6 +1994,13 @@
+     // display conversion without holding the producer-side raster lock.
+     thread_local std::vector<uint8_t> snapshot;
+     SnapshotVram(snapshot);
++    return PresentFromSnapshot(snapshot, request);
++}
++
++// ER-141 local: the conversion half of Present, from a snapshot taken by SnapshotVram (on the GS thread, at the
++// presenter's point of the command stream).
++PresentationFrame GSCpuBackend::PresentFromSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request)
++{
+     if (snapshot.empty())
+         return {};
+ 
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-24 14:30:17.577336100 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-24 16:06:05.925783500 -0500
+@@ -1,6 +1,7 @@
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/gs/er142_gs_capture.h"
++#include "runtime/gs/er141_gs_thread.h"
+ #include "ps2_log.h"
+ #include "runtime/ps2_memory.h"
+ #include <atomic>
+@@ -10,6 +11,7 @@
+ #include <cstring>
+ #include <iostream>
+ #include <sstream>
++#include <type_traits>
+ 
+ // ER-142 local: er142Rec is true when this top-level GS entry is being captured (GS state lock held). With
+ // PS2X_GS_CAPTURE unset this is one relaxed atomic load per entry.
+@@ -110,6 +112,41 @@
+     std::atomic<uint32_t> s_debugTexaWriteCount{0};
+     std::atomic<uint32_t> s_debugCvFontUploadCount{0};
+     std::atomic<uint32_t> s_debugLocalCopyCount{0};
++
++    // ER-141 local: GS thread ring commands (runtime/gs/er141_gs_thread.h). Payloads are the call's arguments as
++    // raw bytes (trivially copyable GS structs) or the data itself (uploads), so the call runs exactly as it would
++    // have on the calling thread.
++    enum Er141Cmd : uint32_t
++    {
++        kEr141Flush = er141::CmdFirstUser,
++        kEr141Sync,          // u8 GSSyncReason
++        kEr141Reset,
++        kEr141Submit,        // GSPrimitiveBatch
++        kEr141LoadClut,      // GSTex0Reg, GSTexClutReg
++        kEr141BeginTransfer, // GSTransferCommand
++        kEr141UploadImage,   // the image bytes
++        kEr141TextureFlush,
++        kEr141ClearFb,       // GSContext, u32 rgba, u8 predicted result
++        kEr141WriteVram,     // u32 psm, base, bw, x, y, value
++        kEr141Snapshot,      // std::vector<uint8_t> * (the presenter waits for it)
++    };
++    static_assert(std::is_trivially_copyable_v<GSPrimitiveBatch>, "batch is copied as bytes");
++    static_assert(std::is_trivially_copyable_v<GSTex0Reg> && std::is_trivially_copyable_v<GSTexClutReg>, "");
++    static_assert(std::is_trivially_copyable_v<GSTransferCommand> && std::is_trivially_copyable_v<GSContext>, "");
++
++    template <typename T>
++    inline uint8_t *er141Put(uint8_t *p, const T &v)
++    {
++        std::memcpy(p, &v, sizeof(T));
++        return p + sizeof(T);
++    }
++
++    template <typename T>
++    inline const uint8_t *er141Get(const uint8_t *p, T &v)
++    {
++        std::memcpy(&v, p, sizeof(T));
++        return p + sizeof(T);
++    }
+ }
+ 
+ 
+@@ -119,9 +156,15 @@
+     reset();
+ }
+ 
++GS::~GS()
++{
++    er141Stop();
++}
++
+ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
+ {
+     er142::Capture::instance(); // ER-142 local: reads PS2X_GS_CAPTURE once
++    er141Stop();                // ER-141 local: a re-init runs with the GS thread drained and ended
+     m_localMemoryStorage = vram;
+     m_localMemorySize = vramSize;
+     m_privRegs = privRegs;
+@@ -129,6 +172,7 @@
+         m_backend = std::make_unique<GSCpuBackend>();
+     m_backend->Initialize(vram, vramSize);
+     reset();
++    er141Start(); // ER-141 local
+ }
+ 
+ void GS::reset()
+@@ -177,9 +221,9 @@
+     m_hasPreferredDisplaySource = false;
+     if (m_backend)
+     {
+-        m_backend->Flush();
+-        m_backend->Sync(GSSyncReason::Reset);
+-        m_backend->Reset();
++        beFlush();
++        beSync(GSSyncReason::Reset);
++        beReset();
+     }
+     {
+         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+@@ -218,9 +262,9 @@
+     }
+     if (m_backend)
+     {
+-        m_backend->Flush();
+-        m_backend->Sync(GSSyncReason::Reset);
+-        m_backend->Reset();
++        beFlush();
++        beSync(GSSyncReason::Reset);
++        beReset();
+     }
+ }
+ 
+@@ -234,6 +278,11 @@
+     // Presentation/debug snapshots run outside m_stateMutex so the EE can keep
+     // feeding the GS while a backend performs host-side conversion. Keep the
+     // selected backend alive and unswappable for the duration of the call.
++    {
++        // ER-141 local: the snapshot reads VRAM, so the GS thread first executes what is queued.
++        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++        beDrainUnlocked();
++    }
+     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+     if (!m_backend)
+         return;
+@@ -594,6 +643,13 @@
+     } er142Record{this, er142Rec, er142Tick};
+ 
+     GSPresentationRequest request{};
++    // ER-141 local: with the GS thread on, the VRAM snapshot is a ring command queued here, under the state lock, so
++    // it is taken at the same point of the command stream as the request (the single-thread path snapshots under the
++    // backend lock, between two backend calls of that point); the conversion then runs here as before.
++    er141::Worker *er141Worker = nullptr;
++    uint64_t er141End = 0u;
++    thread_local std::vector<uint8_t> er141Snapshot;
++    PresentationFrame er141ShadowFrame{};
+     {
+         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+         if (!m_backend || !m_privRegs)
+@@ -605,9 +661,43 @@
+             return;
+         }
+         request = buildPresentationRequestUnlocked();
++        if (m_er141)
++        {
++            beFlush();
++            beSync(GSSyncReason::Presentation);
++            std::vector<uint8_t> *target = &er141Snapshot;
++            er141Put(m_er141->begin(kEr141Snapshot, sizeof(target)), target);
++            er141End = m_er141->commit();
++            er141Worker = m_er141.get();
++            if (m_er141Shadow)
++                er141ShadowFrame = m_er141Shadow->Present(request);
++        }
+     }
+ 
+     PresentationFrame frame{};
++    if (er141Worker)
++    {
++        er141Worker->waitConsumed(er141End);
++        frame = m_backend->PresentFromSnapshot(er141Snapshot, request);
++        if (m_er141Mode == static_cast<int>(er141::Mode::Check))
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++            ++m_er141FrameChecks;
++            if (frame.pixels != er141ShadowFrame.pixels || frame.width != er141ShadowFrame.width ||
++                frame.height != er141ShadowFrame.height || frame.displayFbp != er141ShadowFrame.displayFbp ||
++                frame.sourceFbp != er141ShadowFrame.sourceFbp || frame.usedPreferred != er141ShadowFrame.usedPreferred)
++            {
++                std::ostringstream what;
++                what << "presented frame differs (threaded " << frame.width << "x" << frame.height << " fbp "
++                     << frame.displayFbp << "/" << frame.sourceFbp << ", shadow " << er141ShadowFrame.width << "x"
++                     << er141ShadowFrame.height << " fbp " << er141ShadowFrame.displayFbp << "/"
++                     << er141ShadowFrame.sourceFbp << ")";
++                er141CheckFail("latch", what.str());
++            }
++            er141CheckStateUnlocked("latch");
++        }
++    }
++    else
+     {
+         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+         if (m_backend)
+@@ -1352,7 +1442,7 @@
+         t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
+         t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
+         t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
+-        m_backend->LoadClut(t, m_texclut);
++        beLoadClut(t, m_texclut);
+         break;
+     }
+     case GS_REG_CLAMP_1:
+@@ -1383,7 +1473,7 @@
+         t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
+         t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
+         t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
+-        m_backend->LoadClut(t, m_texclut);
++        beLoadClut(t, m_texclut);
+         break;
+     }
+     case GS_REG_XYOFFSET_1:
+@@ -1504,7 +1594,7 @@
+             command.trxpos = m_trxpos;
+             command.trxreg = m_trxreg;
+             command.direction = m_trxdir;
+-            m_backend->BeginTransfer(command);
++            beBeginTransfer(command);
+         }
+         recordTransferDebugEventUnlocked();
+         break;
+@@ -1526,7 +1616,7 @@
+         break;
+     case GS_REG_TEXFLUSH:
+         if (m_backend)
+-            m_backend->TextureFlush();
++            beTextureFlush();
+         break;
+     case GS_REG_SCANMSK:
+         m_scanmsk = value;
+@@ -1591,8 +1681,8 @@
+     {
+         if (m_backend)
+         {
+-            m_backend->Flush();
+-            m_backend->Sync(GSSyncReason::Finish);
++            beFlush();
++            beSync(GSSyncReason::Finish);
+         }
+         if (m_privRegs)
+             m_privRegs->csr.fetch_or(0x2);
+@@ -1689,7 +1779,7 @@
+     {
+         GSPrimitiveBatch batch = buildDrawBatch(needed);
+         updatePreferredDisplaySourceForDraw(batch);
+-        m_backend->Submit(batch);
++        beSubmit(batch);
+         recordDrawDebugEventUnlocked(needed);
+     }
+ 
+@@ -1723,7 +1813,7 @@
+ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
+ {
+     if (m_backend)
+-        m_backend->UploadImage(data, sizeBytes);
++        beUploadImage(data, sizeBytes);
+ }
+ 
+ 
+@@ -1731,7 +1821,7 @@
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     ER142_SCOPE();
+-    const bool result = m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
++    const bool result = m_backend && beClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
+     if (er142Rec)
+     {
+         er142::Capture &cap = er142::Capture::instance();
+@@ -1748,7 +1838,7 @@
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     ER142_SCOPE();
+-    const bool result = m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
++    const bool result = m_backend && beClearFramebuffer(activeContext(), rgba);
+     if (er142Rec)
+     {
+         er142::Capture &cap = er142::Capture::instance();
+@@ -1764,7 +1854,19 @@
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     ER142_SCOPE();
++    // ER-141 local: a readback: the GS thread first executes what is queued (the transfer that filled the buffer).
++    beDrainUnlocked();
+     const uint32_t result = m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
++    if (m_er141Shadow)
++    {
++        std::vector<uint8_t> shadowBytes(dst ? maxBytes : 0u);
++        const uint32_t shadowResult = m_er141Shadow->ConsumeLocalToHostBytes(dst ? shadowBytes.data() : nullptr, maxBytes);
++        ++m_er141ValueChecks;
++        if (shadowResult != result || (result && dst && std::memcmp(shadowBytes.data(), dst, result) != 0))
++            er141CheckFail("local-to-host", "returned bytes differ (threaded " + std::to_string(result) + ", shadow " +
++                                                std::to_string(shadowResult) + ")");
++        er141CheckStateUnlocked("local-to-host");
++    }
+     if (er142Rec)
+     {
+         uint8_t digest[32];
+@@ -1785,6 +1887,9 @@
+         backend = std::make_unique<GSCpuBackend>();
+ 
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    // ER-141 local: the GS thread ends with the old backend (it is started again for a backend that supports it).
++    const bool er141Restart = m_er141 != nullptr;
++    er141Stop();
+     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+     if (m_backend)
+     {
+@@ -1806,11 +1911,15 @@
+ 
+     m_backend = std::move(backend);
+     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
++    if (er141Restart)
++        er141Start();
+ }
+ 
+ uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (m_er141) // ER-141 local: a readback
++        m_er141->drain();
+     return m_backend ? m_backend->ReadVram(psm, base, bw, x, y) : 0u;
+ }
+ 
+@@ -1831,7 +1940,7 @@
+         cap.end();
+     }
+     if (m_backend)
+-        m_backend->WriteVram(psm, base, bw, x, y, value);
++        beWriteVram(psm, base, bw, x, y, value);
+ }
+ 
+ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
+@@ -1925,6 +2034,7 @@
+ #define ER142_PUT(m) put(&m, sizeof(m));
+     ER142_FRONTEND_MEMBERS(ER142_PUT)
+ #undef ER142_PUT
++    beDrainUnlocked(); // ER-141 local: the backend state and VRAM as of this point of the stream
+     m_backend->Flush();
+     m_backend->Sync(GSSyncReason::DebugReadback);
+     if (!m_backend->SaveCaptureState(backend))
+@@ -1938,6 +2048,7 @@
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (!m_backend || !m_localMemoryStorage || vram.size() != m_localMemorySize)
+         return false;
++    beDrainUnlocked(); // ER-141 local: nothing queued may run after the state is loaded
+     size_t expected = sizeof(kEr142FrontendTag);
+ #define ER142_SIZE(m) expected += sizeof(m);
+     ER142_FRONTEND_MEMBERS(ER142_SIZE)
+@@ -1955,6 +2066,7 @@
+     if (!m_backend->LoadCaptureState(backend.data(), backend.size()))
+         return false;
+     std::memcpy(m_localMemoryStorage, vram.data(), vram.size());
++    er141ShadowSyncUnlocked(); // ER-141 local: check mode starts again from the loaded state
+     return true;
+ }
+ 
+@@ -1976,3 +2088,468 @@
+ {
+     return m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_acquire) : 0u;
+ }
++
++// ---- ER-141 local: the GS thread (runtime/gs/er141_gs_thread.h) ----
++// Every frontend call into the raster backend goes through the be* helpers below. With the GS thread off they call
++// the backend directly, as before. With it on they write the call into the ring (all producers hold m_stateMutex,
++// so ring order is lock order, the order the single-thread path called the backend in). In check mode each call
++// also runs at once on a shadow GSCpuBackend with its own copy of local memory, on the calling thread with its MXCSR:
++// that is the original single-thread path, and the two are compared at every presented frame and readback.
++
++void GS::beFlush()
++{
++    if (m_er141Shadow)
++        m_er141Shadow->Flush();
++    if (m_er141)
++    {
++        m_er141->begin(kEr141Flush, 0u);
++        m_er141->commit();
++        return;
++    }
++    m_backend->Flush();
++}
++
++void GS::beSync(GSSyncReason reason)
++{
++    if (m_er141Shadow)
++        m_er141Shadow->Sync(reason);
++    if (m_er141)
++    {
++        er141Put(m_er141->begin(kEr141Sync, 1u), static_cast<uint8_t>(reason));
++        m_er141->commit();
++        return;
++    }
++    m_backend->Sync(reason);
++}
++
++void GS::beReset()
++{
++    if (m_er141Shadow)
++        m_er141Shadow->Reset();
++    if (m_er141)
++    {
++        m_er141->begin(kEr141Reset, 0u);
++        m_er141->commit();
++        return;
++    }
++    m_backend->Reset();
++}
++
++void GS::beSubmit(const GSPrimitiveBatch &batch)
++{
++    if (m_er141Shadow)
++        m_er141Shadow->Submit(batch);
++    if (m_er141)
++    {
++        er141Put(m_er141->begin(kEr141Submit, sizeof(batch)), batch);
++        m_er141->commit();
++        return;
++    }
++    m_backend->Submit(batch);
++}
++
++void GS::beLoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
++{
++    if (m_er141Shadow)
++        m_er141Shadow->LoadClut(tex0, texclut);
++    if (m_er141)
++    {
++        uint8_t *p = m_er141->begin(kEr141LoadClut, sizeof(tex0) + sizeof(texclut));
++        er141Put(er141Put(p, tex0), texclut);
++        m_er141->commit();
++        return;
++    }
++    m_backend->LoadClut(tex0, texclut);
++}
++
++void GS::beBeginTransfer(const GSTransferCommand &command)
++{
++    if (m_er141Shadow)
++        m_er141Shadow->BeginTransfer(command);
++    if (m_er141)
++    {
++        er141Put(m_er141->begin(kEr141BeginTransfer, sizeof(command)), command);
++        m_er141->commit();
++        return;
++    }
++    m_backend->BeginTransfer(command);
++}
++
++void GS::beUploadImage(const uint8_t *data, uint32_t sizeBytes)
++{
++    if (m_er141Shadow)
++        m_er141Shadow->UploadImage(data, sizeBytes);
++    if (m_er141)
++    {
++        if (!data || sizeBytes == 0u)
++            return; // UploadImage does nothing without data
++        if (sizeBytes <= er141::Worker::kMaxPayload)
++        {
++            std::memcpy(m_er141->begin(kEr141UploadImage, sizeBytes), data, sizeBytes);
++            m_er141->commit();
++            return;
++        }
++        m_er141->drain(); // too large for the ring: run it here, after everything queued
++    }
++    m_backend->UploadImage(data, sizeBytes);
++}
++
++void GS::beTextureFlush()
++{
++    if (m_er141Shadow)
++        m_er141Shadow->TextureFlush();
++    if (m_er141)
++    {
++        m_er141->begin(kEr141TextureFlush, 0u);
++        m_er141->commit();
++        return;
++    }
++    m_backend->TextureFlush();
++}
++
++bool GS::beClearFramebuffer(const GSContext &context, uint32_t rgba)
++{
++    bool shadowResult = false;
++    if (m_er141Shadow)
++        shadowResult = m_er141Shadow->ClearFramebuffer(context, rgba);
++    if (m_er141)
++    {
++        // The result depends on the context alone (GSCpuBackend::ClearFramebufferWrites); the GS thread checks the
++        // answer against what the clear returns.
++        const bool predicted = m_backend->PredictClearFramebuffer(context);
++        uint8_t *p = m_er141->begin(kEr141ClearFb, sizeof(context) + 4u + 1u);
++        er141Put(er141Put(er141Put(p, context), rgba), static_cast<uint8_t>(predicted ? 1u : 0u));
++        m_er141->commit();
++        if (m_er141Shadow)
++        {
++            ++m_er141ValueChecks;
++            if (shadowResult != predicted)
++                er141CheckFail("clear", std::string("result differs (threaded ") + (predicted ? "true" : "false") +
++                                            ", shadow " + (shadowResult ? "true" : "false") + ")");
++        }
++        return predicted;
++    }
++    return m_backend->ClearFramebuffer(context, rgba);
++}
++
++void GS::beWriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
++{
++    if (m_er141Shadow)
++        m_er141Shadow->WriteVram(psm, base, bw, x, y, value);
++    if (m_er141)
++    {
++        const uint32_t args[6] = {psm, base, bw, x, y, value};
++        std::memcpy(m_er141->begin(kEr141WriteVram, sizeof(args)), args, sizeof(args));
++        m_er141->commit();
++        return;
++    }
++    m_backend->WriteVram(psm, base, bw, x, y, value);
++}
++
++void GS::beDrainUnlocked()
++{
++    if (m_er141)
++        m_er141->drain();
++}
++
++// Runs on the GS thread, one ring command at a time, in ring order.
++void GS::er141Exec(void *ctx, uint32_t cmd, const uint8_t *p, uint32_t payloadBytes)
++{
++    GS *gs = static_cast<GS *>(ctx);
++    GSRasterBackend *be = gs->m_backend.get();
++    switch (cmd)
++    {
++    case kEr141Flush:
++        be->Flush();
++        break;
++    case kEr141Sync:
++        be->Sync(static_cast<GSSyncReason>(p[0]));
++        break;
++    case kEr141Reset:
++        be->Reset();
++        break;
++    case kEr141Submit:
++    {
++        GSPrimitiveBatch batch;
++        er141Get(p, batch);
++        be->Submit(batch);
++        break;
++    }
++    case kEr141LoadClut:
++    {
++        GSTex0Reg tex0;
++        GSTexClutReg texclut;
++        er141Get(er141Get(p, tex0), texclut);
++        be->LoadClut(tex0, texclut);
++        break;
++    }
++    case kEr141BeginTransfer:
++    {
++        GSTransferCommand command;
++        er141Get(p, command);
++        be->BeginTransfer(command);
++        break;
++    }
++    case kEr141UploadImage:
++        be->UploadImage(p, payloadBytes);
++        break;
++    case kEr141TextureFlush:
++        be->TextureFlush();
++        break;
++    case kEr141ClearFb:
++    {
++        GSContext context;
++        uint32_t rgba = 0u;
++        uint8_t predicted = 0u;
++        er141Get(er141Get(er141Get(p, context), rgba), predicted);
++        const bool result = be->ClearFramebuffer(context, rgba);
++        if (result != (predicted != 0u) && gs->m_er141ClearMispredicts.fetch_add(1u) < 10u)
++            std::cerr << "[er141] MISMATCH: ClearFramebuffer returned " << (result ? "true" : "false")
++                      << " after the frontend answered " << (predicted ? "true" : "false") << std::endl;
++        break;
++    }
++    case kEr141WriteVram:
++    {
++        uint32_t a[6];
++        std::memcpy(a, p, sizeof(a));
++        be->WriteVram(a[0], a[1], a[2], a[3], a[4], a[5]);
++        break;
++    }
++    case kEr141Snapshot:
++    {
++        std::vector<uint8_t> *target = nullptr;
++        er141Get(p, target);
++        be->SnapshotVram(*target);
++        break;
++    }
++    default:
++        std::cerr << "[er141] unknown GS thread command " << cmd << std::endl;
++        break;
++    }
++}
++
++void GS::er141Start()
++{
++    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (m_er141)
++        return;
++    const er141::Mode mode = er141::modeFromEnv();
++    static bool s_announced = false;
++    const bool supported = m_backend && m_backend->SupportsWorkerThread() && m_localMemoryStorage && m_localMemorySize;
++    if (!s_announced)
++    {
++        s_announced = true;
++        std::cerr << "[er141] GS thread: " << er141::modeName(mode);
++        if (mode != er141::Mode::Off && !supported)
++            std::cerr << "; not supported by this raster backend, single thread";
++        else if (mode != er141::Mode::Off)
++            std::cerr << ", lag limit " << er141::lagFromEnv() << " VBlanks, ring "
++                      << (er141::Worker::kRingBytes >> 20) << " MiB";
++        std::cerr << std::endl;
++    }
++    m_er141Mode = 0;
++    if (mode == er141::Mode::Off || !supported)
++        return;
++    if (mode == er141::Mode::Check)
++    {
++        m_er141Shadow = std::make_unique<GSCpuBackend>();
++        m_er141ShadowVram.assign(m_localMemorySize, 0u);
++        er141ShadowSyncUnlocked();
++    }
++    auto worker = std::make_unique<er141::Worker>();
++    if (!worker->start(&GS::er141Exec, this, m_privRegs ? &m_privRegs->vsyncTick : nullptr, er141::lagFromEnv()))
++    {
++        std::cerr << "[er141] GS thread did not start: single thread" << std::endl;
++        m_er141Shadow.reset();
++        return;
++    }
++    m_er141 = std::move(worker);
++    m_er141Mode = static_cast<int>(mode);
++}
++
++void GS::er141Stop()
++{
++    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (!m_er141)
++        return;
++    m_er141->drain();
++    if (m_er141Shadow)
++    {
++        er141CheckStateUnlocked("stop");
++        er141Report("stop");
++    }
++    m_er141->stop();
++    m_er141.reset();
++    m_er141Shadow.reset();
++    m_er141ShadowVram.clear();
++    m_er141ShadowVram.shrink_to_fit();
++    m_er141Mode = 0;
++}
++
++void GS::er141Drain()
++{
++    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    beDrainUnlocked();
++}
++
++int GS::er141Mode() const
++{
++    return m_er141Mode;
++}
++
++void GS::er141ShadowSyncUnlocked()
++{
++    if (!m_er141Shadow || !m_backend || !m_localMemoryStorage)
++        return;
++    beDrainUnlocked();
++    std::memcpy(m_er141ShadowVram.data(), m_localMemoryStorage, m_localMemorySize);
++    m_er141Shadow->Initialize(m_er141ShadowVram.data(), m_localMemorySize);
++    std::vector<uint8_t> state;
++    if (!m_backend->SaveCaptureState(state) || !m_er141Shadow->LoadCaptureState(state.data(), state.size()))
++        std::cerr << "[er141] check: the backend state could not be copied to the shadow" << std::endl;
++}
++
++void GS::er141CheckStateUnlocked(const char *where)
++{
++    if (!m_er141Shadow || !m_backend || !m_localMemoryStorage)
++        return;
++    beDrainUnlocked();
++    ++m_er141Checks;
++    bool resync = false;
++    if (std::memcmp(m_localMemoryStorage, m_er141ShadowVram.data(), m_localMemorySize) != 0)
++    {
++        uint32_t first = 0u, count = 0u;
++        for (uint32_t i = 0; i < m_localMemorySize; ++i)
++            if (m_localMemoryStorage[i] != m_er141ShadowVram[i])
++            {
++                if (count++ == 0u)
++                    first = i;
++            }
++        std::ostringstream what;
++        what << "local memory differs: " << count << " bytes, first at 0x" << std::hex << first;
++        er141CheckFail(where, what.str());
++        resync = true;
++    }
++    std::vector<uint8_t> a, b;
++    m_backend->SaveCaptureState(a);
++    m_er141Shadow->SaveCaptureState(b);
++    if (a != b)
++    {
++        const std::string why = er141CompareBackendStates(a, b);
++        if (!why.empty())
++            er141CheckFail(where, "backend state differs: " + why);
++        else if (++m_er141PaddingOnly <= 5u)
++        {
++            // Struct padding is never read; it can differ when a struct is assigned from a temporary that lives on
++            // the other thread's stack (GSCpuBackend::ResetUnlocked: m_transferState = {}). Counted, not a mismatch.
++            const size_t transferAt = 4u + 1024u + 8u + 8192u + 4u;
++            const size_t stateAt = transferAt + sizeof(GSTransferCommand);
++            std::ostringstream at;
++            for (size_t i = 0; i < a.size() && i < b.size(); ++i)
++                if (a[i] != b[i])
++                    at << " " << i;
++            std::cerr << "[er141] check at " << where << ": backend state bytes differ in struct padding only (bytes"
++                      << at.str() << "; transfer command at " << transferAt << ", " << sizeof(GSTransferCommand)
++                      << " bytes; transfer state at " << stateAt << ", " << sizeof(GSTransferSnapshot) << " bytes)"
++                      << std::endl;
++        }
++        resync = true;
++    }
++    if (resync)
++        er141ShadowSyncUnlocked();
++    if ((m_er141Checks % 600u) == 0u)
++        er141Report("progress");
++}
++
++// Compares two GSCpuBackend::SaveCaptureState blobs field by field (layout "CPU1": CLUT, CBP0 / CBP1, texture page,
++// page base, transfer command, transfer state, local-to-host buffer and read position), so that struct padding is
++// not compared. Returns "" when every field is equal, else the first differing field.
++std::string GS::er141CompareBackendStates(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
++{
++    struct Parsed
++    {
++        bool ok = false;
++        const uint8_t *clut = nullptr, *cbp = nullptr, *page = nullptr, *l2h = nullptr;
++        uint32_t pageBase = 0u;
++        GSTransferCommand transfer{};
++        GSTransferSnapshot state{};
++        uint64_t l2hSize = 0u, l2hPos = 0u;
++    };
++    constexpr size_t kClut = 512u * 2u, kCbp = 2u * 4u, kPage = 8192u;
++    auto parse = [&](const std::vector<uint8_t> &v)
++    {
++        Parsed p;
++        const size_t fixed = 4u + kClut + kCbp + kPage + 4u + sizeof(GSTransferCommand) + sizeof(GSTransferSnapshot) + 8u;
++        if (v.size() < fixed + 8u)
++            return p;
++        const uint8_t *q = v.data() + 4u;
++        p.clut = q;
++        q += kClut;
++        p.cbp = q;
++        q += kCbp;
++        p.page = q;
++        q += kPage;
++        q = er141Get(q, p.pageBase);
++        q = er141Get(q, p.transfer);
++        q = er141Get(q, p.state);
++        q = er141Get(q, p.l2hSize);
++        if (static_cast<uint64_t>(v.data() + v.size() - q) != p.l2hSize + 8u)
++            return p;
++        p.l2h = q;
++        q += p.l2hSize;
++        er141Get(q, p.l2hPos);
++        p.ok = true;
++        return p;
++    };
++    const Parsed x = parse(a), y = parse(b);
++    if (!x.ok || !y.ok)
++        return "unexpected state layout or size";
++    if (std::memcmp(x.clut, y.clut, kClut) != 0)
++        return "CLUT buffer";
++    if (std::memcmp(x.cbp, y.cbp, kCbp) != 0)
++        return "CBP0 / CBP1";
++    if (std::memcmp(x.page, y.page, kPage) != 0 || x.pageBase != y.pageBase)
++        return "texture page cache";
++    const GSTransferCommand &t = x.transfer, &u = y.transfer;
++    if (t.bitbltbuf.sbp != u.bitbltbuf.sbp || t.bitbltbuf.sbw != u.bitbltbuf.sbw || t.bitbltbuf.spsm != u.bitbltbuf.spsm ||
++        t.bitbltbuf.dbp != u.bitbltbuf.dbp || t.bitbltbuf.dbw != u.bitbltbuf.dbw || t.bitbltbuf.dpsm != u.bitbltbuf.dpsm ||
++        t.trxpos.ssax != u.trxpos.ssax || t.trxpos.ssay != u.trxpos.ssay || t.trxpos.dsax != u.trxpos.dsax ||
++        t.trxpos.dsay != u.trxpos.dsay || t.trxpos.dir != u.trxpos.dir || t.trxreg.rrw != u.trxreg.rrw ||
++        t.trxreg.rrh != u.trxreg.rrh || t.direction != u.direction)
++        return "transfer command";
++    const GSTransferSnapshot &s = x.state, &r = y.state;
++    if (s.x != r.x || s.y != r.y || s.totalPixels != r.totalPixels || s.copiedPixels != r.copiedPixels ||
++        s.direction != r.direction || s.localToHostPendingBytes != r.localToHostPendingBytes)
++        return "transfer state";
++    if (x.l2hSize != y.l2hSize || std::memcmp(x.l2h, y.l2h, static_cast<size_t>(x.l2hSize)) != 0)
++        return "local-to-host buffer";
++    if (x.l2hPos != y.l2hPos)
++        return "local-to-host read position";
++    return "";
++}
++
++void GS::er141CheckFail(const char *where, const std::string &what)
++{
++    if (++m_er141Mismatches <= 20u)
++        std::cerr << "[er141] CHECK MISMATCH at " << where << ": " << what << std::endl;
++}
++
++void GS::er141Report(const char *when)
++{
++    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    std::cerr << "[er141] " << when << ": mode " << er141::modeName(static_cast<er141::Mode>(m_er141Mode));
++    if (m_er141)
++    {
++        const er141::Worker::Stats s = m_er141->stats();
++        std::cerr << ", records " << s.records << " (" << (s.bytes >> 20) << " MiB, MXCSR " << s.mxcsrRecords
++                  << "), waits: space " << s.spaceWaits << ", lag " << s.lagWaits << ", drains " << s.drains << " ("
++                  << static_cast<double>(s.waitNs) / 1e6 << " ms), GS thread busy "
++                  << static_cast<double>(s.workerBusyNs) / 1e6 << " ms, sleeps " << s.workerSleeps;
++    }
++    std::cerr << ", clear mispredicts " << m_er141ClearMispredicts.load();
++    if (m_er141Mode == static_cast<int>(er141::Mode::Check) || m_er141Checks)
++        std::cerr << "; check: " << m_er141FrameChecks << " presented frames, " << m_er141Checks
++                  << " VRAM + state compares, " << m_er141ValueChecks << " returned values, " << m_er141Mismatches
++                  << " mismatches (" << m_er141PaddingOnly << " padding-only state differences, not counted)";
++    std::cerr << std::endl;
++}
+diff -ruN --binary a/ps2xRuntime/tools/er142_gs_replay.cpp b/ps2xRuntime/tools/er142_gs_replay.cpp
+--- a/ps2xRuntime/tools/er142_gs_replay.cpp	2026-11-24 14:30:17.810335700 -0500
++++ b/ps2xRuntime/tools/er142_gs_replay.cpp	2026-11-24 15:27:28.958331800 -0500
+@@ -366,6 +366,7 @@
+         uint64_t latchMismatch = 0, resultMismatch = 0, l2hMismatch = 0;
+         int64_t firstMismatch = -1;
+         double latchSeconds = 0.0;
++        std::vector<uint8_t> latchChain; // ER-141 local: every presented frame's digest, in order
+ 
+         er142::writeMxcsr(startMxcsr);
+         const auto t0 = std::chrono::steady_clock::now();
+@@ -404,6 +405,14 @@
+                 er142::PresentDigest dg{};
+                 gs->er142PresentationDigest(dg);
+                 latchSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - l0).count();
++                {
++                    const uint32_t f[5] = {dg.width, dg.height, dg.displayFbp, dg.sourceFbp, dg.pixelBytes};
++                    latchChain.push_back(dg.hasFrame);
++                    latchChain.push_back(dg.usedPreferred);
++                    latchChain.insert(latchChain.end(), reinterpret_cast<const uint8_t *>(f),
++                                      reinterpret_cast<const uint8_t *>(f) + sizeof(f));
++                    latchChain.insert(latchChain.end(), dg.sha256, dg.sha256 + 32);
++                }
+                 if (!digestEqual(dg, o.digest))
+                 {
+                     ++latchMismatch;
+@@ -460,8 +469,11 @@
+                 break;
+             }
+         }
++        gs->er141Drain(); // ER-141 local: the replay ends when the GS thread has done its part
+         const auto t1 = std::chrono::steady_clock::now();
+         er142::writeMxcsr(toolMxcsr);
++        uint8_t chainSha[32];
++        er142::sha256(latchChain.data(), latchChain.size(), chainSha);
+ 
+         std::vector<uint8_t> fe2, be2, vramNow;
+         gs->er142SaveState(fe2, be2, vramNow);
+@@ -478,7 +490,8 @@
+         std::cout << "replay " << rep + 1 << ": " << ms << " ms (latches " << latchSeconds * 1000.0
+                   << " ms), end VRAM SHA-256 " << endHashes.back() << (liveMatch ? " = live" : " != LIVE")
+                   << ", latch mismatches " << latchMismatch << ", result mismatches " << resultMismatch
+-                  << ", local-to-host mismatches " << l2hMismatch;
++                  << ", local-to-host mismatches " << l2hMismatch << ", presented frames SHA-256 "
++                  << er142::hex(chainSha, 32).substr(0, 16);
+         if (firstMismatch >= 0)
+             std::cout << " (first at record " << firstMismatch << ", " << opName(ops[firstMismatch].op) << ")";
+         std::cout << "\n";
+@@ -509,7 +522,10 @@
+     std::cout << "summary: " << repeat << " replays, ms per replay min " << sorted.front() << " median " << median
+               << " max " << sorted.back() << " (latches median " << sortedLatch[sortedLatch.size() / 2]
+               << " ms); replays identical: " << (repsIdentical ? "yes" : "NO")
+-              << "; all match the live run: " << (allMatch ? "yes" : "NO") << "\n";
++              << "; all match the live run: " << (allMatch ? "yes" : "NO") << "; GS thread (ER-141) mode "
++              << gs->er141Mode() << "\n";
++    if (gs->er141Mode() != 0)
++        gs->er141Report("replay");
+ 
+     if (!dumpVram.empty())
+     {

@@ -1744,3 +1744,123 @@ logs `C:\rs\recomp\er200_r*_*.txt`, captures `E:\Claude\Project Ringsmith\captur
   the sprite fix changed any of them was not checked); the cutscene flicker (ER-127, not started).
 - ER-030's freeze after Start in a movie happened again (run 7): still not traced.
 - `ps2x_tests` not run.
+
+## 23. ER-141: the GS on its own host thread (Tue 24 Nov 2026)
+
+Written by ER-141 (Opus 5.5, high), work Tue 24 Nov 2026 from 15:09 Eastern. Question: move the CPU GS backend's
+work onto its own host thread with an MTGS-style queue (as PCSX2 does), so that a frame costs about
+max(EE + VU1, GS) instead of their sum, without changing anything the guest can see. **Short answer: done and proven
+As-Shipped. A seventeenth local patch, `patches/er141_gs_thread.patch` (default on, `PS2X_GS_THREAD=0` = the
+original single-thread path, `check` = proof mode), runs the raster backend on a `GsThread` fed by a 32 MiB command
+ring. Every existing capture replays to the same VRAM hash and presented frames with the thread off, on and in check
+mode; two captures recorded live with the thread on replay through the original single-thread path to their live
+results; check mode compared 8,400 live presented frames and full GS states with a synchronous shadow GS: presented
+frames, GS memory and every returned value always equal; the backend's state bytes differed only in struct padding
+(5 times, at boot). Speed: gameplay 8.8 -> 10.0 FPS in the cave corridor (107 -> 95 ms of game-thread work per frame), 6.0 ->
+7.0 on the beach (163 -> 134 ms), 15 -> 20 FPS in the save room (55 -> 41 ms). The game thread is now almost all VU1
+interpreter (86% of its samples): the frame is bounded by EE + VU1, which ER-139 addresses.** The change:
+`tools/recomp/ER-141_gs_thread.md`.
+
+### 23.1 Where the cut is, and the sync points
+
+The GS frontend (`GS`, `gs/gs_frontend.cpp`) stays on the calling thread (`GameThread`, the presenter, the replay
+tool): GIF parsing, GS registers and vertex queue, SIGNAL / FINISH / LABEL (CSR and SIGLBLID set at once, as before),
+the privileged registers written by A+D, the preferred display source, the ER-142 capture hook. Only the calls into
+the raster backend move to the GS thread, in ring order = state-lock order = the order the single-thread path called
+them in, each carrying the caller's MXCSR control bits (PATH1 drawing runs in the VU1 interpreter's
+round-toward-zero; the backend object has 40 MXCSR-dependent SSE conversions and no x87 instruction, checked with
+`dumpbin /disasm`).
+
+| Guest- or presenter-visible point | Code | With the thread on |
+|---|---|---|
+| Local-to-host (StoreImage) | HLE `sceGsExecStoreImage` (`Kernel/Stubs/GS.cpp`) -> TRXDIR = 1 via GIF DMA -> `GS::consumeLocalToHostBytes` | transfer queued in order; `consumeLocalToHostBytes` drains, then reads as before (no other local-to-host path exists: no GIF FIFO read in `ps2_memory.cpp`) |
+| `GS::ReadVram` | frontend (no caller) | drains |
+| Clear results | HLE `sceGsSwapDBuff` -> `clearFramebufferContext` (result ignored by the HLE, recorded by ER-142); `clearActiveFramebuffer` | answered from the context (`GSCpuBackend::PredictClearFramebuffer`, the test `ClearFramebuffer` itself now uses); the GS thread checks every answer (0 wrong in every run) |
+| Presenter latch | `GS::latchHostPresentationFrame` (main thread, `ps2_runtime.cpp`) | request built and VRAM snapshot queued under the state lock (same stream point); the presenter waits for it and converts as before |
+| GS reset | HLE `sceGsResetGraph` -> `resetBackendState`; `GS::reset` | queued, in order |
+| CSR, IMR, SIGLBLID, DISPFB / DISPLAY / PMODE / SMODE2 / BGCOLOR | `ps2_memory.cpp` (`gsRegPtr`, `writeCsrHalf` / `writeCsrFull`), `EeScheduler.cpp` (FIELD, VBlank, `vsyncTick`), the frontend | not touched by the backend: no wait |
+| FINISH | frontend | `Flush` / `Sync(Finish)` queued (no-ops in the CPU backend), CSR.FINISH set at once as before; VRAM is only visible through readbacks, which wait |
+| ER-142 capture start / end, replay load | `er142SaveState` / `er142LoadState` | drain |
+| Debug VRAM snapshot; backend swap / re-init | `snapshotVRAM`; `setRasterBackend`, `init` | drain; thread ended and restarted |
+
+Not exact, debug only: the debug panel's transfer progress (`getDebugSnapshot`, debug history) is read without
+draining. Fallbacks to synchronous: uploads over 8 MiB (none seen), backends other than the CPU one. Nothing
+guest-visible was found that cannot be made exact. Host timing changes (the point of the card): with guest VBlank
+following host time (ER-029), a frame now spans fewer VBlanks, as with any speed-up (ER-104).
+
+### 23.2 Proofs
+
+| Proof | Result |
+|---|---|
+| `er142_gs_replay`, the 5 ER-142 captures + ER-200's 3 movie / logo captures (format 1), `PS2X_GS_THREAD` = 0 / 1 / check, `PS2X_SPRITE_FLIP` = 1 / 0, 3 replays each | end VRAM SHA-256 equal to the pre-ER-141 tool's in all 48 cases (equal to live everywhere except capture 2 with the sprite fix, as ER-200 found: same hash as before); a SHA-256 over every presented frame's digest is equal across the three modes for every capture; latch mismatches 0 |
+| Check mode in the replays | 645 presented frames, 672 full compares (local memory + backend state), 12 returned values: 0 mismatches |
+| Live captures with the thread on (run 6, gameplay corridor and beach: `E:\Claude\Project Ringsmith\captures\gs\er141\gs_20261124_162033_0`, `_162129_1`) | replayed with the thread **off** (the original path): end VRAM, all 11 presented frames and both local-to-host reads equal to the live (threaded) results; also equal with the thread on and in check mode; `er177_gs_diff.py info`: both parse, stored SHA-256 matches |
+| Check mode live (run 4: boot, CONTINUE, gameplay walking, camera, pause menu, 100 s; run 5: boot, logos, movies, 75 s) | 5,400 + 3,000 compares of presented frames (pixels and metadata) and local memory, 266 local-to-host reads, every clear answer: 0 mismatches. Backend-state blobs differed 5 times, all at boot: in run 5, classified field by field, **in struct padding only** (bytes 6, 7 and 25 of `GSTransferCommand`, the padding after `spsm` and after `trxpos.dir`); the 3 in run 4 came before that classification existed (same point, same kind: padding is the likely reading, **Unconfirmed**) where the game resets the GS: the backend resets its transfer structs by assigning a temporary, whose padding bytes come from the executing thread's stack. No code reads padding; the check now compares the fields and counts padding-only differences separately |
+| Thread on, by eye (run 6) | LuciDin: "Looked the same" (shake, flicker, UI unchanged) |
+
+"New captures with the thread on and off diff to 0 with `er177_gs_diff.py`" was replaced by the stronger
+cross-replay above: two live runs never reach the same frame state (spike 19.4, 21.2), so two live captures of one
+frame cannot be made; a capture made live with the thread on and replayed with the thread off compares the threaded
+GS and the original GS on identical input. Padding note for ER-177: the backend-state blob of a capture holds struct
+padding as raw bytes, so two captures' start states can differ there without any field differing (single-threaded
+too).
+
+### 23.3 Speed (runs 1-3; temporary counters as ER-104's, removed before the final build)
+
+Game-thread busy time per frame = (wall time - time in `EeScheduler::waitForEvent`) / frames, frames = DISPFB1
+changes at VBlanks (ER-104's measure; `work_er141\scripts\er141_stats.h`, `er141_fps.py`). Same save (`p.ps2`), the
+same route by LuciDin each run: the save room, the cave corridor standing still, the beach.
+
+| Scene | Thread off (run 1) | Thread on (run 2) | GS thread work per frame (run 2) |
+|---|---|---|---|
+| Save room (pillar) | 15.0 FPS, 55 ms | 20.0 FPS, 41 ms | 31 ms |
+| Cave corridor, standing | 8.8 FPS, 107 ms | 10.0 FPS, 95 ms | 57 ms |
+| Beach | 6.0 FPS, 163 ms | 7.0 FPS, 134 ms | 85 ms |
+
+The GS-thread figure counts its short spin before each sleep as busy, so it overstates the work. The profile (run 3,
+ER-104's sampler on `GameThread` and `GsThread` for 30 s in the corridor, thread on) shows it: `GsThread` sleeps 74%
+of its samples (about 26 ms of real backend work per frame); `GameThread` spends 86% of its samples in the VU1
+interpreter (`commitReadyPipelines` alone 20%), 1.5% writing the ring, 2.5% waiting at the per-frame StoreImage drain
+(`sceGsExecStoreImage`, a real sync point: the game reads 128 bytes of GS memory back every frame), 6% guest idle;
+wake-up calls about 0.1%. So the frame now costs about max(EE + VU1, GS) as intended, and EE + VU1 is the larger
+side in all three scenes. Offline the thread costs nothing: capture 4 replays in 73 ms median with the thread off and
+on alike.
+
+These scenes are heavier than ER-104's (its 65 ms frame was another spot of Waterfall Cavern); run 1's corridor
+(107 ms) and beach (163 ms) are the baseline here, with the thread off in the same build.
+
+### 23.4 Runs (Tue 24 Nov 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`; LuciDin's yes for each; LuciDin drove except run 5)
+
+| Run | Start | Build | What | Result |
+|---|---|---|---|---|
+| 1 | 15:53:18 | patch + temporary counters, `PS2X_GS_THREAD=0` | save room, corridor, beach | baseline (23.3); closed by LuciDin at 110 s |
+| 2 | 15:55:48 | same, thread on | the same route | 23.3; no fault |
+| 3 | 15:59:22 | same, thread on | corridor standing; sampler attached 16:00:19 for 30 s | profile (23.3) |
+| 4 | 16:02:59 | final, `check` | boot, gameplay walking, camera, pause menu | frames, memory, values: 0 mismatches; 3 backend-state byte differences at boot (not classified then) |
+| 5 | 16:16:54 | final (field-wise check), `check`, scripted, no pad | boot, logos, movies, 75 s | 0 mismatches, 2 padding-only (bytes named) |
+| 6 | 16:19:01 | final, thread on, capture on | corridor and beach F9 (the pause-menu F9 did not record: not traced) | 2 captures, cross-replays equal (23.2); "Looked the same" |
+
+Logs `C:\rs\recomp\er141_r*_stdout.txt` / `_stderr.txt`, shots `C:\rs\recomp\shots\er141_r*`, sampler output
+`C:\rs\recomp\work_er141\logs\r3_samples.txt`, replay logs `work_er141\logs\replay_*`, builds `work_er141\logs\build*`.
+
+### 23.5 Files
+
+| File | What |
+|---|---|
+| `patches/er141_gs_thread.patch` | the change (SHA-1 in `patches/README.md`); working copy `C:\rs\recomp\patches\` |
+| `tools/recomp/ER-141_gs_thread.md` | the change, the switches, the sync points |
+| `C:\rs\recomp\work_er141\` | `pre\` (files before ER-141, the exes before), `a\` / `b\` (patch base and result), `applytest\`, `final\` (final exe + PDB), `scripts\` (`make_patch.sh`, `replay_all.sh`, `er141_diag.py` + `er141_stats.h` (temporary counters), `er141_fps.py`, `eol.py`, `crlf.py`), `logs\` |
+| `C:\rs\recomp\scripts\er141_run.ps1` | run script (`er142_run.ps1` plus `-GsThread`, `-Stats`; capture off unless `-Capture`) |
+
+### 23.6 Not verified / Unconfirmed / left open
+
+- The pause-menu F9 in run 6 wrote no capture (not traced; F9 needs the window focused, spike 22.4); menus are covered
+  by ER-142's captures 0-3 (replays) and run 4 (check mode).
+- Speed was measured in one save, three spots, one run per mode (no in-run alternation as ER-104 had); FPS steps by
+  60/n. The cutscene and movies were not timed.
+- Why these spots cost 107 / 163 ms where ER-104 measured 65 ms elsewhere: not traced (the profile says VU1).
+- The GS thread spins up to 1,024 `pause` instructions before sleeping (about 7,000 sleeps a second in gameplay):
+  some CPU time, no throughput loss seen (separate cores). Not tuned.
+- ER-219 (shake) and ER-220 (2D UI): the presented frames are identical with the thread on (replays, check mode), and
+  LuciDin saw no difference, so threading does not change them.
+- `ps2x_tests` not run.
