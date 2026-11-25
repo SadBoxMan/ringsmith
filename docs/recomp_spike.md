@@ -1860,7 +1860,136 @@ Logs `C:\rs\recomp\er141_r*_stdout.txt` / `_stderr.txt`, shots `C:\rs\recomp\sho
   60/n. The cutscene and movies were not timed.
 - Why these spots cost 107 / 163 ms where ER-104 measured 65 ms elsewhere: not traced (the profile says VU1).
 - The GS thread spins up to 1,024 `pause` instructions before sleeping (about 7,000 sleeps a second in gameplay):
-  some CPU time, no throughput loss seen (separate cores). Not tuned.
+  some CPU time, no throughput loss seen (separate cores). Tuned by ER-231 (section 24): 128 pauses and a
+  batched wake, same FPS, 16-22% less process CPU.
 - ER-219 (shake) and ER-220 (2D UI): the presented frames are identical with the thread on (replays, check mode), and
   LuciDin saw no difference, so threading does not change them.
+- `ps2x_tests` not run.
+
+## 24. ER-231: tuning the GS thread's wait / wake, and the StoreImage drain (Wed 25 Nov 2026)
+
+Written by ER-231 (Opus 5.5, medium). Work ran Wed 25 Nov 2026 from 02:14 Eastern, paused 04:06 to 11:42. Question:
+ER-141's GS thread (section 23) spun up to 1,024 `pause` instructions before each sleep and was woken on every ring
+commit (about 7,000 sleeps a second in gameplay, the spin counted as CPU). Lower its CPU use without losing FPS or
+changing anything the guest sees, and measure the per-frame StoreImage drain. **Short answer: done. The worker now
+spins 128 pauses (about 4 us) and a sleeping worker is woken only once 16 KiB are queued, at a VBlank-tick record,
+or when a thread waits for it. FPS is unchanged in the save room, the cave corridor, the beach and the NEWGAME
+cutscene. The process uses 16-22% less CPU (cave corridor 1,516 -> 1,182 ms of CPU per second), the GS thread
+40-60% less, and the GS thread sleeps 4-8 times less often. Every capture still replays to the same end VRAM and
+presented frames with the thread off, on and in check mode, and live check mode shows 0 mismatches.** The revised
+patch is `patches/er141_gs_thread.patch` (same patch number 17, now with ER-231's tuning;
+`tools/recomp/ER-141_gs_thread.md`).
+
+### 24.1 The change (in `er141_gs_thread.cpp` / `.h` only)
+
+| Part | ER-141 | ER-231 |
+|---|---|---|
+| Worker spin before sleeping | 1,024 pauses (about 32 us: one pause measured 31 ns on the i7-14700K) | `kWorkerSpin` = 128 pauses (about 4 us) |
+| Waking a sleeping worker | on every commit | `commit` notifies only when 16 KiB (`kWakeBytes`) are queued or the record is a VBlank tick; the worker sleeps until queued >= 16 KiB, a tick wake, a waiter's kick, or quit |
+| Waiters (`waitConsumed`: StoreImage and every readback, the presenter's latch, lag and space waits) | spin 1,024, then block | first set `m_kick`, then wake the worker if it sleeps (store the request, then read the sleeping flag; the worker stores the flag, then reads the request, so one always sees the other); then spin and block as before |
+
+What runs on the GS thread, its order and its MXCSR records are unchanged; only *when* the worker starts on queued
+records changes. Every point where the guest or the presenter reads GS results still waits for everything queued
+before it (23.1). The batching therefore cannot change a result, only host timing. The worst case is that a sleeping
+worker starts up to 16 KiB later, and any wait starts it at once. The kick is cleared when the worker wakes; it
+then runs until the ring is empty, which covers every waiter's position. A stale kick only causes one early wake.
+
+### 24.2 How it was measured
+
+Temporary counters (`C:\rs\recomp\work_er231\scripts\er231_stats.h`, inserted and removed by `er231_diag.py`; not in
+the final build, checked: no `ER231D` string in either exe). Once a second they print ER-141's frame figures (frames =
+DISPFB1 changes at VBlanks, game-thread busy ms per frame = (wall - guest idle) / frames), CPU time (user + kernel)
+of the process, the `GameThread` and the `GsThread` (`GetProcessTimes` / `GetThreadTimes`), the GS thread's sleeps,
+and the StoreImage drain (count, waits over 2 us, ms). For an in-run A/B, the spin and wake size were switched every
+10 s from `PS2X_ER231_VARIANTS`, so every setting sees the same scene, interleaved; the first second after a switch
+is dropped. Medians per setting: `work_er231\scripts\er231_fps.py`.
+
+### 24.3 Results (live; medians of 1 s samples; LuciDin drove)
+
+Thread off (run 1d, NEWGAME): the opening story ran at 57.9 FPS (17.3 ms of game-thread work per frame, process
+1,124 ms of CPU per second), the in-game cutscene at **4.9 FPS (196 ms per frame)**, process 1,049 ms/s. These are
+the first cutscene timings (ER-104 and ER-141 never timed it). With the thread on the opening story holds 59.9 FPS
+(run 2).
+
+In-game NEWGAME cutscene, thread on, five settings interleaved (run 2, 72-77 samples each):
+
+| Spin : wake bytes | FPS | ms per frame | Process CPU ms/s | GameThread CPU ms/s | GsThread CPU ms/s | GS sleeps/s | StoreImage wait ms per frame |
+|---|---|---|---|---|---|---|---|
+| 1024 : 0 (ER-141) | 6.9 | 139.3 | 1,715 | 880 | 728 | 4,051 | 8.98 |
+| 128 : 0 | 6.6 | 145.9 | 1,546 | 875 | 584 | 6,719 | 7.23 |
+| 1024 : 16 KiB | 6.9 | 138.8 | 1,525 | 876 | 565 | 739 | 3.12 |
+| **128 : 16 KiB (chosen)** | 6.9 | 137.8 | **1,448** | 870 | **511** | 947 | **2.94** |
+| 32 : 64 KiB | 7.0 | 133.5 | 1,473 | 872 | 546 | 313 | 5.14 |
+
+Gameplay, chosen against ER-141's setting (runs 3 and 4, `p.ps2`):
+
+| Scene | Samples (ER-141 / ER-231) | FPS | ms per frame | Process CPU ms/s | GsThread CPU ms/s | GS sleeps/s | StoreImage wait ms per frame |
+|---|---|---|---|---|---|---|---|
+| Save room, standing (run 4; 128 : 4 KiB also: 20.0 FPS, 1,225 ms/s) | 33 / 36 | 20.0 / 20.0 | 39.0 / 38.6 | 1,499 / 1,203 | 626 / 374 | 4,744 / 402 | 2.53 / 2.57 |
+| Cave corridor, standing (run 3, two stays) | 51 / 48 | 10.0 / 10.0 | 88.2 / 87.2 | 1,516 / 1,182 | 656 / 266 | 6,390 / 1,118 | 2.53 / 2.73 |
+| Beach (run 3) | 11 / 15 | 7.2 / 7.1 | 137.0 / 132.0 | 1,693 / 1,272 | 661 / 252 | 6,021 / 2,317 | 2.57 / 2.59 |
+
+A shorter spin alone (128 : 0) makes the worker sleep more often and costs FPS in the cutscene. The batched wake is
+what saves CPU. 128 : 16 KiB had the lowest process CPU with no FPS loss in any scene (the save room, the lightest
+scene and the one where the GS side comes closest to the frame time, holds 20.0 FPS). The game thread is still the
+bound (about 870 ms of CPU a second in the cutscene, mostly VU1, section 23.3), so ER-139 remains the speed lever.
+
+### 24.4 The StoreImage drain
+
+The game reads GS memory back once per frame (HLE `sceGsExecStoreImage`, one call per frame in every scene measured;
+ER-141's profile: 128 bytes). `GS::consumeLocalToHostBytes` must wait until the GS thread has executed everything
+queued before it, then copies the bytes. After tuning it costs about 2.5-2.9 ms per frame: about 3% of the corridor
+frame (87 ms) and 2% of the cutscene frame (138 ms), in line with ER-141's 2.5% sampler figure. In the cutscene the
+batched wake cut it from 9.0 to 2.9 ms. Why the wake-every-commit setting waited longer there is not traced
+(**Unconfirmed** reading: the worker was often between sleep and wake at the drain).
+
+Can it be cut without changing results? Only by not waiting for queued work that cannot touch the bytes read. That
+needs an exact per-command test of which local-memory pages each queued draw, transfer, clear or CLUT load may
+write (including texture-cache and page-swizzle effects), checked against the StoreImage source rectangle, with the
+read done in stream order on the GS thread. That is a new dependency tracker with its own proof burden, for at
+most about 3% of a frame, while the game thread is bound by VU1. **Not changed.** If done later, the checks are the
+same as here: check mode compares every local-to-host read with the shadow GS.
+
+### 24.5 Proofs
+
+| Proof | Result |
+|---|---|
+| `er142_gs_replay` (final build), the 10 format-1 captures (ER-142's 5, ER-200's 3, ER-141's 2 recorded live with the thread on), `PS2X_GS_THREAD` = 0 / 1 / check x `PS2X_SPRITE_FLIP` = 1 / 0, 3 replays each | per capture one end-VRAM SHA-256 and one presented-frames digest across all 3 replays and all 3 modes, equal to ER-141's final tool for the 8 older captures (all 6 settings); ER-141's 2 captures equal their live results; capture 2 with the sprite fix differs from its live hash as before (ER-200, 23.2); check mode 0 mismatches, no `CHECK MISMATCH` line |
+| Replays with the diagnostic build at extreme settings (0 : 16 MiB, 128 : 16 KiB, 1024 : 0; check at 128 : 64 KiB) | the same hashes, no hang (a 16 MiB wake size leaves the worker asleep until a drain or a tick kicks it) |
+| Live check mode, final build (run 5) | boot, opening FMV, save room, corridor with camera turns, pause menu, 210 s: 9,600 compares of local memory and backend state, 8,704 presented frames, 896 returned values (StoreImage reads, clears), 0 mismatches; 3 padding-only differences (bytes 6, 7, 25 of `GSTransferCommand`, as in 23.2) |
+| `PS2X_GS_THREAD=0` | still the original single-thread path (run 1d live, the thread-off replays) |
+
+### 24.6 Runs (Wed 25 Nov 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`; LuciDin's yes for each; LuciDin drove; run tables per handoff item 7)
+
+| Run | Start | Build | What | Result |
+|---|---|---|---|---|
+| 1, 1b, 1c | 12:04, 12:07, 12:08 | counters, thread off | restarted at LuciDin's word; 1b froze in the opening FMV with the thread off (the known ER-136 freeze; not chased, at LuciDin's word) | none |
+| 1d | 12:09:36 | counters, thread off | NEWGAME: opening story, in-game cutscene | baseline (24.3); LuciDin: the opening story ran smoothly, the in-game cutscene is very slow |
+| 2 | 12:22:12 | counters, on, 5 settings | NEWGAME cutscene | 24.3 |
+| 3 | 12:52:33 | counters, on, chosen vs ER-141 | save room, corridor (two stays), beach | 24.3 |
+| 4 | 12:58:10 | counters, on, 3 settings | save room standing 2 min | 24.3 |
+| 5 | 13:34:27 | final, `check` | boot, save room, corridor, camera, pause menu | 0 mismatches in 9,600 compares (24.5) |
+
+Logs `C:\rs\recomp\er231_r*_stdout.txt` / `_stderr.txt`, shots `C:\rs\recomp\shots\er231_r*`, replay logs
+`C:\rs\recomp\work_er231\logs\replay_*` and `sum_*`, builds `work_er231\logs\build*`.
+
+### 24.7 Files
+
+| File | What |
+|---|---|
+| `patches/er141_gs_thread.patch` | revised (ER-141 + ER-231; SHA-1 in `patches/README.md`); working copy `C:\rs\recomp\patches\`; forward-applies to the pre-ER-141 files giving `game_build`'s, reverse-applies on `game_build` |
+| `tools/recomp/ER-141_gs_thread.md` | the wait / wake section added |
+| `C:\rs\recomp\work_er231\` | `pre\` (files before ER-231), `a\` / `b\` (patch base and result), `applytest\`, `scripts\` (`er231_stats.h`, `er231_diag.py`, `er231_fps.py`, `replay_all.sh`, `make_patch.sh`, `pause_cal.cpp`), `logs\`, `PAUSED.md` |
+| `C:\rs\recomp\scripts\er231_run.ps1` | run script (`er141_run.ps1` plus `-Variants`, `-Period`) |
+
+### 24.8 Not verified / Unconfirmed / left open
+
+- No new thread-off gameplay run: the gameplay thread-off figures stay ER-141's (23.3; corridor 107 ms, beach 163 ms).
+  The thread-off baseline here is the opening story and the cutscene (run 1d).
+- One run per comparison, one save, one machine. The interleaved A/B removes scene drift but not run-to-run
+  variance. FPS steps by 60/n.
+- The spin and wake values are tuned for this CPU (31 ns per pause). Another CPU's pause length changes the spin's
+  duration (Skylake-era pauses are several times longer, Unconfirmed here); the wake size does not depend on it.
+- Why wake-every-commit made the cutscene's StoreImage wait 9 ms: Unconfirmed (24.4).
+- The ER-136 opening-FMV freeze recurred once with the thread off (run 1b); not traced (ER-136's card).
 - `ps2x_tests` not run.

@@ -57,6 +57,17 @@ not queued (the ring drains and it runs on the calling thread); a backend that d
 The GS thread may fall behind the producer by at most `PS2X_GS_THREAD_LAG` guest VBlanks (default 8): beyond that the
 producer waits. This bounds the presenter's latency only; no result depends on it.
 
+## Waiting and waking (ER-231, Wed 25 Nov 2026)
+
+ER-231 tuned when the GS thread runs, not what it runs (spike doc 24). The worker spins 128 `pause` instructions
+(about 4 us on the i7-14700K) before it sleeps; ER-141 spun 1,024. A sleeping worker is woken only once 16 KiB are
+queued, at a VBlank-tick record, or when any thread waits for it: `waitConsumed` first sets a kick flag and wakes a
+sleeping worker, then spins and blocks as before. ER-141 woke it on every commit, about 4,000 to 8,000 times a
+second in gameplay. Every readback still waits for everything queued before it, so no result can change: the same
+replays and live check mode prove it. Measured by in-run A/B: FPS unchanged in the save room, the cave corridor, the
+beach and the NEWGAME cutscene; process CPU 16-22% lower, GS thread CPU 40-60% lower. The constants are
+`kWorkerSpin` and `kWakeBytes` in `er141_gs_thread.cpp`; there is no switch for them.
+
 ## Switches
 
 | Variable | Values |
@@ -93,7 +104,7 @@ The console prints `[er141] GS thread: <mode>` once at start.
 ## To reproduce
 
 1. Apply patches 1 to 16 in the order of `patches/README.md`, then `er141_gs_thread.patch` with MSYS2 GNU patch
-   (`patch -p1 --binary`; a `diff -u` with CRLF lines, like patches 12 and 14 to 16). SHA-1 c0257c92.... Checked:
+   (`patch -p1 --binary`; a `diff -u` with CRLF lines, like patches 12 and 14 to 16). SHA-1 b333b091... (revised by ER-231; ER-141's own was c0257c92). Checked:
    applies to copies of the after-16 files giving `game_build`'s files byte for byte, and reverse-applies on `game_build`.
 2. Build with `tools/recomp/build_game.bat` (the frontend header is included by `ps2_runtime.h`, so every generated
    file recompiles once) and the replay tool with `tools/recomp/build_gs_replay.bat`. ER-142 captures stay valid (no

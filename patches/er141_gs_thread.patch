@@ -11,8 +11,8 @@ diff -ruN --binary a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
      src/lib/ps2_pad.cpp
 diff -ruN --binary a/ps2xRuntime/include/runtime/gs/er141_gs_thread.h b/ps2xRuntime/include/runtime/gs/er141_gs_thread.h
 --- a/ps2xRuntime/include/runtime/gs/er141_gs_thread.h	1969-12-31 19:00:00.000000000 -0500
-+++ b/ps2xRuntime/include/runtime/gs/er141_gs_thread.h	2026-11-24 15:27:05.972880100 -0500
-@@ -0,0 +1,142 @@
++++ b/ps2xRuntime/include/runtime/gs/er141_gs_thread.h	2026-11-25 13:01:06.514186000 -0500
+@@ -0,0 +1,151 @@
 +// ER-141 local (Ringsmith): the GS raster backend on its own host thread (an MTGS-style command ring, as PCSX2).
 +//
 +// The GS frontend (GS in gs_frontend.cpp) keeps running on the calling thread: GIF tag parsing, register state,
@@ -27,6 +27,10 @@ diff -ruN --binary a/ps2xRuntime/include/runtime/gs/er141_gs_thread.h b/ps2xRunt
 +// The host MXCSR is part of the backend's input (PATH1 drawing runs inside the VU1 interpreter's round-toward-zero,
 +// PATH3 in round-to-nearest): the producer writes a record whenever its MXCSR control bits differ from the last
 +// record's, and the worker loads them before the following commands.
++//
++// ER-231 (Ringsmith): the worker spins briefly (128 pauses) before it sleeps, and a sleeping worker is woken only once
++// 16 KiB are queued, at a VBlank-tick record, or when a thread waits for it; this changes only when it runs, never what
++// it runs or in which order (spike 24).
 +//
 +// PS2X_GS_THREAD: unset or 1 = on (the default), 0 = the original single-thread path, check = on, plus a shadow
 +// backend run synchronously on the calling thread (the original path) and compared with the threaded one at every
@@ -142,6 +146,11 @@ diff -ruN --binary a/ps2xRuntime/include/runtime/gs/er141_gs_thread.h b/ps2xRunt
 +        std::atomic<uint64_t> m_read{0u};
 +        std::atomic<uint64_t> m_wakeAt{UINT64_MAX};
 +        std::atomic<bool> m_workerSleeping{false};
++        // ER-231 local: batched wake. m_kick = a waiter wants the worker to run now; m_wakeUrgent = the producer
++        // woke it for a VBlank-tick record; m_pendingUrgent = the record being written is one (producer only).
++        std::atomic<bool> m_kick{false};
++        std::atomic<bool> m_wakeUrgent{false};
++        bool m_pendingUrgent = false;
 +        std::atomic<bool> m_quit{false};
 +        std::atomic<bool> m_workerAlive{false};
 +
@@ -283,8 +292,8 @@ diff -ruN --binary a/ps2xRuntime/include/runtime/gs/gs_frontend.h b/ps2xRuntime/
  #endif
 diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp
 --- a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp	1969-12-31 19:00:00.000000000 -0500
-+++ b/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp	2026-11-24 15:27:05.972880100 -0500
-@@ -0,0 +1,376 @@
++++ b/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp	2026-11-25 13:00:53.764003800 -0500
+@@ -0,0 +1,416 @@
 +// ER-141 local (Ringsmith): the GS raster backend on its own host thread. See runtime/gs/er141_gs_thread.h.
 +#include "runtime/gs/er141_gs_thread.h"
 +
@@ -320,8 +329,17 @@ diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/sr
 +        // MXCSR bits 0 to 5 are the sticky exception flags (status, not input); 6 to 15 are DAZ, the masks, the
 +        // rounding mode and FTZ.
 +        constexpr uint32_t kMxcsrStatusBits = 0x3Fu;
-+        // Spin this many pause iterations before sleeping (worker) or blocking (waiters).
++        // Waiters (drains, the presenter's latch, lag and space waits) spin this many pause iterations before
++        // blocking: they sit on the caller's critical path, so a short wait should not pay a kernel wake.
 +        constexpr int kSpin = 1024;
++        // ER-231 local: the worker spins this many pause iterations before sleeping (about 4 us at 31 ns per pause on
++        // the i7-14700K). ER-141 spun kSpin (1024, about 32 us) and woke on every commit: 4,000 to 8,000 sleeps a
++        // second in gameplay, most of the GS thread's CPU time spent spinning.
++        constexpr int kWorkerSpin = 128;
++        // ER-231 local: a sleeping worker is woken only once this many bytes are queued, at a VBlank-tick record, or
++        // when any thread waits for it (waitConsumed); 0 would wake it on every commit, as ER-141 did. Chosen by
++        // in-run A/B (spike 24): same FPS, GS thread CPU about -40 to -60%, process CPU about -20%.
++        constexpr uint64_t kWakeBytes = 16u << 10;
 +
 +        inline uint32_t readMxcsrControl()
 +        {
@@ -428,6 +446,9 @@ diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/sr
 +        m_read.store(0u);
 +        m_wakeAt.store(UINT64_MAX);
 +        m_workerSleeping.store(false);
++        m_kick.store(false);
++        m_pendingUrgent = false;
++        m_wakeUrgent.store(false);
 +        m_quit.store(false);
 +        m_workerAlive.store(true);
 +        m_thread = std::thread(&Worker::threadMain, this);
@@ -515,6 +536,7 @@ diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/sr
 +        h->payloadBytes = payloadBytes;
 +        h->reserved = 0u;
 +        m_pendingRecord = record;
++        m_pendingUrgent = (cmd == CmdTick);
 +        return reinterpret_cast<uint8_t *>(h + 1);
 +    }
 +
@@ -525,11 +547,17 @@ diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/sr
 +        m_statBytes += m_pendingRecord;
 +        m_pendingRecord = 0u;
 +        m_published.store(m_write, std::memory_order_seq_cst);
-+        if (m_workerSleeping.load(std::memory_order_seq_cst))
++        // ER-231 local: a sleeping worker is woken once enough is queued, at a VBlank tick, or by a waiter
++        // (waitConsumed); in between it sleeps on. Only when it runs changes, never what it runs or in which order.
++        if (m_workerSleeping.load(std::memory_order_seq_cst) &&
++            (m_pendingUrgent || m_write - m_read.load(std::memory_order_acquire) >= kWakeBytes))
 +        {
 +            std::lock_guard<std::mutex> lock(m_waitMutex);
++            if (m_pendingUrgent)
++                m_wakeUrgent.store(true, std::memory_order_seq_cst);
 +            m_dataCv.notify_one();
 +        }
++        m_pendingUrgent = false;
 +        return m_write;
 +    }
 +
@@ -538,6 +566,15 @@ diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/sr
 +        if (m_read.load(std::memory_order_acquire) >= pos)
 +            return;
 +        const uint64_t t0 = nowNs();
++        // ER-231 local: the worker may be asleep below the wake threshold: ask it to run now. Store the request
++        // first, then look at the sleeping flag (the worker stores the flag, then looks at the request): one of the
++        // two always sees the other.
++        m_kick.store(true, std::memory_order_seq_cst);
++        if (m_workerSleeping.load(std::memory_order_seq_cst))
++        {
++            std::lock_guard<std::mutex> lock(m_waitMutex);
++            m_dataCv.notify_one();
++        }
 +        bool done = false;
 +        for (int i = 0; i < kSpin; ++i)
 +        {
@@ -593,7 +630,7 @@ diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/sr
 +            uint64_t w = m_published.load(std::memory_order_acquire);
 +            if (r == w)
 +            {
-+                for (int i = 0; i < kSpin && r == w; ++i)
++                for (int i = 0; i < kWorkerSpin && r == w; ++i)
 +                {
 +                    cpuPause();
 +                    w = m_published.load(std::memory_order_acquire);
@@ -604,9 +641,21 @@ diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/sr
 +                    {
 +                        std::unique_lock<std::mutex> lock(m_waitMutex);
 +                        m_workerSleeping.store(true, std::memory_order_seq_cst);
-+                        while ((w = m_published.load(std::memory_order_seq_cst)) == r &&
-+                               !m_quit.load(std::memory_order_seq_cst))
++                        // ER-231 local: sleep until enough is queued, a VBlank tick arrived (the producer then
++                        // notifies), a waiter asked (m_kick), or quit. The kick is cleared only when it wakes the
++                        // worker with work queued: the worker then runs until the ring is empty, which covers every
++                        // waiter's position.
++                        for (;;)
++                        {
++                            w = m_published.load(std::memory_order_seq_cst);
++                            if (m_quit.load(std::memory_order_seq_cst))
++                                break;
++                            if (w != r && (w - r >= kWakeBytes || m_kick.load(std::memory_order_seq_cst) ||
++                                           m_wakeUrgent.exchange(false, std::memory_order_seq_cst)))
++                                break;
 +                            m_dataCv.wait(lock);
++                        }
++                        m_kick.store(false, std::memory_order_seq_cst);
 +                        m_workerSleeping.store(false, std::memory_order_relaxed);
 +                    }
 +                    m_statSleeps.fetch_add(1u, std::memory_order_relaxed);
