@@ -1,0 +1,1227 @@
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-25 13:58:31.093583300 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-25 21:59:47.237094600 -0500
+@@ -39,6 +39,19 @@
+     bool PredictClearFramebuffer(const GSContext &context) const override;
+     PresentationFrame PresentFromSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request) override;
+ 
++    // ER-143 local (Ringsmith): the faster rasteriser (same output). PS2X_GS_RASTER: unset or 1 = on, 0 = the
++    // original per-pixel code, check = on, with the ER-141 check-mode shadow backend running the original code.
++    enum class Er143Mode : int
++    {
++        Off = 0,
++        On = 1,
++        Check = 2,
++    };
++    static Er143Mode Er143ModeFromEnv();
++    static const char *Er143ModeName(Er143Mode mode);
++    void Er143SetFastRaster(bool on) { m_er143Fast = on; }
++    bool Er143FastRaster() const { return m_er143Fast; }
++
+ private:
+     static bool ClearFramebufferWrites(const GSContext &context);
+     void ResetUnlocked();
+@@ -85,4 +98,27 @@
+     GSTransferSnapshot m_transferState{};
+     std::vector<uint8_t> m_localToHostBuffer;
+     size_t m_localToHostReadPos = 0;
++
++    // ER-143 local: the faster rasteriser (er143_gs_raster.inl). Not part of the capture state: the decoded CLUT is
++    // rebuilt from m_clut whenever m_er143ClutGeneration or its key changes.
++    struct Er143Raster;
++    bool Er143Draw(const GSPrimitiveBatch &batch);
++    template <uint32_t TexPsm>
++    void Er143DrawTriangle(const GSPrimitiveBatch &batch, const Er143Raster &raster);
++    template <uint32_t TexPsm>
++    void Er143DrawSprite(const GSPrimitiveBatch &batch, const Er143Raster &raster);
++    template <uint32_t TexPsm>
++    uint32_t Er143SamplePoint(const Er143Raster &raster, int sampleU, int sampleV);
++    template <uint32_t TexPsm>
++    uint32_t Er143Sample(const Er143Raster &raster, float s, float t, float q, uint16_t u, uint16_t v);
++    void Er143Pixel(const Er143Raster &raster, int x, int y, uint32_t z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog);
++    const uint32_t *Er143DecodedClut(const GSDrawState &state);
++
++    bool m_er143Fast = true;
++    uint32_t m_er143ClutGeneration = 0u;
++    uint32_t m_er143ClutBuiltGeneration = 0xFFFFFFFFu;
++    uint64_t m_er143ClutBuiltKey = 0u;
++    alignas(64) std::array<uint32_t, 256> m_er143Clut{};
++    std::vector<uint16_t> m_er143ColumnU; // per-sprite scratch: each column's texture coordinate
++    std::vector<float> m_er143ColumnS;
+ };
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h b/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h
+--- a/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h	2026-11-25 14:11:06.373658900 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h	2026-11-25 21:59:47.244137000 -0500
+@@ -38,10 +38,37 @@
+         {
+             std::memcpy(m_bytes.data(), bytes, kPageSize);
+             m_pageBase = pageBase;
++            m_lazy = false;
++        }
++
++        // ER-143 local (Ringsmith): the same cache with the page copy deferred, for the faster rasteriser. After a
++        // miss in ResolveLazy the copy is not made: while no write touches that page, the page in VRAM *is* the copy,
++        // so reads are served from VRAM. Before anything writes that page (the rasteriser checks each write's
++        // address) or uses the cache another way (Resolve, Invalidate, Bytes), Settle makes the copy, from the very
++        // bytes the eager copy would have taken. Resolve / Invalidate / Bytes must only be called when Lazy() is false.
++        bool Lazy() const noexcept { return m_lazy; }
++        const uint8_t* ResolveLazy(const uint8_t* vram, uint32_t byteAddress) noexcept
++        {
++            const uint32_t pageBase = byteAddress & ~(kPageSize - 1u);
++            if (m_pageBase != pageBase)
++            {
++                m_pageBase = pageBase;
++                m_lazy = true;
++            }
++            return m_lazy ? vram + byteAddress : m_bytes.data() + (byteAddress & (kPageSize - 1u));
++        }
++        void Settle(const uint8_t* vram) noexcept
++        {
++            if (m_lazy)
++            {
++                std::memcpy(m_bytes.data(), vram + m_pageBase, kPageSize);
++                m_lazy = false;
++            }
+         }
+ 
+     private:
+         alignas(64) std::array<uint8_t, kPageSize> m_bytes{};
+         uint32_t m_pageBase = UINT32_MAX;
++        bool m_lazy = false; // ER-143 local
+     };
+ }
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h b/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
+--- a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h	2026-11-25 13:58:31.108104600 -0500
++++ b/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h	2026-11-25 21:59:47.237094600 -0500
+@@ -540,6 +540,24 @@
+ 
+ 	void InitLookupTables();
+ 
++	// ER-143 local (Ringsmith): the swizzle table each psm's Read / Write above is given by the Read* / Write* /
++	// ReadTexture functions below, so the CPU rasteriser can inline those very templates with the same tables.
++	template<PixelStorageMode psm>
++	const typename PixelStorageTraits<psm>::PageLookupTableT& PageTable();
++	template<> const PixelStorageTraits<C32>::PageLookupTableT& PageTable<C32>();
++	template<> const PixelStorageTraits<C24>::PageLookupTableT& PageTable<C24>();
++	template<> const PixelStorageTraits<C16>::PageLookupTableT& PageTable<C16>();
++	template<> const PixelStorageTraits<C16S>::PageLookupTableT& PageTable<C16S>();
++	template<> const PixelStorageTraits<P8>::PageLookupTableT& PageTable<P8>();
++	template<> const PixelStorageTraits<P4>::PageLookupTableT& PageTable<P4>();
++	template<> const PixelStorageTraits<P8H>::PageLookupTableT& PageTable<P8H>();
++	template<> const PixelStorageTraits<P4HL>::PageLookupTableT& PageTable<P4HL>();
++	template<> const PixelStorageTraits<P4HH>::PageLookupTableT& PageTable<P4HH>();
++	template<> const PixelStorageTraits<Z32>::PageLookupTableT& PageTable<Z32>();
++	template<> const PixelStorageTraits<Z24>::PageLookupTableT& PageTable<Z24>();
++	template<> const PixelStorageTraits<Z16>::PageLookupTableT& PageTable<Z16>();
++	template<> const PixelStorageTraits<Z16S>::PageLookupTableT& PageTable<Z16S>();
++
+     // Shares swizzle, VRAM wrapping, and lane extraction with the direct reads.
+     u32 ReadTexture(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y);
+ 
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/er143_gs_raster.inl b/ps2xRuntime/src/lib/gs/er143_gs_raster.inl
+--- a/ps2xRuntime/src/lib/gs/er143_gs_raster.inl	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/er143_gs_raster.inl	2026-11-25 21:59:47.244137000 -0500
+@@ -0,0 +1,947 @@
++// ER-143 local (Ringsmith): a faster CPU rasteriser with the same output as GSCpuBackend::DrawTriangle, DrawSprite,
++// WritePixel and SampleTexture (included at the end of gs_cpu_backend.cpp, so it shares that file's helpers).
++//
++// What changes is only how much work each pixel repeats, never what it computes:
++// - The draw state is decoded once per primitive (Er143Raster): frame / Z / texture bases, widths, swizzle tables,
++//   blend selects, wrap modes, scissor. The per-pixel tests (scissor, alpha test, destination alpha, depth, blend,
++//   FBA, FBMSK) are the very expressions of WritePixel, in the same order, on the same values.
++// - Local memory is addressed with the same GSMem::PixelStorageTraits<psm>::Address and swizzle tables as
++//   GSMem::ReadCT32 / WriteCT32 / ReadTexture etc., inlined instead of called through the psm function tables: frame
++//   and Z reads call PixelStorageTraits<psm>::Read itself; frame and Z writes (er143WritePixel) and texel reads
++//   (er143ReadTexel) are the bodies of PixelStorageTraits<psm>::Write / Read with one addition each, below.
++// - Texel reads still go through the texture page cache, in the same order (c00, c10, c01, c11), so its misses and
++//   stale pages are exactly as before. The 8 KiB page copy at a miss is deferred (TexturePageCache::ResolveLazy) until
++//   a write touches that page (er143WritePixel checks each write's address first) or another path uses the cache
++//   (Settle in Initialize, ResetUnlocked, TextureFlush, ReadTextureVramUnlocked, WriteVramUnlocked; SaveCaptureState
++//   stores the page from local memory while the copy is deferred), so the copy holds the bytes the eager copy would
++//   have taken; most pages are never copied.
++// - Indexed textures read a decoded CLUT: the 256 results of LookupCLUT for the primitive's CPSM / CSM / CSA / PSM /
++//   TEXA, rebuilt whenever m_clut may have changed (LoadClut, reset, capture load) or the key changes.
++// - Bilinear filtering does lerpChannel's float operations for the four channels at once in one SSE register (the same
++//   IEEE single-precision subtract / multiply / add per lane, under the same MXCSR) and ER-104's exact inline
++//   rounding (equal to clampU8(lroundf(v)) for every float, spike 17.3).
++// - Triangle edge functions keep their per-pixel expressions; only the factors that do not depend on x are computed
++//   once per row. Sprite texture coordinates are computed once per column (U) and once per row (V) with DrawSprite's
++//   expressions. The same operations on the same operands give the same floats under /fp:precise.
++// Primitives it does not cover (lines, points, other frame / Z / texture formats) take the original code.
++
++#include <emmintrin.h>
++
++#if defined(_MSC_VER)
++#define ER143_INLINE __forceinline
++#else
++#define ER143_INLINE inline __attribute__((always_inline))
++#endif
++
++GSCpuBackend::Er143Mode GSCpuBackend::Er143ModeFromEnv()
++{
++    static const Er143Mode mode = []
++    {
++        const char *v = std::getenv("PS2X_GS_RASTER");
++        if (v == nullptr || v[0] == '\0')
++            return Er143Mode::On;
++        if (std::strcmp(v, "0") == 0)
++            return Er143Mode::Off;
++        if (std::strcmp(v, "check") == 0)
++            return Er143Mode::Check;
++        return Er143Mode::On;
++    }();
++    return mode;
++}
++
++const char *GSCpuBackend::Er143ModeName(Er143Mode mode)
++{
++    switch (mode)
++    {
++    case Er143Mode::Off:
++        return "off (original rasteriser)";
++    case Er143Mode::Check:
++        return "check (fast rasteriser, compared with the original in the ER-141 shadow backend)";
++    default:
++        return "on";
++    }
++}
++
++namespace
++{
++    using Er143C32Table = GSMem::PixelStorageTraits<GSMem::C32>::PageLookupTableT;
++    using Er143C16Table = GSMem::PixelStorageTraits<GSMem::C16>::PageLookupTableT;
++    using Er143C16STable = GSMem::PixelStorageTraits<GSMem::C16S>::PageLookupTableT;
++    using Er143Z32Table = GSMem::PixelStorageTraits<GSMem::Z32>::PageLookupTableT;
++    using Er143Z16Table = GSMem::PixelStorageTraits<GSMem::Z16>::PageLookupTableT;
++    using Er143Z16STable = GSMem::PixelStorageTraits<GSMem::Z16S>::PageLookupTableT;
++
++    constexpr uint32_t kEr143NoTexture = 0xFFu;
++
++    const void *er143PageTable(uint32_t psm)
++    {
++        using namespace GSMem;
++        switch (psm)
++        {
++        case GS_PSM_CT32:
++            return &PageTable<C32>();
++        case GS_PSM_CT24:
++            return &PageTable<C24>();
++        case GS_PSM_CT16:
++            return &PageTable<C16>();
++        case GS_PSM_CT16S:
++            return &PageTable<C16S>();
++        case GS_PSM_T8:
++            return &PageTable<P8>();
++        case GS_PSM_T4:
++            return &PageTable<P4>();
++        case GS_PSM_T8H:
++            return &PageTable<P8H>();
++        case GS_PSM_T4HL:
++            return &PageTable<P4HL>();
++        case GS_PSM_T4HH:
++            return &PageTable<P4HH>();
++        case GS_PSM_Z32:
++            return &PageTable<Z32>();
++        case GS_PSM_Z24:
++            return &PageTable<Z24>();
++        case GS_PSM_Z16:
++            return &PageTable<Z16>();
++        case GS_PSM_Z16S:
++            return &PageTable<Z16S>();
++        default:
++            return nullptr;
++        }
++    }
++
++    // PixelStorageTraits<psm>::Write (its body), first telling the texture page cache which byte it writes, so a deferred
++    // page copy is made before the page changes.
++    template <GSMem::PixelStorageMode P>
++    ER143_INLINE void er143WritePixel(const typename GSMem::PixelStorageTraits<P>::PageLookupTableT &table, u8 *data, u32 block,
++                                      u32 bw, u32 x, u32 y, typename GSMem::PixelStorageTraits<P>::PackedT value,
++                                      GSMem::TexturePageCache &cache)
++    {
++        using namespace GSMem;
++        using Traits = PixelStorageTraits<P>;
++        using PackedT = typename Traits::PackedT;
++        const u32 pixel_addr = Traits::Address(table, block, bw, x, y);
++        const u32 bits = pixel_addr * UnpackedBitWidth(P) + Traits::BitOffset();
++        const u32 byte_addr = (bits / 8) & (MEMORY_SIZE - sizeof(PackedT));
++        const u32 shift = bits % 8;
++
++        if (cache.Lazy() && (byte_addr & ~(TexturePageCache::kPageSize - 1u)) == cache.PageBase())
++            cache.Settle(data);
++
++        u8 *ptr = &data[byte_addr];
++
++        PackedT old;
++        std::memcpy(&old, ptr, sizeof(PackedT));
++
++        switch (P)
++        {
++        case C32:
++        case Z32:
++        case C16:
++        case C16S:
++        case Z16:
++        case Z16S:
++        case P8:
++        case P8H:
++            std::memcpy(ptr, &value, sizeof(PackedT));
++            break;
++        case C24:
++        case Z24:
++            // RMW
++            value = (old & 0xFF000000) | (value & 0x00FFFFFF);
++            std::memcpy(ptr, &value, sizeof(PackedT));
++            break;
++        case P4:
++        case P4HL:
++        case P4HH:
++            // RMW
++            value = (old & ~(0x0F << shift)) | ((value & 0x0F) << shift);
++            std::memcpy(ptr, &value, sizeof(PackedT));
++            break;
++        default:
++            break;
++        }
++    }
++
++    // PixelStorageTraits<psm>::Read with the texture page cache, the page copy deferred (TexturePageCache::ResolveLazy);
++    // the body is Read's.
++    template <GSMem::PixelStorageMode P>
++    ER143_INLINE auto er143ReadTexel(const typename GSMem::PixelStorageTraits<P>::PageLookupTableT &table, const u8 *data, u32 block,
++                               u32 bw, u32 x, u32 y, GSMem::TexturePageCache &cache) -> typename GSMem::PixelStorageTraits<P>::PackedT
++    {
++        using namespace GSMem;
++        using Traits = PixelStorageTraits<P>;
++        using PackedT = typename Traits::PackedT;
++        const u32 pixel_addr = Traits::Address(table, block, bw, x, y);
++        const u32 bits = pixel_addr * UnpackedBitWidth(P) + Traits::BitOffset();
++        const u32 byte_addr = (bits / 8) & (MEMORY_SIZE - sizeof(PackedT));
++        const u32 shift = bits % 8;
++
++        const u8 *source = cache.ResolveLazy(data, byte_addr);
++        PackedT v;
++        std::memcpy(&v, source, sizeof(PackedT));
++
++        switch (P)
++        {
++        case C32:
++        case Z32:
++        case C16:
++        case C16S:
++        case Z16:
++        case Z16S:
++        case P8:
++        case P8H:
++            return v;
++        case C24:
++        case Z24:
++            return v & 0x00FFFFFF;
++        case P4:
++        case P4HL:
++        case P4HH:
++            return (v >> shift) & 0x0F;
++        default:
++            break;
++        }
++
++        return static_cast<PackedT>(0xFFFF00FFu);
++    }
++
++    // lerpChannel for the four channels at once, with ER-104's inline rounding: per lane the same float operations in
++    // the same order (c00 + (c10 - c00) * fx, c01 + (c11 - c01) * fx, top + (bottom - top) * fy), then
++    // truncated + (value - truncated >= 0.5), clamped to 0..255 (packs: signed saturation to 16 bits, then unsigned
++    // saturation to 8, which is clampU8 for every int).
++    ER143_INLINE uint32_t er143Lerp4(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, float fx, float fy)
++    {
++        const __m128i zero = _mm_setzero_si128();
++        auto toFloats = [&](uint32_t c) -> __m128
++        {
++            const __m128i b = _mm_cvtsi32_si128(static_cast<int>(c));
++            return _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(b, zero), zero));
++        };
++        const __m128 f00 = toFloats(c00);
++        const __m128 f10 = toFloats(c10);
++        const __m128 f01 = toFloats(c01);
++        const __m128 f11 = toFloats(c11);
++        const __m128 vfx = _mm_set1_ps(fx);
++        const __m128 vfy = _mm_set1_ps(fy);
++        const __m128 top = _mm_add_ps(f00, _mm_mul_ps(_mm_sub_ps(f10, f00), vfx));
++        const __m128 bottom = _mm_add_ps(f01, _mm_mul_ps(_mm_sub_ps(f11, f01), vfx));
++        const __m128 value = _mm_add_ps(top, _mm_mul_ps(_mm_sub_ps(bottom, top), vfy));
++        const __m128i truncated = _mm_cvttps_epi32(value);
++        const __m128 fraction = _mm_sub_ps(value, _mm_cvtepi32_ps(truncated));
++        const __m128i up = _mm_and_si128(_mm_castps_si128(_mm_cmpge_ps(fraction, _mm_set1_ps(0.5f))), _mm_set1_epi32(1));
++        const __m128i rounded = _mm_add_epi32(truncated, up);
++        const __m128i words = _mm_packs_epi32(rounded, rounded);
++        return static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(words, words)));
++    }
++}
++
++struct GSCpuBackend::Er143Raster
++{
++    const GSDrawState *state = nullptr;
++    int scX0 = 0, scX1 = 0, scY0 = 0, scY1 = 0;
++
++    uint32_t fbp = 0u, fbw = 1u, fpsm = 0u, zbp = 0u, zpsm = 0u;
++    uint32_t fbmsk = 0u;
++    uint64_t test = 0u;
++    bool zmask = false;
++    bool depthTestEnabled = false;
++    uint32_t ztestMethod = 1u;
++    bool destinationAlphaTestNeedsRead = false;
++    bool frame16 = false;
++    bool abe = false, pabe = false;
++    uint8_t asel = 0u, bsel = 0u, csel = 0u, dsel = 0u, fix = 0u;
++    bool fbaBit = false;
++    bool fge = false;
++    uint8_t fogR = 0u, fogG = 0u, fogB = 0u;
++    const void *frameTable = nullptr;
++    const void *zTable = nullptr;
++
++    const GSTex0Reg *tex = nullptr;
++    GSTexaReg texa{};
++    int texW = 1, texH = 1;
++    uint8_t wrapU = 0u, wrapV = 0u;
++    uint16_t minU = 0u, maxU = 0u, minV = 0u, maxV = 0u;
++    uint32_t tbp0 = 0u, tbw = 0u;
++    const void *texTable = nullptr;
++    const uint32_t *clut = nullptr;
++    bool fst = false;
++    bool linear = false;
++};
++
++const uint32_t *GSCpuBackend::Er143DecodedClut(const GSDrawState &state)
++{
++    const GSTex0Reg &tex = state.context.tex0;
++    const uint64_t key = static_cast<uint64_t>(tex.cpsm) | (static_cast<uint64_t>(tex.csm) << 8) |
++                         (static_cast<uint64_t>(tex.csa) << 16) | (static_cast<uint64_t>(tex.psm) << 24) |
++                         (static_cast<uint64_t>(state.texa.ta0) << 32) |
++                         (static_cast<uint64_t>(state.texa.aem ? 1u : 0u) << 40) |
++                         (static_cast<uint64_t>(state.texa.ta1) << 48);
++    if (m_er143ClutBuiltGeneration != m_er143ClutGeneration || m_er143ClutBuiltKey != key)
++    {
++        for (uint32_t i = 0; i < 256u; ++i)
++            m_er143Clut[i] = LookupCLUT(state, static_cast<uint8_t>(i), tex.cpsm, tex.csm, tex.csa, tex.psm);
++        m_er143ClutBuiltGeneration = m_er143ClutGeneration;
++        m_er143ClutBuiltKey = key;
++    }
++    return m_er143Clut.data();
++}
++
++// WritePixel, with the primitive's state decoded beforehand and local memory accessed inline.
++ER143_INLINE void GSCpuBackend::Er143Pixel(const Er143Raster &R, int x, int y, uint32_t z, uint8_t r, uint8_t g, uint8_t b,
++                                     uint8_t a, uint8_t fog)
++{
++    using namespace GSMem;
++    if (x < R.scX0 || x > R.scX1 || y < R.scY0 || y > R.scY1)
++        return;
++
++    if (R.fge)
++    {
++        const uint32_t inverseFog = 255u - fog;
++        auto applyFog = [&](uint8_t input, uint8_t fogColor) -> uint8_t
++        {
++            return static_cast<uint8_t>(((static_cast<uint32_t>(fog) * input) >> 8) + ((inverseFog * fogColor) >> 8));
++        };
++
++        r = applyFog(r, R.fogR);
++        g = applyFog(g, R.fogG);
++        b = applyFog(b, R.fogB);
++    }
++
++    const uint32_t fpsm = R.fpsm;
++    const PixelWriteMask writeMask = classifyAlphaTest(R.test, a, static_cast<uint8_t>(fpsm));
++    if (!writeMask.writesAnything())
++        return;
++
++    const bool depthWrite = writeMask.writeDepth && R.depthTestEnabled && !R.zmask;
++    if (!writeMask.writesFramebuffer() && !depthWrite)
++        return;
++    const bool preserveDestinationAlpha = writeMask.writeRgb && !writeMask.writeAlpha && fpsm == GS_PSM_CT32;
++    const bool frmw = R.destinationAlphaTestNeedsRead ||
++                      (writeMask.writesFramebuffer() && ((R.fbmsk != 0) || R.abe || preserveDestinationAlpha));
++
++    const u32 ux = static_cast<u32>(x);
++    const u32 uy = static_cast<u32>(y);
++    u32 rawFramebufferPixel = 0;
++    u32 fbrgba = 0;
++    if (frmw)
++    {
++        switch (fpsm)
++        {
++        case GS_PSM_CT32:
++            rawFramebufferPixel = PixelStorageTraits<C32>::Read(*static_cast<const Er143C32Table *>(R.frameTable), m_vram, R.fbp, R.fbw, ux, uy);
++            break;
++        case GS_PSM_CT24:
++            rawFramebufferPixel = PixelStorageTraits<C24>::Read(*static_cast<const Er143C32Table *>(R.frameTable), m_vram, R.fbp, R.fbw, ux, uy);
++            break;
++        case GS_PSM_CT16:
++            rawFramebufferPixel = PixelStorageTraits<C16>::Read(*static_cast<const Er143C16Table *>(R.frameTable), m_vram, R.fbp, R.fbw, ux, uy);
++            break;
++        default: // GS_PSM_CT16S (Er143Draw admits no other frame format)
++            rawFramebufferPixel = PixelStorageTraits<C16S>::Read(*static_cast<const Er143C16STable *>(R.frameTable), m_vram, R.fbp, R.fbw, ux, uy);
++            break;
++        }
++        fbrgba = rawFramebufferPixel;
++
++        if (R.frame16)
++        {
++            fbrgba = Rgba5551ToRgba8888(fbrgba);
++        }
++        else if (fpsm == GS_PSM_CT24)
++        {
++            fbrgba |= 0x80000000u;
++        }
++    }
++
++    if (!passesDestinationAlphaTest(R.test, static_cast<uint8_t>(fpsm), rawFramebufferPixel))
++        return;
++
++    auto readZ = [&]() -> uint32_t
++    {
++        switch (R.zpsm)
++        {
++        case GS_PSM_Z32:
++            return PixelStorageTraits<Z32>::Read(*static_cast<const Er143Z32Table *>(R.zTable), m_vram, R.zbp, R.fbw, ux, uy);
++        case GS_PSM_Z24:
++            return PixelStorageTraits<Z24>::Read(*static_cast<const Er143Z32Table *>(R.zTable), m_vram, R.zbp, R.fbw, ux, uy);
++        case GS_PSM_Z16:
++            return PixelStorageTraits<Z16>::Read(*static_cast<const Er143Z16Table *>(R.zTable), m_vram, R.zbp, R.fbw, ux, uy);
++        default: // GS_PSM_Z16S
++            return PixelStorageTraits<Z16S>::Read(*static_cast<const Er143Z16STable *>(R.zTable), m_vram, R.zbp, R.fbw, ux, uy);
++        }
++    };
++
++    bool zpass = false;
++    uint32_t storedZ = 0u;
++    switch (R.ztestMethod)
++    {
++    case 0:
++        zpass = false;
++        break;
++    case 1:
++        zpass = true;
++        break;
++    case 2:
++        storedZ = readZ();
++        zpass = z >= storedZ;
++        break;
++    case 3:
++        storedZ = readZ();
++        zpass = z > storedZ;
++        break;
++    }
++
++    if (!zpass)
++        return;
++
++    if (writeMask.writesFramebuffer())
++    {
++        const u8 srcR = r;
++        const u8 srcG = g;
++        const u8 srcB = b;
++
++        if (R.abe)
++        {
++            uint8_t dr = fbrgba & 0xFF;
++            uint8_t dg = (fbrgba >> 8) & 0xFF;
++            uint8_t db = (fbrgba >> 16) & 0xFF;
++            uint8_t da = (fbrgba >> 24) & 0xFF;
++
++            if (!(R.pabe && (a & 0x80u) == 0u))
++            {
++                const uint8_t asel = R.asel;
++                const uint8_t bsel = R.bsel;
++                const uint8_t csel = R.csel;
++                const uint8_t dsel = R.dsel;
++                const uint8_t fix = R.fix;
++
++                auto pickRGB = [&](uint8_t sel, int cs, int cd) -> int
++                {
++                    if (sel == 0)
++                        return cs;
++                    if (sel == 1)
++                        return cd;
++                    return 0;
++                };
++                int cAlpha = (csel == 0) ? a : (csel == 1) ? da
++                                                           : fix;
++
++                r = clampU8(((pickRGB(asel, r, dr) - pickRGB(bsel, r, dr)) * cAlpha >> 7) + pickRGB(dsel, r, dr));
++                g = clampU8(((pickRGB(asel, g, dg) - pickRGB(bsel, g, dg)) * cAlpha >> 7) + pickRGB(dsel, g, dg));
++                b = clampU8(((pickRGB(asel, b, db) - pickRGB(bsel, b, db)) * cAlpha >> 7) + pickRGB(dsel, b, db));
++            }
++            else
++            {
++                r = srcR;
++                g = srcG;
++                b = srcB;
++            }
++        }
++
++        if (writeMask.writeAlpha && R.fbaBit)
++        {
++            a = static_cast<uint8_t>(a | 0x80u);
++        }
++
++        u32 pixel = pack32(r, g, b, a);
++
++        if (R.fbmsk != 0)
++        {
++            pixel = (pixel & ~R.fbmsk) | (fbrgba & R.fbmsk);
++        }
++
++        if (preserveDestinationAlpha)
++        {
++            pixel = (pixel & 0x00FFFFFFu) | (fbrgba & 0xFF000000u);
++        }
++
++        if (R.frame16)
++        {
++            pixel = Rgba8888ToRgba5551(pixel);
++        }
++
++        switch (fpsm)
++        {
++        case GS_PSM_CT32:
++            er143WritePixel<C32>(*static_cast<const Er143C32Table *>(R.frameTable), m_vram, R.fbp, R.fbw, ux, uy, pixel, m_texturePageCache);
++            break;
++        case GS_PSM_CT24:
++            er143WritePixel<C24>(*static_cast<const Er143C32Table *>(R.frameTable), m_vram, R.fbp, R.fbw, ux, uy, pixel, m_texturePageCache);
++            break;
++        case GS_PSM_CT16:
++            er143WritePixel<C16>(*static_cast<const Er143C16Table *>(R.frameTable), m_vram, R.fbp, R.fbw, ux, uy, static_cast<u16>(pixel), m_texturePageCache);
++            break;
++        default: // GS_PSM_CT16S
++            er143WritePixel<C16S>(*static_cast<const Er143C16STable *>(R.frameTable), m_vram, R.fbp, R.fbw, ux, uy, static_cast<u16>(pixel), m_texturePageCache);
++            break;
++        }
++    }
++
++    if (depthWrite)
++    {
++        switch (R.zpsm)
++        {
++        case GS_PSM_Z32:
++            er143WritePixel<Z32>(*static_cast<const Er143Z32Table *>(R.zTable), m_vram, R.zbp, R.fbw, ux, uy, z, m_texturePageCache);
++            break;
++        case GS_PSM_Z24:
++            er143WritePixel<Z24>(*static_cast<const Er143Z32Table *>(R.zTable), m_vram, R.zbp, R.fbw, ux, uy, z, m_texturePageCache);
++            break;
++        case GS_PSM_Z16:
++            er143WritePixel<Z16>(*static_cast<const Er143Z16Table *>(R.zTable), m_vram, R.zbp, R.fbw, ux, uy, static_cast<u16>(z), m_texturePageCache);
++            break;
++        default: // GS_PSM_Z16S
++            er143WritePixel<Z16S>(*static_cast<const Er143Z16STable *>(R.zTable), m_vram, R.zbp, R.fbw, ux, uy, static_cast<u16>(z), m_texturePageCache);
++            break;
++        }
++    }
++}
++
++// SampleTexture's samplePoint for one texture format: wrap, read through the texture page cache, convert.
++template <uint32_t TexPsm>
++ER143_INLINE uint32_t GSCpuBackend::Er143SamplePoint(const Er143Raster &R, int sampleU, int sampleV)
++{
++    sampleU = wrapTextureCoordinate(sampleU, R.texW, R.wrapU, R.minU, R.maxU);
++    sampleV = wrapTextureCoordinate(sampleV, R.texH, R.wrapV, R.minV, R.maxV);
++
++    constexpr GSMem::PixelStorageMode P = static_cast<GSMem::PixelStorageMode>(TexPsm);
++    using Traits = GSMem::PixelStorageTraits<P>;
++    const u32 out = er143ReadTexel<P>(*static_cast<const typename Traits::PageLookupTableT *>(R.texTable), m_vram, R.tbp0,
++                                      R.tbw, static_cast<u32>(sampleU), static_cast<u32>(sampleV), m_texturePageCache);
++
++    if constexpr (TexPsm == GS_PSM_CT32 || TexPsm == GS_PSM_CT24)
++        return applyTexa(R.texa, static_cast<uint8_t>(TexPsm), out);
++    else if constexpr (TexPsm == GS_PSM_CT16 || TexPsm == GS_PSM_CT16S)
++        return applyTexa(R.texa, static_cast<uint8_t>(TexPsm), Rgba5551ToRgba8888(static_cast<u16>(out)));
++    else
++        return R.clut[static_cast<u8>(out)];
++}
++
++// SampleTexture for one texture format.
++template <uint32_t TexPsm>
++ER143_INLINE uint32_t GSCpuBackend::Er143Sample(const Er143Raster &R, float s, float t, float q, uint16_t u, uint16_t v)
++{
++    float texUf, texVf;
++    if (R.fst)
++    {
++        texUf = static_cast<float>(u) / 16.0f;
++        texVf = static_cast<float>(v) / 16.0f;
++    }
++    else
++    {
++        const float invQ = 1.0f / fabsQ(q);
++        texUf = s * invQ * static_cast<float>(R.texW);
++        texVf = t * invQ * static_cast<float>(R.texH);
++    }
++
++    if (!R.linear)
++        return Er143SamplePoint<TexPsm>(R, static_cast<int>(texUf), static_cast<int>(texVf));
++
++    const float sampleU = texUf - 0.5f;
++    const float sampleV = texVf - 0.5f;
++    const int u0 = static_cast<int>(std::floor(sampleU));
++    const int v0 = static_cast<int>(std::floor(sampleV));
++    const int u1 = u0 + 1;
++    const int v1 = v0 + 1;
++    const float fx = sampleU - static_cast<float>(u0);
++    const float fy = sampleV - static_cast<float>(v0);
++
++    const uint32_t c00 = Er143SamplePoint<TexPsm>(R, u0, v0);
++    const uint32_t c10 = Er143SamplePoint<TexPsm>(R, u1, v0);
++    const uint32_t c01 = Er143SamplePoint<TexPsm>(R, u0, v1);
++    const uint32_t c11 = Er143SamplePoint<TexPsm>(R, u1, v1);
++    return er143Lerp4(c00, c10, c01, c11, fx, fy);
++}
++
++// DrawTriangle with the decoded state.
++template <uint32_t TexPsm>
++void GSCpuBackend::Er143DrawTriangle(const GSPrimitiveBatch &batch, const Er143Raster &R)
++{
++    const GSDrawState &state = batch.state;
++    const GSVertex &v0 = batch.vertices[0];
++    const GSVertex &v1 = batch.vertices[1];
++    const GSVertex &v2 = batch.vertices[2];
++    const auto &ctx = state.context;
++
++    int ofx = ctx.xyoffset.ofx >> 4;
++    int ofy = ctx.xyoffset.ofy >> 4;
++
++    float fx0 = v0.x - static_cast<float>(ofx);
++    float fy0 = v0.y - static_cast<float>(ofy);
++    float fx1 = v1.x - static_cast<float>(ofx);
++    float fy1 = v1.y - static_cast<float>(ofy);
++    float fx2 = v2.x - static_cast<float>(ofx);
++    float fy2 = v2.y - static_cast<float>(ofy);
++
++    int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
++    int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
++    int minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2})));
++    int maxY = static_cast<int>(std::ceil(std::max({fy0, fy1, fy2})));
++
++    minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
++    maxX = clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
++    minY = clampInt(minY, ctx.scissor.y0, ctx.scissor.y1);
++    maxY = clampInt(maxY, ctx.scissor.y0, ctx.scissor.y1);
++
++    float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
++    if (std::fabs(denom) < 0.001f)
++        return;
++
++    const float winding = (denom < 0.0f) ? -1.0f : 1.0f;
++    const float invAbsDenom = 1.0f / std::fabs(denom);
++    constexpr float kEdgeEpsilon = 1.0e-4f;
++
++    // The edge-function factors of DrawTriangle's w0 / w1 that do not depend on x (or on the pixel at all).
++    const float e0x = fy1 - fy2;
++    const float e0y = fx2 - fx1;
++    const float e1x = fy2 - fy0;
++    const float e1y = fx0 - fx2;
++    const bool iip = state.prim.iip;
++    const bool fst = state.prim.fst;
++
++    for (int y = minY; y <= maxY; ++y)
++    {
++        float py = static_cast<float>(y) + 0.5f;
++        const float dy = py - fy2;
++        const float row0 = e0y * dy;
++        const float row1 = e1y * dy;
++
++        for (int x = minX; x <= maxX; ++x)
++        {
++            float px = static_cast<float>(x) + 0.5f;
++            const float dx = px - fx2;
++
++            float w0 = ((e0x * dx + row0) * winding) * invAbsDenom;
++            float w1 = ((e1x * dx + row1) * winding) * invAbsDenom;
++            float w2 = 1.0f - w0 - w1;
++
++            if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
++                continue;
++
++            double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
++
++            uint8_t r, g, b, a;
++            if (iip)
++            {
++                r = clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
++                g = clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
++                b = clampU8(static_cast<int>(v0.b * w0 + v1.b * w1 + v2.b * w2));
++                a = clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2));
++            }
++            else
++            {
++                r = v2.r;
++                g = v2.g;
++                b = v2.b;
++                a = v2.a;
++            }
++
++            if constexpr (TexPsm != kEr143NoTexture)
++            {
++                float is, it, iq;
++                uint16_t iu, iv;
++                if (fst)
++                {
++                    iu = static_cast<uint16_t>(v0.u * w0 + v1.u * w1 + v2.u * w2);
++                    iv = static_cast<uint16_t>(v0.v * w0 + v1.v * w1 + v2.v * w2);
++                    is = 0.0f;
++                    it = 0.0f;
++                    iq = 1.0f;
++                }
++                else
++                {
++                    is = v0.s * w0 + v1.s * w1 + v2.s * w2;
++                    it = v0.t * w0 + v1.t * w1 + v2.t * w2;
++                    iq = v0.q * w0 + v1.q * w1 + v2.q * w2;
++                    iu = 0;
++                    iv = 0;
++                }
++
++                uint32_t texel = Er143Sample<TexPsm>(R, is, it, iq, iu, iv);
++
++                uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
++                uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
++                uint8_t tb = static_cast<uint8_t>((texel >> 16) & 0xFF);
++                uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
++
++                const TextureCombineResult color = combineTexture(*R.tex, r, g, b, a, tr, tg, tb, ta);
++
++                r = color.r;
++                g = color.g;
++                b = color.b;
++                a = color.a;
++            }
++
++            const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
++            Er143Pixel(R, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
++        }
++    }
++}
++
++// DrawSprite with the decoded state.
++template <uint32_t TexPsm>
++void GSCpuBackend::Er143DrawSprite(const GSPrimitiveBatch &batch, const Er143Raster &R)
++{
++    const GSDrawState &state = batch.state;
++    const GSVertex &v0 = batch.vertices[0];
++    const GSVertex &v1 = batch.vertices[1];
++    const auto &ctx = state.context;
++
++    int ofx = ctx.xyoffset.ofx >> 4;
++    int ofy = ctx.xyoffset.ofy >> 4;
++
++    int x0 = static_cast<int>(v0.x) - ofx;
++    int y0 = static_cast<int>(v0.y) - ofy;
++    int x1 = static_cast<int>(v1.x) - ofx;
++    int y1 = static_cast<int>(v1.y) - ofy;
++    u32 z1 = static_cast<u32>(v1.z);
++
++    const bool er200FlipU = x0 > x1;
++    const bool er200FlipV = y0 > y1;
++    if (x0 > x1)
++        std::swap(x0, x1);
++    if (y0 > y1)
++        std::swap(y0, y1);
++
++    const int unclippedX0 = x0;
++    const int unclippedY0 = y0;
++    const int spanX = std::max(1, x1 - x0);
++    const int spanY = std::max(1, y1 - y0);
++    const int unclippedX1 = unclippedX0 + spanX - 1;
++    const int unclippedY1 = unclippedY0 + spanY - 1;
++
++    if (unclippedX1 < ctx.scissor.x0 || unclippedX0 > ctx.scissor.x1 ||
++        unclippedY1 < ctx.scissor.y0 || unclippedY0 > ctx.scissor.y1)
++        return;
++
++    const int drawX0 = clampInt(unclippedX0, ctx.scissor.x0, ctx.scissor.x1);
++    const int drawY0 = clampInt(unclippedY0, ctx.scissor.y0, ctx.scissor.y1);
++    const int drawX1 = clampInt(unclippedX1, ctx.scissor.x0, ctx.scissor.x1);
++    const int drawY1 = clampInt(unclippedY1, ctx.scissor.y0, ctx.scissor.y1);
++
++    uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
++
++    if constexpr (TexPsm != kEr143NoTexture)
++    {
++        const auto &tex = ctx.tex0;
++        const int texW = state.textureWidth;
++        const int texH = state.textureHeight;
++
++        float u0f, v0f, u1f, v1f;
++        if (state.prim.fst)
++        {
++            u0f = static_cast<float>(v0.u >> 4);
++            v0f = static_cast<float>(v0.v >> 4);
++            u1f = static_cast<float>(v1.u >> 4);
++            v1f = static_cast<float>(v1.v >> 4);
++        }
++        else
++        {
++            const float q0 = fabsQ(v0.q);
++            const float q1 = fabsQ(v1.q);
++            u0f = (v0.s / q0) * static_cast<float>(texW);
++            v0f = (v0.t / q0) * static_cast<float>(texH);
++            u1f = (v1.s / q1) * static_cast<float>(texW);
++            v1f = (v1.t / q1) * static_cast<float>(texH);
++        }
++        if (er200FlipU && er200SpriteFlipEnabled())
++            std::swap(u0f, u1f);
++        if (er200FlipV && er200SpriteFlipEnabled())
++            std::swap(v0f, v1f);
++
++        float spriteW = static_cast<float>(spanX);
++        float spriteH = static_cast<float>(spanY);
++        if (spriteW < 1.0f)
++            spriteW = 1.0f;
++        if (spriteH < 1.0f)
++            spriteH = 1.0f;
++
++        const bool fst = state.prim.fst;
++
++        // DrawSprite's per-pixel texture coordinates depend on x alone (U) or on y alone (V): the U of each column is
++        // computed once, with the same expressions.
++        const size_t columns = static_cast<size_t>(drawX1 - drawX0 + 1);
++        if (fst)
++            m_er143ColumnU.resize(columns);
++        else
++            m_er143ColumnS.resize(columns);
++        for (int x = drawX0; x <= drawX1; ++x)
++        {
++            float tx = (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
++            float texUf = u0f + (u1f - u0f) * tx;
++            if (fst)
++            {
++                const int fixedU = static_cast<int>((texUf * 16.0f) + 0.5f);
++                m_er143ColumnU[static_cast<size_t>(x - drawX0)] = static_cast<uint16_t>(clampInt(fixedU, 0, 0xFFFF));
++            }
++            else
++            {
++                m_er143ColumnS[static_cast<size_t>(x - drawX0)] = texUf / static_cast<float>(texW);
++            }
++        }
++
++        for (int y = drawY0; y <= drawY1; ++y)
++        {
++            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
++            float texVf = v0f + (v1f - v0f) * ty;
++            uint16_t sampleV = 0u;
++            float rowT = 0.0f;
++            if (fst)
++            {
++                const int fixedV = static_cast<int>((texVf * 16.0f) + 0.5f);
++                sampleV = static_cast<uint16_t>(clampInt(fixedV, 0, 0xFFFF));
++            }
++            else
++            {
++                rowT = texVf / static_cast<float>(texH);
++            }
++
++            for (int x = drawX0; x <= drawX1; ++x)
++            {
++                uint32_t texel = 0xFFFF00FFu;
++                if (fst)
++                    texel = Er143Sample<TexPsm>(R, 0.0f, 0.0f, 1.0f, m_er143ColumnU[static_cast<size_t>(x - drawX0)], sampleV);
++                else
++                    texel = Er143Sample<TexPsm>(R, m_er143ColumnS[static_cast<size_t>(x - drawX0)], rowT, 1.0f, 0u, 0u);
++
++                uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
++                uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
++                uint8_t tb = static_cast<uint8_t>((texel >> 16) & 0xFF);
++                uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
++
++                const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
++                Er143Pixel(R, x, y, z1, color.r, color.g, color.b, color.a, v1.fog);
++            }
++        }
++    }
++    else
++    {
++        for (int y = drawY0; y <= drawY1; ++y)
++            for (int x = drawX0; x <= drawX1; ++x)
++                Er143Pixel(R, x, y, z1, r, g, b, a, v1.fog);
++    }
++}
++
++// Decodes the primitive's state and draws it, or returns false (the caller then takes the original code).
++bool GSCpuBackend::Er143Draw(const GSPrimitiveBatch &batch)
++{
++    const GSDrawState &state = batch.state;
++    const auto &ctx = state.context;
++
++    const bool sprite = state.prim.type == GS_PRIM_SPRITE;
++    const bool triangle = state.prim.type == GS_PRIM_TRIANGLE || state.prim.type == GS_PRIM_TRISTRIP ||
++                          state.prim.type == GS_PRIM_TRIFAN;
++    if (!sprite && !triangle)
++        return false;
++
++    const uint32_t fpsm = ctx.frame.psm;
++    if (fpsm != GS_PSM_CT32 && fpsm != GS_PSM_CT24 && fpsm != GS_PSM_CT16 && fpsm != GS_PSM_CT16S)
++        return false;
++
++    Er143Raster R;
++    R.state = &state;
++    R.scX0 = ctx.scissor.x0;
++    R.scX1 = ctx.scissor.x1;
++    R.scY0 = ctx.scissor.y0;
++    R.scY1 = ctx.scissor.y1;
++    R.fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
++    R.fbw = std::max<u32>(ctx.frame.fbw, 1u);
++    R.fpsm = fpsm;
++    R.zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
++    R.zpsm = ctx.zbuf.psm;
++    R.fbmsk = ctx.frame.fbmsk;
++    R.test = ctx.test;
++    R.zmask = ctx.zbuf.zmask;
++    R.depthTestEnabled = ((ctx.test >> 16) & 1u) != 0u;
++    R.ztestMethod = R.depthTestEnabled ? static_cast<uint32_t>((ctx.test >> 17) & 3u) : 1u;
++    R.destinationAlphaTestNeedsRead = ((ctx.test >> 14) & 0x1u) != 0u &&
++                                      (fpsm == GS_PSM_CT32 || fpsm == GS_PSM_CT16 || fpsm == GS_PSM_CT16S);
++    R.frame16 = bitsPerPixel(static_cast<uint8_t>(fpsm)) == 16;
++    R.abe = state.prim.abe;
++    R.pabe = state.pabe;
++    const uint64_t alphaReg = ctx.alpha;
++    R.asel = alphaReg & 3;
++    R.bsel = (alphaReg >> 2) & 3;
++    R.csel = (alphaReg >> 4) & 3;
++    R.dsel = (alphaReg >> 6) & 3;
++    R.fix = static_cast<uint8_t>((alphaReg >> 32) & 0xFF);
++    R.fbaBit = (ctx.fba & 0x1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24;
++    R.fge = state.prim.fge;
++    R.fogR = state.fogR;
++    R.fogG = state.fogG;
++    R.fogB = state.fogB;
++    R.frameTable = er143PageTable(fpsm);
++
++    // Z is read only by GEQUAL / GREATER and written only with the test on and ZMSK clear.
++    const bool zUsed = R.ztestMethod >= 2u || (R.depthTestEnabled && !R.zmask);
++    if (zUsed)
++    {
++        if (R.zpsm != GS_PSM_Z32 && R.zpsm != GS_PSM_Z24 && R.zpsm != GS_PSM_Z16 && R.zpsm != GS_PSM_Z16S)
++            return false;
++        R.zTable = er143PageTable(R.zpsm);
++    }
++
++    uint32_t texPsm = kEr143NoTexture;
++    if (state.prim.tme)
++    {
++        const GSTex0Reg &tex = ctx.tex0;
++        switch (tex.psm)
++        {
++        case GS_PSM_CT32:
++        case GS_PSM_CT24:
++        case GS_PSM_CT16:
++        case GS_PSM_CT16S:
++            break;
++        case GS_PSM_T8:
++        case GS_PSM_T4:
++        case GS_PSM_T8H:
++        case GS_PSM_T4HL:
++        case GS_PSM_T4HH:
++            R.clut = Er143DecodedClut(state);
++            break;
++        default:
++            return false;
++        }
++        texPsm = tex.psm;
++        R.tex = &tex;
++        R.texa = state.texa;
++        R.texW = state.textureWidth;
++        R.texH = state.textureHeight;
++        const uint64_t clamp = ctx.clamp;
++        R.wrapU = static_cast<uint8_t>(clamp & 0x3u);
++        R.wrapV = static_cast<uint8_t>((clamp >> 2) & 0x3u);
++        R.minU = static_cast<uint16_t>((clamp >> 4) & 0x3FFu);
++        R.maxU = static_cast<uint16_t>((clamp >> 14) & 0x3FFu);
++        R.minV = static_cast<uint16_t>((clamp >> 24) & 0x3FFu);
++        R.maxV = static_cast<uint16_t>((clamp >> 34) & 0x3FFu);
++        R.tbp0 = tex.tbp0;
++        R.tbw = tex.tbw;
++        R.texTable = er143PageTable(tex.psm);
++        R.fst = state.prim.fst;
++        R.linear = state.linearFilter;
++    }
++
++#define ER143_DISPATCH(PSM)                   \
++    case PSM:                                 \
++        if (sprite)                           \
++            Er143DrawSprite<PSM>(batch, R);   \
++        else                                  \
++            Er143DrawTriangle<PSM>(batch, R); \
++        return true;
++
++    switch (texPsm)
++    {
++        ER143_DISPATCH(kEr143NoTexture)
++        ER143_DISPATCH(GS_PSM_CT32)
++        ER143_DISPATCH(GS_PSM_CT24)
++        ER143_DISPATCH(GS_PSM_CT16)
++        ER143_DISPATCH(GS_PSM_CT16S)
++        ER143_DISPATCH(GS_PSM_T8)
++        ER143_DISPATCH(GS_PSM_T4)
++        ER143_DISPATCH(GS_PSM_T8H)
++        ER143_DISPATCH(GS_PSM_T4HL)
++        ER143_DISPATCH(GS_PSM_T4HH)
++    default:
++        return false;
++    }
++#undef ER143_DISPATCH
++}
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-25 13:58:31.086285900 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-25 21:59:47.237094600 -0500
+@@ -536,6 +536,7 @@
+             break;
+         }
+     }
++    m_er143Fast = Er143ModeFromEnv() != Er143Mode::Off; // ER-143 local
+     Reset();
+ }
+ 
+@@ -545,6 +546,7 @@
+         throw std::invalid_argument("GS CPU backend requires at least 4 MiB of VRAM");
+ 
+     std::lock_guard<std::mutex> lock(m_mutex);
++    m_texturePageCache.Settle(m_vram); // ER-143 local: from the local memory it was deferred on
+     m_vram = vram;
+     m_vramSize = vramSize;
+     ResetUnlocked();
+@@ -558,6 +560,8 @@
+ 
+ void GSCpuBackend::ResetUnlocked()
+ {
++    ++m_er143ClutGeneration; // ER-143 local: m_clut changes
++    m_texturePageCache.Settle(m_vram); // ER-143 local: no deferred page copy past this point
+     m_clut.fill(0u);
+     m_clutCbp.fill(0u);
+     m_texturePageCache.Invalidate();
+@@ -616,6 +620,7 @@
+ 
+ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ {
++    ++m_er143ClutGeneration; // ER-143 local: m_clut may change
+     const bool fourBit = isFourBitIndexedPsm(tex0.psm);
+     const bool sixteenBit = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S;
+     const bool thirtyTwoBit = tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
+@@ -670,6 +675,7 @@
+ void GSCpuBackend::TextureFlush()
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
++    m_texturePageCache.Settle(m_vram); // ER-143 local
+     m_texturePageCache.Invalidate();
+ }
+ 
+@@ -696,6 +702,7 @@
+     if (!m_vram)
+         return 0u;
+ 
++    m_texturePageCache.Settle(m_vram); // ER-143 local
+     return GSMem::ReadTexture(m_texturePageCache, m_vram, psm, base, bw, x, y);
+ }
+ 
+@@ -709,6 +716,7 @@
+ {
+     if (!m_vram)
+         return;
++    m_texturePageCache.Settle(m_vram); // ER-143 local: a write may touch the deferred page
+     m_writeVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y, value);
+ }
+ 
+@@ -766,7 +774,9 @@
+     er142Put(out, kEr142CpuStateTag);
+     er142Put(out, m_clut);
+     er142Put(out, m_clutCbp);
+-    out.insert(out.end(), m_texturePageCache.Bytes(), m_texturePageCache.Bytes() + GSMem::TexturePageCache::kPageSize);
++    // ER-143 local: a deferred page copy is still the page in local memory
++    const uint8_t *er143PageBytes = m_texturePageCache.Lazy() ? m_vram + m_texturePageCache.PageBase() : m_texturePageCache.Bytes();
++    out.insert(out.end(), er143PageBytes, er143PageBytes + GSMem::TexturePageCache::kPageSize);
+     er142Put(out, m_texturePageCache.PageBase());
+     er142Put(out, m_transfer);
+     er142Put(out, m_transferState);
+@@ -784,6 +794,7 @@
+     uint32_t tag = 0u;
+     if (!er142Get(p, end, tag) || tag != kEr142CpuStateTag)
+         return false;
++    ++m_er143ClutGeneration; // ER-143 local: m_clut changes
+     if (!er142Get(p, end, m_clut) || !er142Get(p, end, m_clutCbp))
+         return false;
+     if (static_cast<size_t>(end - p) < GSMem::TexturePageCache::kPageSize)
+@@ -918,6 +929,10 @@
+         }
+     });
+ 
++    // ER-143 local: the faster rasteriser takes the sprites and triangles it covers (same output); the rest as before.
++    if (m_er143Fast && Er143Draw(batch))
++        return;
++
+     switch (state.prim.type)
+     {
+     case GS_PRIM_SPRITE:
+@@ -2140,3 +2155,6 @@
+     result.sourceFbp = selected.fbp;
+     return result;
+ }
++
++// ER-143 local (Ringsmith): the faster rasteriser, in this file's scope so it shares its helpers.
++#include "er143_gs_raster.inl"
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-24 16:06:05.925783500 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-25 21:59:47.237598700 -0500
+@@ -2333,12 +2333,17 @@
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (m_er141)
+         return;
+-    const er141::Mode mode = er141::modeFromEnv();
++    er141::Mode mode = er141::modeFromEnv();
++    // ER-143 local: PS2X_GS_RASTER=check runs the faster rasteriser here and the original one in the check-mode shadow.
++    const GSCpuBackend::Er143Mode er143Mode = GSCpuBackend::Er143ModeFromEnv();
++    if (er143Mode == GSCpuBackend::Er143Mode::Check)
++        mode = er141::Mode::Check;
+     static bool s_announced = false;
+     const bool supported = m_backend && m_backend->SupportsWorkerThread() && m_localMemoryStorage && m_localMemorySize;
+     if (!s_announced)
+     {
+         s_announced = true;
++        std::cerr << "[er143] rasteriser: " << GSCpuBackend::Er143ModeName(er143Mode) << std::endl;
+         std::cerr << "[er141] GS thread: " << er141::modeName(mode);
+         if (mode != er141::Mode::Off && !supported)
+             std::cerr << "; not supported by this raster backend, single thread";
+@@ -2352,7 +2357,10 @@
+         return;
+     if (mode == er141::Mode::Check)
+     {
+-        m_er141Shadow = std::make_unique<GSCpuBackend>();
++        auto er143Shadow = std::make_unique<GSCpuBackend>();
++        if (er143Mode == GSCpuBackend::Er143Mode::Check)
++            er143Shadow->Er143SetFastRaster(false); // ER-143 local: the shadow runs the original rasteriser
++        m_er141Shadow = std::move(er143Shadow);
+         m_er141ShadowVram.assign(m_localMemorySize, 0u);
+         er141ShadowSyncUnlocked();
+     }
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
+--- a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp	2026-11-25 13:58:31.114870800 -0500
++++ b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp	2026-11-25 21:59:47.236094200 -0500
+@@ -220,6 +220,21 @@
+         PixelStorageTraits<P4>::InitPageLookupTable(PageTableP4, BlockTableP4, ColumnTable4);
+     }
+ 
++    // ER-143 local (Ringsmith): the same table each Read* / Write* / ReadTexture case below passes.
++    template<> const PixelStorageTraits<C32>::PageLookupTableT& PageTable<C32>() { return PageTableC32; }
++    template<> const PixelStorageTraits<C24>::PageLookupTableT& PageTable<C24>() { return PageTableC32; }
++    template<> const PixelStorageTraits<C16>::PageLookupTableT& PageTable<C16>() { return PageTableC16; }
++    template<> const PixelStorageTraits<C16S>::PageLookupTableT& PageTable<C16S>() { return PageTableC16S; }
++    template<> const PixelStorageTraits<P8>::PageLookupTableT& PageTable<P8>() { return PageTableP8; }
++    template<> const PixelStorageTraits<P4>::PageLookupTableT& PageTable<P4>() { return PageTableP4; }
++    template<> const PixelStorageTraits<P8H>::PageLookupTableT& PageTable<P8H>() { return PageTableC32; }
++    template<> const PixelStorageTraits<P4HL>::PageLookupTableT& PageTable<P4HL>() { return PageTableC32; }
++    template<> const PixelStorageTraits<P4HH>::PageLookupTableT& PageTable<P4HH>() { return PageTableC32; }
++    template<> const PixelStorageTraits<Z32>::PageLookupTableT& PageTable<Z32>() { return PageTableZ32; }
++    template<> const PixelStorageTraits<Z24>::PageLookupTableT& PageTable<Z24>() { return PageTableZ32; }
++    template<> const PixelStorageTraits<Z16>::PageLookupTableT& PageTable<Z16>() { return PageTableZ16; }
++    template<> const PixelStorageTraits<Z16S>::PageLookupTableT& PageTable<Z16S>() { return PageTableZ16S; }
++
+     u32 ReadTexture(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y)
+     {
+         switch (static_cast<PixelStorageMode>(psm & 0x3Fu))

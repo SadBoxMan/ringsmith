@@ -1993,3 +1993,147 @@ Logs `C:\rs\recomp\er231_r*_stdout.txt` / `_stderr.txt`, shots `C:\rs\recomp\sho
 - Why wake-every-commit made the cutscene's StoreImage wait 9 ms: Unconfirmed (24.4).
 - The ER-136 opening-FMV freeze recurred once with the thread off (run 1b); not traced (ER-136's card).
 - `ps2x_tests` not run.
+
+## 25. ER-143: a faster CPU rasteriser with the same output (Wed 25 Nov 2026)
+
+Written by ER-143 (Opus 5.5, high), work Wed 25 Nov 2026 from 13:56 Eastern. Question: make the CPU GS backend's
+rasteriser faster without changing a single output bit (span setup instead of a per-pixel `WritePixel`, a decoded
+texel cache, band-parallel workers if they pay; each idea measured on its own), the original path kept selectable,
+with a check mode. **Short answer: done and proven As-Shipped. An eighteenth local patch, `patches/er143_gs_raster.patch`
+(default on, `PS2X_GS_RASTER=0` = the original per-pixel code, `check` = the two compared live through ER-141's
+shadow backend), draws triangles and sprites with per-primitive setup, inlined swizzled access, a decoded CLUT, a
+four-channel SSE bilinear filter and a deferred texture-page copy. Drawing a captured frame takes 1.4-1.6x less time in
+gameplay and menus, 1.7x less in the movies, 1.3x less on the FromSoftware logo. Live, the GS thread's work per frame
+drops 1.4-1.5x (cave corridor 28.7 -> 18.9 ms, beach 38.6 -> 27.1 ms, NEWGAME cutscene 85.5 -> 56.9 ms). FPS is
+unchanged except in the cutscene's heavier part (7.0 -> 7.2), because the game thread (VU1) is still the bound; there
+the game thread's per-frame StoreImage wait falls from 11.0 to 1.9 ms. Every capture replays to the same end VRAM and
+presented frames in all 14 settings, and live check mode shows 0 mismatches.** The change:
+`tools/recomp/ER-143_gs_raster.md`.
+
+### 25.1 Where the time went (replay profile, before)
+
+ER-104's sampler on the replay tool's GS thread (`PS2X_GS_THREAD=1`; capture 4 replayed 150 times, ER-200's movie
+capture 12 times): in gameplay `DrawTriangle` is 78% of the backend's busy time, and inside it `SampleTexture` (bilinear,
+T8 with a CT32 CLUT: four texel reads, `LookupCLUT`, `lerpChannel` per channel) about 52%, `WritePixel` 20%; in the
+movie (CT32 sprites, bilinear) `DrawSprite` is 92%, `SampleTexture` 69%. memcpy (the texture page cache's 8 KiB
+recopy at each miss, and the presenter's VRAM snapshot) is 4.6-7.6% of the samples.
+
+### 25.2 The ideas, each measured on its own
+
+Medians of draw ms per capture (replay ms minus the presenter latches, `PS2X_GS_THREAD=0`, so it is frontend + backend
+work on one thread), builds alternated in one session (`work_er143\scripts\ab.sh`; without alternation the
+run-to-run spread is about 10%). Every build replayed all 10 captures to the reference hashes. Speed-ups against the
+original build of the same session (ranges where several sessions measured it):
+
+| Build | What it adds | Gameplay (cap. 4) | Menu (cap. 1) | Beach (ER-141 cap. 1) | FMV | Logo |
+|---|---|---|---|---|---|---|
+| before, ms | | 26.3-28.6 | 28.6-31.0 | 33.3-36.0 | 299-318 | 351-374 |
+| 1 | per-primitive setup, inlined swizzled access, decoded CLUT, SSE bilinear | 1.41-1.43x | 1.44-1.46x | 1.29-1.31x | 1.37-1.38x | 1.21-1.22x |
+| 2 | + deferred page copy (address computed twice per write) | 1.33-1.34x | 1.34-1.39x | 1.29-1.31x | 1.52-1.53x | 0.99-1.00x |
+| 3 | deferred copy with one address computation per write (`er143WritePixel`) | 1.46-1.53x | 1.54-1.57x | 1.42-1.46x | 1.67-1.68x | 1.18-1.21x |
+| 4 | + exact span bounds for triangles (bisection on the monotone edge functions) | 1.44x | 1.46x | 1.41x | 1.68x | 1.21x |
+| 5 = final | build 3 + sprite texture coordinates once per column / row (span bounds removed again: no gain, the gameplay triangles are small) | 1.50x | 1.53x | 1.45x | 1.71x | 1.30x |
+
+Final build against the original, all captures (3 rounds x 5 replays each, alternated):
+
+| Capture | Before, ms | After, ms | Speed-up |
+|---|---|---|---|
+| ER-142 0 (in-game menu) | 21.2 | 14.3 | 1.48x |
+| ER-142 1 (in-game menu) | 29.7 | 19.1 | 1.56x |
+| ER-142 2 (menu) | 17.4 | 12.8 | 1.36x |
+| ER-142 3 (in-game menu) | 26.7 | 17.2 | 1.56x |
+| ER-142 4 (gameplay, Waterfall Cavern corridor) | 27.4 | 18.2 | 1.51x |
+| ER-141 0 (gameplay, corridor, thread on) | 26.0 | 17.2 | 1.51x |
+| ER-141 1 (gameplay, beach, thread on) | 34.5 | 24.5 | 1.41x |
+| ER-200 Agetec logo (movie) | 300.1 | 176.7 | 1.70x |
+| ER-200 opening FMV | 311.9 | 181.3 | 1.72x |
+| ER-200 FromSoftware logo | 371.1 | 280.5 | 1.32x |
+
+**Band-parallel workers: not built (they do not pay now).** A temporary diagnostic (removed) timed every primitive by
+its bounding box: in gameplay 60-75% of draw time is in primitives of 64-4,096 pixels and only 13-37% in primitives
+over 16,384 pixels (the movie and logo frames are all large sprites). Splitting single primitives across 4 workers
+would gain at most 1.1-1.4x in gameplay (Amdahl). Splitting the screen into bands across primitives would cover the
+small ones too, but every band worker would need (a) a page-dependency tracker for render-to-texture (a primitive
+sampling pages that another band's earlier primitive wrote), and (b) the texture page cache's single sequential
+state (which page is cached, whether it is stale) rebuilt exactly after each batch: that cache is part of the output
+(ER-142), and its stale reads depend on the global order of texel reads. Both are exact in principle, but they are a
+new subsystem with its own proof burden, and today the GS thread is not the bound (the game thread is, 25.4). A
+follow-up for after ER-139.
+
+### 25.3 Proofs
+
+| Proof | Result |
+|---|---|
+| `er142_gs_replay` (final build), the 10 format-1 captures, 3 replays each: `PS2X_GS_RASTER` = 0 / 1 x `PS2X_GS_THREAD` = 0 / 1 / check, plus `PS2X_GS_RASTER=check`, each with `PS2X_SPRITE_FLIP` = 1 and 0 (14 settings) | per capture one end-VRAM SHA-256 and one presented-frames digest, equal to ER-231's final references for the same thread / sprite setting in all 140 cases (capture 2 with the sprite fix differs from its live hash as before, ER-200); latch, result and local-to-host mismatches 0 |
+| Check mode in those replays (rasteriser check, and thread check with each rasteriser) | per setting 675 presented frames, 703 local-memory + backend-state compares (the texture page included), 18 returned values: 0 mismatches, 0 padding-only |
+| `er177_gs_diff.py` | not needed: the rasteriser changes no GS input (a capture records the frontend's op stream, upstream of the rasteriser), and the replays compare the end local memory and every presented frame directly; the capture format and layout fingerprint are unchanged |
+| Live check mode, final build (run 3: boot, logos, FMV, title, CONTINUE, save room, corridor with camera turns, pause menu and its Options screen) | 4,807 presented frames, 5,400 compares of local memory and backend state, 593 returned values (StoreImage reads, clears): **0 mismatches**; 2 padding-only state differences (bytes 6, 7, 25 of `GSTransferCommand`, the known ER-141 kind, not counted) |
+| `PS2X_GS_RASTER=0` | runs the original code (the `[er143] rasteriser: off` line; the replays above) |
+
+Why the result cannot change (beyond the tests): every per-pixel value comes from the same expressions on the same
+operands in the same order (taking a sub-expression out of a loop does not change its float value under
+`/fp:precise`); local memory is addressed by the same templates and tables; the decoded CLUT holds `LookupCLUT`'s own
+results and is rebuilt whenever its inputs may change; the SSE filter is lane-wise the same IEEE operations; the
+deferred page copy is taken before any byte of its page can change, so it equals the eager copy, and the texel reads
+keep their order. The capture state (and so ER-141's state compare) includes the cached page's bytes, which matched
+in every compare.
+
+### 25.4 Live speed (runs 1 and 2; temporary counters, removed before the final build)
+
+ER-231's counters, re-made for this card (`work_er143\scripts\er143_stats.h`, `er143_diag.py`, `er143_fps.py`):
+once a second the frames (DISPFB1 changes at VBlanks), game-thread busy ms per frame, CPU per thread, the StoreImage
+wait, and the GS thread's own busy ms (ER-141's worker counter; it includes its short spin before each sleep). The
+rasteriser was switched every 10 s in-run (`PS2X_ER143_ALT=1`; the switch flips the backend between primitives on the
+GS thread), so both see the same scene; the first second after a switch is dropped. GS thread on (the default) in
+both runs. Medians:
+
+| Scene (run) | Samples old / new | FPS old / new | Game-thread busy ms per frame | **GS-thread ms per frame** | StoreImage wait ms per frame | Process CPU ms/s |
+|---|---|---|---|---|---|---|
+| Boot, logos, title (1) | 18 / 23 | 59.9 / 59.9 | 16.7 / 16.7 | 8.6 / 4.7 | 0 / 0 | 1,608 / 1,327 |
+| Save room, standing (1) | 9 / 4 | 20.0 / 20.0 | 39.2 / 38.2 | **20.0 / 15.7** | 1.72 / 1.72 | 1,219 / 1,109 |
+| Cave corridor, standing (1) | 26 / 22 | 10.0 / 10.0 | 88.2 / 86.9 | **28.7 / 18.9** | 3.17 / 1.81 | 1,230 / 1,112 |
+| Walking back (1) | 9 / 17 | 10.0 / 10.0 | 93.7 / 91.8 | 18.3 / 11.2 | 3.31 / 1.82 | 1,141 / 1,107 |
+| Beach (1) | 44 / 43 | 7.1 / 7.2 | 132.8 / 132.6 | **38.6 / 27.1** | 3.05 / 1.87 | 1,328 / 1,243 |
+| NEWGAME in-game cutscene, first part (2) | 40 / 41 | 6.5 / 6.7 | 148.2 / 144.2 | **54.4 / 37.8** | 2.99 / 1.78 | 1,378 / 1,318 |
+| NEWGAME in-game cutscene, heavier part (2) | 75 / 73 | 7.0 / 7.2 | 133.0 / 126.1 | **85.5 / 56.9** | 10.96 / 1.94 | 1,547 / 1,407 |
+
+The frame rate stays where the game thread puts it (VU1, sections 23-24); the rasteriser frees the GS thread
+(1.4-1.5x less work), so the game thread waits less at the once-per-frame StoreImage readback (1.8-1.9 ms instead of
+3.0-3.3 ms in gameplay). In the cutscene's heavier part the old GS thread was close to the frame time (85 of 140 ms)
+and the wait was 11 ms; there the new one gives 7.0 -> 7.2 FPS. Once ER-139 makes VU1 fast, the GS thread becomes the
+bound: about 19 ms per corridor frame now, against the 16.7 ms budget.
+
+### 25.5 Runs (Wed 25 Nov 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`; LuciDin's yes; LuciDin drove; run tables per handoff item 7)
+
+| Run | Start | Build | What | Result |
+|---|---|---|---|---|
+| 1 | 14:34:49 | counters, rasteriser alternating every 10 s | boot, FMV skipped, CONTINUE, save room, cave corridor, beach | 25.4; closed by LuciDin at 248 s; no fault in the log |
+| 2 | 21:50:50 | the same | NEW GAME, opening story, in-game cutscene | 25.4; ended by the script at 300 s; no fault |
+| 3 | 21:57:04 | final, `PS2X_GS_RASTER=check` | boot, logos, FMV, CONTINUE, save room, corridor, camera, pause menu (Options) | 0 mismatches (25.3); closed by LuciDin at 114 s |
+
+Logs `C:\rs\recomp\er143_r*_stdout.txt` / `_stderr.txt`, shots `C:\rs\recomp\shots\er143_r*`, replay and A/B logs
+`C:\rs\recomp\work_er143\logs\`, builds `work_er143\logs\build*`.
+
+### 25.6 Files
+
+| File | What |
+|---|---|
+| `patches/er143_gs_raster.patch` | the change (SHA-1 in `patches/README.md`); working copy `C:\rs\recomp\patches\`; forward-applies to the post-patch-17 files giving `game_build`'s, reverse-applies on `game_build` |
+| `tools/recomp/ER-143_gs_raster.md` | the change, the switches, the files |
+| `C:\rs\recomp\work_er143\` | `pre\` (files before ER-143), `pre_bin\` (the exes before), `b1_bin\` to `b5_bin\` (the measured builds), `final_bin\`, `final_game\`, `final_src\`, `a\` / `b\` (patch base and result), `applytest\`, `revtest\`, `scripts\` (`replay_all.sh`, `matrix.sh`, `ab.sh`, `ab_all.sh`, `abms.py`, `drawms.py`, `cmpsum.py`, `profile.sh`, `prof_report.py`, `make_patch.sh`, `eol.py`; temporary counters `er143_stats.h`, `er143_diag.py`, `er143_fps.py`), `logs\` |
+| `C:\rs\recomp\scripts\er143_run.ps1` | run script (`er231_run.ps1` with `-Raster`, `-Alt`, `-Stats`) |
+
+### 25.7 Not verified / Unconfirmed / left open
+
+- Paths the game never used in the replays or the live check run are covered by reading only: CT16 / CT16S / CT24
+  frames, Z16 / Z16S, T4 / T4HL / T4HH / T8H textures, fog, DATE, FBMSK, PABE, REGION_REPEAT. They are the original
+  expressions on the decoded state (25.3), and check mode would catch any difference wherever the game uses them
+  (which formats this game uses was not counted).
+- One live run per comparison, one save, one machine; the save room had only 4 samples with the new rasteriser
+  (LuciDin moved on after about 15 s). The GS-thread figure includes its spin before sleeping (about 4 us per sleep,
+  ER-231).
+- The movies were not timed live (they already hold 30 pictures a second; the replays show 1.7x less drawing).
+- Band-parallel workers: not built (25.2; follow-up after ER-139).
+- The upload path (`UploadImage`, one function-table write per pixel) is unchanged; it is about 14% of the GS
+  thread's samples on the FromSoftware logo capture.
+- `ps2x_tests` not run.
