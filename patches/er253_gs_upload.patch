@@ -1,0 +1,240 @@
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-25 21:59:47.237094600 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-26 03:35:47.384381700 -0500
+@@ -1621,6 +1621,192 @@
+         PerformLocalToHostTransfer();
+ }
+ 
++// ER-253 local (Ringsmith): host-to-local upload loops specialised per destination psm, with the same writes in the
++// same order as the per-pixel loop in UploadImage below (which stays as the original path, PS2X_GS_RASTER=0, and the
++// check-mode shadow). Each write is PixelStorageTraits<P>::Write with the table that psm's Write* function passes
++// (GSMem::PageTable<P>(), ER-143), at the coordinates advancePixel would give: the column / row of copiedPixels are
++// stepped instead of divided (copiedPixels = row * rrw + col). The transfer state ends as advancePixel leaves it,
++// including x / y keeping their last values when the transfer completes. The texture page cache's deferred copy
++// (ER-143) is settled once, before the first write, where the original settles at every write (no-op after the first).
++namespace
++{
++    // The body of PixelStorageTraits<P>::Write after its Address call, for a pixel address computed by the caller.
++    template <GSMem::PixelStorageMode P>
++    inline void er253Store(uint8_t *data, uint32_t pixel_addr, typename GSMem::PixelStorageTraits<P>::PackedT value)
++    {
++        using namespace GSMem;
++        using Traits = PixelStorageTraits<P>;
++        using PackedT = typename Traits::PackedT;
++        const u32 bits = pixel_addr * UnpackedBitWidth(P) + Traits::BitOffset();
++        const u32 byte_addr = (bits / 8) & (MEMORY_SIZE - sizeof(PackedT));
++        const u32 shift = bits % 8;
++
++        u8 *ptr = &data[byte_addr];
++
++        PackedT old;
++        std::memcpy(&old, ptr, sizeof(PackedT));
++
++        switch (P)
++        {
++        case C32:
++        case Z32:
++        case C16:
++        case C16S:
++        case Z16:
++        case Z16S:
++        case P8:
++        case P8H:
++            std::memcpy(ptr, &value, sizeof(PackedT));
++            break;
++        case C24:
++        case Z24:
++            value = (old & 0xFF000000) | (value & 0x00FFFFFF);
++            std::memcpy(ptr, &value, sizeof(PackedT));
++            break;
++        case P4:
++        case P4HL:
++        case P4HH:
++            value = (old & ~(0x0F << shift)) | ((value & 0x0F) << shift);
++            std::memcpy(ptr, &value, sizeof(PackedT));
++            break;
++        default:
++            break;
++        }
++        (void)old;
++        (void)shift;
++    }
++
++    // One value per pixel: CT32 / Z32 (4 bytes), CT24 / Z24 (3), CT16 / CT16S / Z16 / Z16S (2), T8 / T8H (1). The
++    // pixels go in runs that stay in one row of the transfer and one page column (x / page width constant), so
++    // PixelStorageTraits<P>::Address's page number (PageId, which depends on x only through x / page width) and its
++    // table row are taken once per run; each pixel's address is then Address's own expression. Needs st.x / st.y at
++    // the position of copiedPixels (the caller checks).
++    template <GSMem::PixelStorageMode P, uint32_t Bytes>
++    void er253UploadWide(const uint8_t *data, uint32_t sizeBytes, uint8_t *vram, uint32_t dbp, uint32_t dbw,
++                         uint32_t rrw, uint32_t dsax, uint32_t dsay, GSTransferSnapshot &st)
++    {
++        using Traits = GSMem::PixelStorageTraits<P>;
++        using PackedT = typename Traits::PackedT;
++        constexpr auto pageExtent = Traits::PageExtent();
++        const auto &tableBlock = GSMem::PageTable<P>()[dbp % Traits::BlocksPerPage()];
++        uint32_t offset = 0u;
++        uint32_t copied = st.copiedPixels;
++        uint32_t col = copied % rrw;
++        uint32_t row = copied / rrw;
++        uint32_t x = st.x; // == dsax + col
++        uint32_t y = st.y; // == dsay + row
++        const uint32_t total = st.totalPixels;
++        while (offset < sizeBytes)
++        {
++            const uint32_t avail = (sizeBytes - offset) / Bytes;
++            if (avail == 0u)
++                break; // the original returns when fewer bytes than one pixel are left
++            const uint32_t xm = x % static_cast<uint32_t>(pageExtent.x);
++            uint32_t n = rrw - col;
++            n = std::min<uint32_t>(n, static_cast<uint32_t>(pageExtent.x) - xm);
++            n = std::min<uint32_t>(n, avail);
++            n = std::min<uint32_t>(n, total - copied);
++            const uint32_t page = static_cast<uint32_t>(Traits::PageId(dbp, dbw, x, y));
++            const auto &tableRow = tableBlock[y % static_cast<uint32_t>(pageExtent.y)];
++            const uint8_t *src = data + offset;
++            for (uint32_t i = 0u; i < n; ++i, src += Bytes)
++            {
++                uint32_t value = 0u;
++                if constexpr (Bytes == 4u)
++                    std::memcpy(&value, src, 4u);
++                else if constexpr (Bytes == 3u)
++                    value = static_cast<uint32_t>(src[0]) |
++                            (static_cast<uint32_t>(src[1]) << 8u) |
++                            (static_cast<uint32_t>(src[2]) << 16u);
++                else if constexpr (Bytes == 2u)
++                {
++                    uint16_t v16 = 0u;
++                    std::memcpy(&v16, src, 2u);
++                    value = v16;
++                }
++                else
++                    value = src[0];
++                const uint32_t pixel_addr = static_cast<uint32_t>((page * Traits::PixelsPerPage()) + tableRow[xm + i]);
++                er253Store<P>(vram, pixel_addr, static_cast<PackedT>(value));
++            }
++            offset += n * Bytes;
++            copied += n;
++            if (copied >= total)
++            {
++                // advancePixel does not move x / y on the last pixel: they stay on it
++                st.direction = 3u;
++                st.totalPixels = 0u;
++                x += n - 1u;
++                break;
++            }
++            col += n;
++            if (col == rrw)
++            {
++                col = 0u;
++                ++row;
++            }
++            x = dsax + col;
++            y = dsay + row;
++        }
++        st.copiedPixels = copied;
++        st.x = x;
++        st.y = y;
++    }
++
++    // T4 / T4HL / T4HH: two pixels per byte, low nibble first; the writes take their coordinates from copiedPixels
++    // (not from st.x / st.y), as the original does.
++    template <GSMem::PixelStorageMode P>
++    void er253UploadT4(const uint8_t *data, uint32_t sizeBytes, uint8_t *vram, uint32_t dbp, uint32_t dbw,
++                       uint32_t rrw, uint32_t dsax, uint32_t dsay, GSTransferSnapshot &st)
++    {
++        using Traits = GSMem::PixelStorageTraits<P>;
++        using PackedT = typename Traits::PackedT;
++        const auto &table = GSMem::PageTable<P>();
++        uint32_t offset = 0u;
++        uint32_t copied = st.copiedPixels;
++        uint32_t x = st.x;
++        uint32_t y = st.y;
++        uint32_t col = copied % rrw;
++        uint32_t row = copied / rrw;
++        const uint32_t total = st.totalPixels;
++        while (offset < sizeBytes)
++        {
++            const uint8_t packed = data[offset++];
++            Traits::Write(table, vram, dbp, dbw, dsax + col, dsay + row,
++                          static_cast<PackedT>(static_cast<uint32_t>(packed & 0x0Fu)));
++            if (++col == rrw)
++            {
++                col = 0u;
++                ++row;
++            }
++            if (copied + 1u < total)
++            {
++                Traits::Write(table, vram, dbp, dbw, dsax + col, dsay + row,
++                              static_cast<PackedT>(static_cast<uint32_t>((packed >> 4u) & 0x0Fu)));
++                if (++col == rrw)
++                {
++                    col = 0u;
++                    ++row;
++                }
++                copied += 2u; // min(2, total - copied) == 2
++            }
++            else
++                copied += 1u;
++            if (copied >= total)
++            {
++                st.direction = 3u;
++                st.totalPixels = 0u;
++                break;
++            }
++            x = dsax + col;
++            y = dsay + row;
++        }
++        st.copiedPixels = copied;
++        st.x = x;
++        st.y = y;
++    }
++}
++
+ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
+@@ -1636,6 +1822,43 @@
+     const uint32_t dsax = m_transfer.trxpos.dsax;
+     uint32_t offset = 0u;
+ 
++    // ER-253 local: the specialised loops (above), with the faster rasteriser's switch (PS2X_GS_RASTER=0 and the
++    // check-mode shadow keep the per-pixel loop below).
++    // (x / y are always at copiedPixels' position when the transfer state comes from BeginTransfer / advancePixel; the
++    // check keeps any other state, e.g. a hand-made capture, on the original loop.)
++    const uint32_t er253Dsay = m_transfer.trxpos.dsay;
++    if (m_er143Fast && m_transferState.copiedPixels < m_transferState.totalPixels &&
++        m_transferState.x == dsax + (m_transferState.copiedPixels % rrw) &&
++        m_transferState.y == er253Dsay + (m_transferState.copiedPixels / rrw))
++    {
++        const uint32_t dsay = er253Dsay;
++        uint32_t minBytes = 1u; // bytes needed for the first write
++        void (*loop)(const uint8_t *, uint32_t, uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
++                     GSTransferSnapshot &) = nullptr;
++        switch (dpsm)
++        {
++        case GS_PSM_CT32: loop = er253UploadWide<GSMem::C32, 4u>; minBytes = 4u; break;
++        case GS_PSM_Z32: loop = er253UploadWide<GSMem::Z32, 4u>; minBytes = 4u; break;
++        case GS_PSM_CT24: loop = er253UploadWide<GSMem::C24, 3u>; minBytes = 3u; break;
++        case GS_PSM_Z24: loop = er253UploadWide<GSMem::Z24, 3u>; minBytes = 3u; break;
++        case GS_PSM_CT16: loop = er253UploadWide<GSMem::C16, 2u>; minBytes = 2u; break;
++        case GS_PSM_CT16S: loop = er253UploadWide<GSMem::C16S, 2u>; minBytes = 2u; break;
++        case GS_PSM_Z16: loop = er253UploadWide<GSMem::Z16, 2u>; minBytes = 2u; break;
++        case GS_PSM_Z16S: loop = er253UploadWide<GSMem::Z16S, 2u>; minBytes = 2u; break;
++        case GS_PSM_T8: loop = er253UploadWide<GSMem::P8, 1u>; break;
++        case GS_PSM_T8H: loop = er253UploadWide<GSMem::P8H, 1u>; break;
++        case GS_PSM_T4: loop = er253UploadT4<GSMem::P4>; break;
++        case GS_PSM_T4HL: loop = er253UploadT4<GSMem::P4HL>; break;
++        case GS_PSM_T4HH: loop = er253UploadT4<GSMem::P4HH>; break;
++        default: return; // the original writes nothing for other psm values either
++        }
++        if (sizeBytes < minBytes)
++            return; // no write: the original returns before its first write (and so before any Settle)
++        m_texturePageCache.Settle(m_vram);
++        loop(data, sizeBytes, m_vram, dbp, dbw, rrw, dsax, dsay, m_transferState);
++        return;
++    }
++
+     auto advancePixel = [&](uint32_t count)
+     {
+         const uint32_t totalPixels = m_transferState.totalPixels;

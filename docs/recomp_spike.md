@@ -2137,3 +2137,94 @@ Logs `C:\rs\recomp\er143_r*_stdout.txt` / `_stderr.txt`, shots `C:\rs\recomp\sho
 - The upload path (`UploadImage`, one function-table write per pixel) is unchanged; it is about 14% of the GS
   thread's samples on the FromSoftware logo capture.
 - `ps2x_tests` not run.
+
+## 26. ER-253: faster host-to-local uploads, the same writes (Thu 26 Nov 2026)
+
+Written by ER-253 (Opus 5.5, medium), work Thu 26 Nov 2026 from 03:25 Eastern. Question: take the per-pixel cost out
+of `GSCpuBackend::UploadImage` (one switch, one `Settle`, one call through the psm function table, one division and
+remainder per pixel; about 14% of the GS thread's samples on the FromSoftware logo capture, 25.7) with the same writes
+in the same order, the original path kept selectable. **Short answer: done and proven As-Shipped. A nineteenth local
+patch, `patches/er253_gs_upload.patch` (one file, `gs_cpu_backend.cpp`), writes uploads with loops specialised per
+destination psm; it rides on ER-143's switch (`PS2X_GS_RASTER=0` = the original loop, `check` = compared live with it
+in ER-141's shadow backend). Drawing the FromSoftware logo capture takes 1.29x less time, the Agetec logo and the
+opening FMV 1.13x less, one menu capture 1.23x less; gameplay captures are unchanged (their uploads are small). The
+upload's share of the logo replay's GS-thread samples falls from 13.7% to 2.3%. Every capture replays to ER-143's end
+VRAM and presented frames in all 14 settings, replay check mode 0 mismatches, and a randomized test of both loops over
+all 13 upload formats gives 0 differences in 209 million pixels.** The change: `tools/recomp/ER-253_gs_upload.md`.
+
+### 26.1 The change, in two steps
+
+| Build | What | Logo | Agetec | FMV | Menu (ER-142 cap. 2) | Gameplay / other menus |
+|---|---|---|---|---|---|---|
+| before (ER-143 final), draw ms | | 271.8 | 176.5 | 182.0 | 12.9 | 13.9-23.3 |
+| 1 | one loop per psm, `PixelStorageTraits<psm>::Write` per pixel with the psm's table, column / row stepped instead of divided, one `Settle` per upload | 1.20x | 1.08x | 1.10x | 1.18x | 1.00-1.03x |
+| 2 = final | + page number and table row once per run of pixels within one transfer row and one page column (`Address`'s own expression per pixel, `Write`'s store body) | 1.26x | 1.12x | 1.15x | 1.24x | 0.99-1.02x |
+
+Medians of draw ms (replay ms minus the presenter latches; `PS2X_GS_THREAD=0`, `PS2X_GS_RASTER=1`, sprite fix on), the
+three builds alternated in one session, 3 rounds x 5 replays per capture (`work_er253\scripts\ab.sh`, `abms.py`).
+
+Final build against the original (a second alternated session, same method):
+
+| Capture | Before, ms | After, ms | Speed-up |
+|---|---|---|---|
+| ER-142 0 (in-game menu) | 13.6 | 13.6 | 1.00x |
+| ER-142 1 (in-game menu) | 18.2 | 18.2 | 1.00x |
+| ER-142 2 (menu) | 12.5 | 10.2 | 1.23x |
+| ER-142 3 (in-game menu) | 17.3 | 16.8 | 1.03x |
+| ER-142 4 (gameplay, Waterfall Cavern corridor) | 17.5 | 17.6 | 0.99x |
+| ER-141 0 (gameplay, corridor, thread on) | 17.3 | 16.9 | 1.02x |
+| ER-141 1 (gameplay, beach, thread on) | 23.9 | 22.7 | 1.05x |
+| ER-200 Agetec logo (movie) | 178.3 | 158.5 | 1.13x |
+| ER-200 opening FMV | 176.8 | 156.9 | 1.13x |
+| ER-200 FromSoftware logo | 272.6 | 210.9 | **1.29x** |
+
+The gameplay differences are within the run-to-run spread (about 2-5% between sessions here). GS-thread profile
+(ER-104's sampler, `PS2X_GS_THREAD=1`, 6 s of repeated replays): `UploadImage` inclusive is 2.3% of the logo replay's
+samples (about 4.4% of the GS thread's busy samples; ER-143's profile of the same capture had 13.7% of samples) and 0.3%
+of the FMV replay's. This session's before profile has no symbols (the copied exe's PDB path points at the rebuilt
+tree), so the before share is ER-143's profile (25.7); the timings above are this session's.
+
+Why the result cannot change (beyond the tests): each pixel is written at the coordinates `advancePixel` computes
+(DSAX + copiedPixels mod width, DSAY + copiedPixels / width, stepped instead of divided), at `Address`'s pixel address
+with the same table (`PageId` depends on x only through x / page width, which a run keeps constant; the table row is
+`[DBP mod 32][y mod page height]`), with `Write`'s byte address, shift and store, in pixel order; the values are taken
+from the same bytes the same way. The transfer state ends as the per-pixel loop leaves it (x / y stay on the last pixel
+when the transfer completes; a tail shorter than one pixel is dropped). ER-143's deferred page copy is settled before
+the first write and not again: nothing in an upload defers a new copy, so the original's later `Settle` calls do
+nothing. A transfer state whose x / y are not at copiedPixels' position takes the original loop.
+
+### 26.2 Proofs
+
+| Proof | Result |
+|---|---|
+| `er142_gs_replay` (final build), the 10 format-1 captures, 3 replays each, ER-143's 14 settings (`PS2X_GS_RASTER` = 0 / 1 x `PS2X_GS_THREAD` = 0 / 1 / check, plus `PS2X_GS_RASTER=check`, each with `PS2X_SPRITE_FLIP` = 1 and 0; `work_er253\scripts\matrix.sh`) | per capture one end-VRAM SHA-256 and one presented-frames digest, equal to ER-143's final results for the same setting in all 140 cases (`cmpsum.py`: 0 differences in each of the 14 settings); latch, result and local-to-host mismatches 0 |
+| Check mode in those replays (rasteriser check: the new loops against the original in the shadow; thread check with each setting) | per setting 675 presented frames, 703 local-memory + backend-state compares (the transfer state included), 18 returned values: 0 mismatches, 0 padding-only (the same counts as ER-143) |
+| The A/B replays (all builds, every capture, 15 replays each) | every replay's end VRAM equal to the live hash (capture 2 with the sprite fix differs from its live hash as before, ER-200) |
+| Randomized test of both loops (`work_er253\er253_upload_test.cpp`, built through a temporary CMake target, removed): two CPU backends with the same random 4 MiB local memory, one on the original loop, one on ER-253's; for each of the 13 upload formats (plus psm 0x3F) 3,000 transfers with random DBP / DBW (0 included) / DSAX / DSAY (up to 2047) / width (1-700) / height (1-70), fed in random chunks of 1-3,000 bytes (many not a multiple of the pixel size, so tails are dropped mid-transfer) | the transfer state equal after every one of 404,339 uploads, local memory equal after each transfer: 209 million pixels, **0 differences**. A planted bug (x one off on completion, one table index swapped) gave mismatches in every format it touched (state and memory both caught) |
+| `PS2X_GS_RASTER=0` | runs the original upload loop (the replays above with rasteriser 0, and check mode's shadow) |
+
+The captures exercise T8 uploads (the FromSoftware logo profile shows `er253UploadWide<T8, 1>`) and CT32 uploads (the
+FMV profile shows `er253UploadWide<CT32, 4>`); which formats the other captures upload was not counted. The randomized test covers the rest, including
+CT24, CT16 / CT16S, Z32 / Z24 / Z16 / Z16S, T8H and the three T4 formats, which the game may never upload.
+
+### 26.3 Files
+
+| File | What |
+|---|---|
+| `patches/er253_gs_upload.patch` | the change (SHA-1 in `patches/README.md`); working copy `C:\rs\recomp\patches\`; forward-applies to the post-patch-18 file giving `game_build`'s, reverse-applies on `game_build` |
+| `tools/recomp/ER-253_gs_upload.md` | the change, the switch, the file |
+| `C:\rs\recomp\work_er253\` | `pre\` (the file before ER-253, and the CMake file kept while the test target was in), `pre_bin\` (the replay exe before = ER-143's final), `b1_bin\`, `b2_bin\`, `final_bin\`, `b2_src_gs_cpu_backend.cpp`, `a\` / `b\` (patch base and result), `applytest\`, `revtest\`, `er253_upload_test.cpp` / `.exe`, `scripts\` (`replay_all.sh`, `matrix.sh`, `cmpsum.py`, `ab.sh`, `abms.py`, `drawms.py`, `make_patch.sh`, `build_test.bat`), `logs\` |
+
+The game exe (`game_build\out\game\ps2xRuntime\ps2EntryRunner.exe`) was rebuilt with the change (it links; not run).
+
+### 26.4 Not verified / left open
+
+- No live run (the game exe was built, not started; the card made a live check run optional, and the replay proof
+  covers the upload path). A live `PS2X_GS_RASTER=check` run would compare the loops on every upload of a session.
+- Live speed not measured: the movies and logos already run at their own picture rate and gameplay uploads are small,
+  so no FPS change is expected (the GS thread is not the bound before ER-139, sections 23-25).
+- Which upload formats the game uses beyond T8 and CT32 was not counted; the others are covered by the randomized test
+  and by reading.
+- `PerformLocalToLocalTransfer` (local-to-local copies, one read and one write through the function tables per pixel)
+  is unchanged; it did not show in the profiles.
+- `ps2x_tests` not run.

@@ -58,6 +58,9 @@ textures.
 | `0` | the original `DrawTriangle` / `DrawSprite` / `WritePixel` / `SampleTexture` (the only additions it still passes through are the `Settle` calls, which do nothing while no copy is deferred, and the CLUT generation counter) |
 | `check` | the new path, plus ER-141's check mode (it turns `PS2X_GS_THREAD=check` on): the GS thread draws with the new path, the synchronous shadow backend with the original one, and the two are compared at every presented frame and readback (local memory, backend state including the texture page, returned values; `CHECK MISMATCH` lines and the `[er141]` check totals) |
 
+Since ER-253 (patch 19, `tools/recomp/ER-253_gs_upload.md`) the same switch also selects the host-to-local upload
+loop: on = ER-253's specialised loops, `0` = the original per-pixel loop, `check` = the two compared.
+
 The choice is printed once at start: `[er143] rasteriser: on | off (original rasteriser) | check (...)`. With a raster
 backend other than the CPU one, check mode has no shadow (as ER-141).
 
