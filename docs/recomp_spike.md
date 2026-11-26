@@ -2405,3 +2405,27 @@ script `C:\rs\recomp\scripts\er145_run.ps1` (`er143_run.ps1` plus `-Exe` and `-P
 - The run-4 route did not reach the pause menu (LuciDin closed it in the corridor), so the menus' latches were checked
   in the replays only (four menu captures).
 - `ps2x_tests` not run.
+
+## 28. ER-139: VU1 static recompilation, the design (Thu 26 Nov 2026)
+
+Written by ER-139 (Opus 5.5, xhigh), from 13:30 Eastern. Design only: nothing built, no run. The full design is
+`docs/vu1_recomp_design.md`; this section is its summary. **Short answer: the four VU1 microprograms (146-220
+instruction pairs, one vertex loop and two XGKICKs each, no indirect jumps, no D / T bits) have exactly one
+pipeline state at every block start, so every stall, latency and flag / Q / P visibility is known at translation
+time; only the XGKICK packet lengths and the loop counts are data. A Python generator (`tools/recomp/vu1recomp/`,
+to be written) emits one C++ function per program whose state equals the interpreter's at every pair boundary,
+calling exact helpers transcribed from the interpreter, with the XGKICK copy done lazily but at the interpreter's
+exact cycles, and a bail-out into the interpreter for anything unusual (unknown program or entry, budget,
+malformed packet). `PS2X_VU1_RECOMP` = 1 / 0 / check. Proof: a VU1 run capture with an offline replay (which also
+answers ER-145's LTCG question for VU1), a differential test of the helpers, live check mode, byte-identical
+PATH1 packets. Expected (Unconfirmed): VU1 4-6x faster with the helpers as transcribed, 8-10x with proven faster
+flag paths; the corridor game thread from about 87 ms to about 16-26 ms, then the GS thread (18.9 ms) bounds the
+frame.** The generated C++ stays outside git (LuciDin, Thu 26 Nov 2026).
+
+Findings on the way: the `.DVP.overlay..*` sections of the ELF hold filler bytes, not code (the code is the
+`.vudata` load copies named by `.DVP.ovlytab`; Decomp `docs/toolchain.md` 2.3 reads them as debugger copies);
+ER-141's corridor profile re-read by function shows the interpreter's time as about 52% cycle model and about 42%
+exact arithmetic (design section 7). Build cards ER-139a (capture and replay), ER-139b (runtime side and helpers),
+ER-139c (generator), optional ER-139d (fast flag paths): design section 8. Evidence scripts
+`tools/recomp/er139_vu_dump.py` and `tools/recomp/er139_vu_sched.py` (their outputs are game data, in
+`C:\rs\recomp\work_er139\out\`).
