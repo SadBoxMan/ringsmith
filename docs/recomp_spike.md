@@ -2228,3 +2228,180 @@ The game exe (`game_build\out\game\ps2xRuntime\ps2EntryRunner.exe`) was rebuilt 
 - `PerformLocalToLocalTransfer` (local-to-local copies, one read and one write through the function tables per pixel)
   is unchanged; it did not show in the profiles.
 - `ps2x_tests` not run.
+
+## 27. ER-145: small port speed batch: the presenter latch, the page cache, LTCG and AVX2 (Thu 26 Nov 2026)
+
+Written by ER-145 (Opus 5.5, medium). Work ran Thu 26 Nov 2026 from 03:46 Eastern; the live runs ran 13:13-13:22
+(LuciDin drove them). Question: five small speed items left after ER-141 / ER-143 / ER-253, each measured on its own,
+each behind a switch with the original path still selectable: (1) the presenter latch (ER-142: about 4.9 ms per
+latch), (2) the presenter lock in `UploadFrame` (ER-104: about 1.5 ms), (3) the texture page cache (8 KiB recopy per
+miss), (4) an LTCG study, (5) an `/arch:AVX2` study as an EX option. **Short answer: (1) done. Most of ER-142's
+4.9 ms was the replay tool's own SHA-256 of each presented frame; the real latch took 0.8-1.1 ms and now takes
+0.27-0.47 ms (2.1-3.1x less), with the same frames. It is shipped as a twentieth local patch,
+`patches/er145_gs_present.patch` (default on, `PS2X_GS_PRESENT=0` = the original latch, `check` = proof mode).
+(2) Dropped: ER-141 already covers it, so the game thread no longer waits on the presenter. (3) Dropped: ER-143's
+deferred copy already covers it, leaving about 0.1 ms per gameplay frame. (4) LTCG gives the same results on every
+capture, no gain on the GS side, and 6-7% less game-thread (VU1) work live (cave corridor 10 -> 12 FPS). It is a
+build option, OFF by default, opt-in until ER-139's compare mode can check VU1 under it (LuciDin). (5) AVX2 gives the
+same results, no FMA in the exe, and no clear gain (save room 4% less, corridor none). It is a build option, OFF
+(EX).** The change: `tools/recomp/ER-145_gs_present.md`.
+
+### 27.1 What the latch really costs
+
+ER-142's replay tool times each latch together with `er142PresentationDigest`, a SHA-256 of the 1.25 MiB presented
+frame. That hash is the tool's own check, and the live game does not compute it. A digest timer, now in the tool
+(each replay line prints `digest <ms>`), separates the two. With the thread off (`PS2X_GS_THREAD=0`, ER-253's
+build), 5 replays:
+
+| Capture | Latches | Latch time, ms per replay | of which digest | Presenter per latch |
+|---|---|---|---|---|
+| ER-142 4 (gameplay) | 9 | 36.9 | 28.5 | 0.93 ms |
+| ER-142 1 (menu) | 5 | 20.2 | 15.4 | 0.96 ms |
+
+So about 3.2 ms of each 4.1 ms "latch" in the replay is hashing. A sampler profile of the same replay
+(ER-104's `er104_sampler`) splits the remaining ~1 ms: the 4 MiB snapshot `memcpy` plus a fresh buffer is about a
+fifth. The conversion is the rest: `CopyFrameToHostRgba` with one call through `m_readVramFuncs` per pixel, after a
+`vector::assign` that zeroed the whole 640 x 512 buffer (half of the conversion's samples).
+
+### 27.2 The change, part by part
+
+Medians of presenter ms per latch ((latch ms - digest ms) / latches), all 10 format-1 captures, 3 rounds x 5 replays,
+settings alternated per round, thread off:
+
+| Build / setting | Per latch (range over the 10 captures) |
+|---|---|
+| original (`PS2X_GS_PRESENT=0`) | 1.01-1.14 ms (session A) / 0.81-0.99 ms (session B) |
+| faster conversion, full snapshot | 0.57-0.77 ms (A) |
+| page snapshot, original conversion | 0.55-0.71 ms (A) |
+| both, buffer reused | 0.35-0.51 ms (A) |
+| both, buffer not reused | 0.48-0.68 ms (B) |
+| **final** (both, buffer reused) | **0.27-0.47 ms (B): 2.1-3.1x less than the original** |
+
+Session A's three middle rows all reused the frame buffer as well. A temporary knob meant to turn the reuse off did
+not (`clear()` keeps the capacity), which was found later. Session B measured the reuse alone: about 0.2 ms per latch
+(the page faults of a fresh 1.25 MiB buffer each latch). Each of the three parts is worth about 0.2 ms. Tried and
+dropped: taking the page number and the swizzle-table row once per run of pixels (as ER-253's upload loops do) gave
+no gain over `Read` inlined (0.37-0.53 vs 0.38-0.52 ms). The drawing time (replay minus latches) is unchanged in
+every row.
+
+What the page set is: for each frame the conversion may read (each enabled display circuit's frame with its read
+origin, the preferred source, and the context frames it falls back to when a display base is 0), every page under the
+pixel rectangle and the page after it, wrapped at 4 MiB. For a 640 x 448 CT32 frame 640 pixels wide in memory, that
+is 14 page rows of 10 pages plus one, about 1.1 MiB instead of 4 MiB (computed from the formula, not counted in the
+runs). Details: `tools/recomp/ER-145_gs_present.md`.
+
+Live meaning (an estimate, not measured live): the presenter latches once per guest VBlank tick, up to 60 times a
+second. That is roughly 50-60 ms of presenter-thread work a second before and 20-30 ms after. With the GS thread on,
+the snapshot copy runs on the GS thread, which then copies about a quarter of the bytes it did. Neither thread is the
+bound before ER-139 (sections 23-25), so no FPS change is expected now.
+
+### 27.3 Items dropped, and why
+
+**(2) Presenter lock in `UploadFrame`.** ER-104's 1.5 ms was measured before ER-141, when the snapshot was taken
+under the backend mutex on the game's GS path. Since ER-141 (default on), the snapshot is a ring command executed by
+the GS thread at the latch's point of the stream. The conversion holds no lock the game thread takes. `UploadFrame`'s
+copy of the latched frame holds only `m_presentationMutex`, which only the presenter and the ER-142 hook take. With the
+thread off, the backend mutex is held for the snapshot `memcpy` only, which ER-145 shrinks from 4 MiB to the page
+set. Nothing is left to do.
+
+**(3) Texture page cache.** A temporary counter (removed) on the 10 captures, one replay each, thread off:
+
+| Capture | Lazy misses (no copy) | Deferred copies made (`Settle`) | Eager misses (copy; CLUT loads) |
+|---|---|---|---|
+| ER-142 4 (gameplay) | 19,653 | 47 | 131 |
+| ER-141 0 / 1 (corridor / beach) | 19,040 / 39,723 | 29 / 34 | 121 / 33 |
+| ER-142 0-3 (menus) | 7,876-23,437 | 22-232 | 24-232 |
+| ER-200 Agetec / FMV | 632,820 | 39 | 0 |
+| ER-200 FromSoftware logo | 44,800 | 280 | 0 |
+
+Since ER-143, a miss copies nothing until its page is written. What is left is 46-464 copies of 8 KiB per
+frame in these captures (178 in gameplay, about 0.1 ms; ER-104 measured 2.7 ms before ER-143). A multi-page cache would also have to keep
+the single page's stale-read behaviour exactly (part of the output, ER-142) for no measurable gain. **Not changed.**
+
+### 27.4 Proofs (As-Shipped)
+
+| Proof | Result |
+|---|---|
+| `er142_gs_replay` (final build), the 10 format-1 captures, 3 replays each, 26 settings: ER-253's 14 (`PS2X_GS_RASTER` = 0 / 1 x `PS2X_GS_THREAD` = 0 / 1 / check, plus `PS2X_GS_RASTER=check`, each with `PS2X_SPRITE_FLIP` = 1 and 0) with the presenter on, plus `PS2X_GS_PRESENT` = 0 / check x thread 0 / 1 / check x sprite fix 1 / 0 | per capture one end-VRAM SHA-256 and one presented-frames digest, equal to ER-253's final results for the same setting in all 260 cases (ER-253's `cmpsum.py`: 0 differences in each setting); latch, result and local-to-host mismatches 0 |
+| Presenter check in those replays (page snapshot poisoned with 0xA5 outside the page set) | 4,050 latches, 0 mismatches |
+| LTCG, AVX2 and LTCG + AVX2 replay builds, thread 0 / 1 / check | the same end VRAM and presented frames as ER-253's (0 differences in all 9) |
+| Live check mode, final build (run 4: boot, logos, opening FMV about 20 s, title, CONTINUE, save room, cave corridor with camera turns; `PS2X_GS_PRESENT=check`, `PS2X_GS_RASTER=check`) | presenter: 3,600 latches reported, **0 mismatches** (no `CHECK MISMATCH` line in the whole run); ER-141 / ER-143 / ER-253 check: 4,027 presented frames, 4,800 local-memory + state compares, 773 returned values, **0 mismatches** (2 padding-only state differences, the known ER-141 kind). This is also the live check of ER-253's upload loops that spike 26.4 left open |
+| `PS2X_GS_PRESENT=0` | runs the original latch (the `[er145] presenter: off` line; the replays above) |
+| Patch | forward-applies to the post-patch-19 files giving `game_build`'s, reverse-applies on `game_build` |
+
+Why the frames cannot change, beyond the tests: the conversion reads the same pixels with the same `Read` template and
+table, and stores the same bytes. Every byte the original zeroed is zeroed, and every byte it wrote is written. Every
+page any of those reads can touch is in the page set (the address formula above). A reused buffer is rewritten
+completely.
+
+### 27.5 LTCG and AVX2 (items 4 and 5)
+
+Two CMake options for the runtime library, both OFF by default and unchanged in `tools/recomp/build_game.bat`:
+`PS2X_RUNTIME_LTCG` (`/GL` for ps2_runtime, `/LTCG` for the game and replay links) and `PS2X_RUNTIME_AVX2`
+(`/arch:AVX2` for ps2_runtime). `/fp:precise` and every other flag stay as they are. Under `/arch:AVX2` the game exe
+holds **no FMA instruction** (`dumpbin /disasm`: 0 `vfmadd` / `vfmsub` / `vfnmadd` / `vfnmsub`; 3,756 lines use ymm
+registers), so the compiler did not contract any multiply-add.
+
+Replay (GS only), draw ms and presenter ms per latch, the four builds alternated, 3 rounds x 5 replays:
+
+| | final | LTCG | AVX2 | LTCG + AVX2 |
+|---|---|---|---|---|
+| Draw, gameplay captures (ER-142 4, ER-141 0 / 1) | 16.35 / 15.90 / 21.59 | 16.86 / 16.32 / 21.97 | 16.68 / 16.23 / 22.12 | 17.23 / 16.67 / 22.58 |
+| Draw, FromSoftware logo | 193.8 | 216.9 | 193.1 | 210.8 |
+| Draw, Agetec / FMV | 149.6 / 149.1 | 151.5 / 150.8 | 149.7 / 149.6 | 150.5 / 149.8 |
+| Presenter per latch | 0.26-0.41 | 0.26-0.40 | 0.26-0.40 | 0.26-0.45 |
+
+On the GS side LTCG is 1-3% slower in gameplay and 12% slower on the FromSoftware logo (seen in two sessions). AVX2 is
+within 2%.
+
+Live (the game thread, which is VU1-bound), one run per build, LuciDin drove the same route (`p.ps2`, save room
+standing about 30 s, cave corridor standing about 30 s). Game-thread busy ms per frame = (wall - guest idle) / frames,
+ER-143's temporary counters (inserted for these builds only, removed after; medians of 1 s samples):
+
+| Scene | As-Shipped (run 1) | LTCG (run 2) | AVX2 (run 3) |
+|---|---|---|---|
+| Save room | 20 FPS, 38.5 ms (42 samples) | 20 FPS, **36.2 ms** (47) | 20 FPS, 36.8 ms (40) |
+| Cave corridor | 10 FPS, 86.9 ms (27) | **12 FPS, 81.0 ms** (66) | 10 FPS, 87.6 ms (62) |
+
+LTCG cuts the VU1-bound game thread's work by 6-7% (ER-104's estimate was 5-10%). Cross-file inlining is the likely
+reason (ER-104 named `normalizeOperand`, called from the VU1 upper / lower files: Unconfirmed, not profiled). AVX2
+shows no clear gain. **LTCG stays opt-in** (LuciDin, Thu 26 Nov 2026, about 13:22 Eastern): the GS results are proven
+identical, but VU1's results under LTCG are not compared bit for bit. That needs ER-139's interpreter compare mode
+(follow-up). That they are identical rests on `/fp:precise` being unchanged (MSVC does not reassociate or contract
+under it); **Unconfirmed** until compared. **AVX2 stays an EX option, OFF** (no gain; the exe would need an AVX2 CPU).
+
+### 27.6 Runs (Thu 26 Nov 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`; LuciDin's yes; LuciDin drove; run tables per handoff item 7)
+
+| Run | Start | Build | What | Result |
+|---|---|---|---|---|
+| 1 | 13:13:24 | As-Shipped + counters | boot, FMV skipped, CONTINUE, save room, cave corridor | 27.5; closed by LuciDin at about 110 s (the run script's own output was cut short by a pipe, so it did not close the window itself); no fault in the log |
+| 2 | 13:15:32 | LTCG + counters | the same | 27.5; closed by the script at 150 s; no fault |
+| 3 | 13:18:27 | AVX2 + counters | the same | 27.5; closed by LuciDin at 120 s; no fault |
+| 4 | 13:20:43 | final, `PS2X_GS_PRESENT=check`, `PS2X_GS_RASTER=check` | boot, logos, FMV, CONTINUE, save room, corridor, camera | 0 mismatches (27.4); closed by LuciDin at 100 s in the corridor |
+
+Logs `C:\rs\recomp\er145_r*_stdout.txt` / `_stderr.txt` / `_script.txt`, shots `C:\rs\recomp\shots\er145_r*`, run
+script `C:\rs\recomp\scripts\er145_run.ps1` (`er143_run.ps1` plus `-Exe` and `-Present`).
+
+### 27.7 Files
+
+| File | What |
+|---|---|
+| `patches/er145_gs_present.patch` | the change (SHA-1 in `patches/README.md`); working copy `C:\rs\recomp\patches\` |
+| `tools/recomp/ER-145_gs_present.md` | the change, the switch, the build options |
+| `C:\rs\recomp\work_er145\` | `pre\` (files before ER-145), `pre_bin\` (ER-253's replay exe), `b0_bin\` (digest timer only), `b1_bin\`, `b2_bin\`, `final_bin_v1\` (no buffer reuse), `final_bin\`, `final3_bin\`, `final_game\`, `ltcg_bin\`, `avx2_bin\`, `ltcg_avx2_bin\`, `diag_as\` / `diag_ltcg\` / `diag_avx2\` (the live timing builds), `b2_src_er145_gs_present.inl`, `a\` / `b\` (patch base and result), `applytest\`, `revtest\`, `prof\`, `scripts\` (`replay_all.sh`, `matrix.sh`, `abparts.sh`, `abbuilds.sh`, `latchms.py`, `profile.sh`, `prof_report.py`, `make_patch.sh`, `build_er145.bat`, `er145_diag.py`, `edit_*.py`), `logs\` |
+
+### 27.8 Not verified / Unconfirmed / left open
+
+- VU1's results under LTCG or AVX2 are not compared bit for bit (needs ER-139's compare mode). The GS replays are
+  identical with both.
+- One live run per build and one save. The save room and corridor numbers are medians of 27-66 samples, but there is no
+  in-run A/B (build flags cannot switch in-run), so run-to-run drift is not separated out. FPS steps by 60/n.
+- The presenter's live time was not measured (no counter on the presenter thread); 27.2's live figures are estimates
+  from the replay times and the latch rate.
+- The page set's size in the captures was not counted; 1.1 MiB is computed from the formula.
+- Two-circuit output (both CRTs merged), field-mode presentation and the black-frame fallback are covered by reading
+  and check mode only; which of them the game uses was not counted (the page set covers them all).
+- Why LTCG makes the FromSoftware logo's drawing 12% slower was not traced.
+- The run-4 route did not reach the pause menu (LuciDin closed it in the corridor), so the menus' latches were checked
+  in the replays only (four menu captures).
+- `ps2x_tests` not run.

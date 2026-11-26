@@ -1,0 +1,583 @@
+diff -ruN --binary a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-26 04:15:40.102540200 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-26 04:15:49.422714200 -0500
+@@ -594,6 +594,22 @@
+     target_link_options(er142_gs_replay PRIVATE "/FORCE:MULTIPLE")
+ endif()
+ 
++# ER-145 local (Ringsmith): build studies for the runtime library, both OFF by default (spike 27).
++# PS2X_RUNTIME_LTCG=ON: ps2_runtime compiled with /GL and the game and the replay tool linked with /LTCG (whole-program
++# optimisation of the runtime; /fp:precise and every other flag unchanged).
++# PS2X_RUNTIME_AVX2=ON: ps2_runtime compiled with /arch:AVX2 (an EX option: the build then needs an AVX2 CPU).
++option(PS2X_RUNTIME_LTCG "Compile ps2_runtime with /GL and link with /LTCG (RelWithDebInfo)" OFF)
++option(PS2X_RUNTIME_AVX2 "Compile ps2_runtime with /arch:AVX2 (RelWithDebInfo)" OFF)
++if(MSVC AND PS2X_RUNTIME_LTCG)
++    target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/GL>)
++    set_property(TARGET ps2_runtime APPEND PROPERTY STATIC_LIBRARY_OPTIONS $<$<CONFIG:RelWithDebInfo>:/LTCG>)
++    target_link_options(ps2EntryRunner PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>)
++    target_link_options(er142_gs_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>)
++endif()
++if(MSVC AND PS2X_RUNTIME_AVX2)
++    target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/arch:AVX2>)
++endif()
++
+ # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
+ if(MSVC)
+     target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-26 03:57:46.849673200 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-26 04:26:12.961669800 -0500
+@@ -52,6 +52,22 @@
+     void Er143SetFastRaster(bool on) { m_er143Fast = on; }
+     bool Er143FastRaster() const { return m_er143Fast; }
+ 
++    // ER-145 local (Ringsmith): the presenter's latch with less work and the same frames (er145_gs_present.inl).
++    // PS2X_GS_PRESENT: unset or 1 = on, 0 = the original latch, check = on, each latch compared with the original.
++    enum class Er145Mode : int
++    {
++        Off = 0,
++        On = 1,
++        Check = 2,
++    };
++    static Er145Mode Er145ModeFromEnv();
++    static const char *Er145ModeName(Er145Mode mode);
++    using Er145PageMask = std::array<uint64_t, 8>; // one bit per 8 KiB page of local memory
++    static void Er145PresentPages(const GSPresentationRequest &request, Er145PageMask &mask);
++    void Er145SnapshotPages(std::vector<uint8_t> &out, const Er145PageMask &mask, bool poison) const;
++    PresentationFrame Er145PresentFromSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request,
++                                               std::vector<uint8_t> &recycle);
++
+ private:
+     static bool ClearFramebufferWrites(const GSContext &context);
+     void ResetUnlocked();
+@@ -121,4 +137,10 @@
+     alignas(64) std::array<uint32_t, 256> m_er143Clut{};
+     std::vector<uint16_t> m_er143ColumnU; // per-sprite scratch: each column's texture coordinate
+     std::vector<float> m_er143ColumnS;
++
++    // ER-145 local: set only on Er145PresentFromSnapshot's own snapshot backend.
++    bool Er145CopyFrame(const GSFrameReg &frame, uint32_t width, uint32_t height, std::vector<uint8_t> &outPixels,
++                        bool preserveAlpha, bool frameBaseIsPages, uint32_t sourceOriginX, uint32_t sourceOriginY) const;
++    bool m_er145Fast = false;
++    std::vector<uint8_t> m_er145Recycle; // the last frame's buffer, taken by the single-source path
+ };
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/gs_frontend.h b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_frontend.h	2026-11-26 03:57:46.860741900 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_frontend.h	2026-11-26 04:07:10.767767100 -0500
+@@ -177,6 +177,8 @@
+     void er141Drain();
+     int er141Mode() const;
+     void er141Report(const char *when);
++    // ER-145 local: the presenter check (PS2X_GS_PRESENT=check): latches compared with the original, mismatches.
++    void er145Report(const char *when) const;
+ 
+ private:
+     // ER-141 local: every frontend call into the raster backend goes through these. With the GS thread on they queue
+@@ -306,6 +308,12 @@
+     uint64_t m_er141Mismatches = 0;
+     uint64_t m_er141PaddingOnly = 0; // backend state blobs that differ in struct padding only
+     std::atomic<uint64_t> m_er141ClearMispredicts{0};
++
++    // ER-145 local: PS2X_GS_PRESENT=check counters (presenter thread only)
++    static void er145CheckFrame(const PresentationFrame &frame, const PresentationFrame &original, uint64_t &checks,
++                                uint64_t &mismatches);
++    uint64_t m_er145Checks = 0;
++    uint64_t m_er145Mismatches = 0;
+ };
+ 
+ #endif
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/er145_gs_present.inl b/ps2xRuntime/src/lib/gs/er145_gs_present.inl
+--- a/ps2xRuntime/src/lib/gs/er145_gs_present.inl	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/er145_gs_present.inl	2026-11-26 04:26:12.956928000 -0500
+@@ -0,0 +1,242 @@
++// ER-145 local (Ringsmith): the presenter's latch with less work and the same presented frames (included at the end of
++// gs_cpu_backend.cpp, so it shares that file's helpers). PS2X_GS_PRESENT: unset or 1 = on, 0 = the original code,
++// check = on, with every latch also converted the original way from a full snapshot and compared.
++//
++// What changes is only how much work a latch does, never what it shows:
++// - The VRAM snapshot copies only the 8 KiB pages the conversion can read (Er145PresentPages): for every frame
++//   PresentFromLocalMemory may read (both display circuits, the preferred source, and the two context frames it falls
++//   back to when a display base is 0), each page its pixel rectangle covers and the page after it (a block base that
++//   is not page aligned spills into the next page: Address = page * PixelsPerPage + table[block % 32][y][x], whose
++//   entry reaches at most 31 blocks past the page), wrapped at 4 MiB as Read wraps the byte address. The other pages
++//   of the snapshot buffer are stale and never read. Check mode fills them with a poison byte before each copy, so a
++//   read outside the set would show as a mismatch.
++// - CopyFrameToHostRgba's local-memory path reads with PixelStorageTraits<psm>::Read and the same table as the
++//   ReadCT32 / ReadCT24 / ReadCT16 / ReadCT16S it called through m_readVramFuncs (inlined instead of called per pixel),
++//   stores the same four bytes per pixel, and zeroes only the bytes it does not write (the original zeroed the whole
++//   640 x 512 buffer first, then wrote the rectangle). Widths over 640 or heights over 512 take the original code.
++// - The presented frame's 1.25 MiB buffer is reused from latch to latch instead of being allocated (and its pages
++//   faulted in) and freed each time; every byte of it is rewritten.
++// Tried and dropped (no gain measured): taking the page and the swizzle-table row once per run of pixels (the
++// compiler already does as well with Read inlined).
++
++GSCpuBackend::Er145Mode GSCpuBackend::Er145ModeFromEnv()
++{
++    static const Er145Mode mode = []
++    {
++        const char *v = std::getenv("PS2X_GS_PRESENT");
++        if (!v || !*v)
++            return Er145Mode::On;
++        if (std::strcmp(v, "0") == 0)
++            return Er145Mode::Off;
++        if (std::strcmp(v, "check") == 0)
++            return Er145Mode::Check;
++        return Er145Mode::On;
++    }();
++    return mode;
++}
++
++const char *GSCpuBackend::Er145ModeName(Er145Mode mode)
++{
++    switch (mode)
++    {
++    case Er145Mode::Off:
++        return "off (the original latch)";
++    case Er145Mode::Check:
++        return "check (each latch compared with the original)";
++    default:
++        return "on";
++    }
++}
++
++namespace
++{
++
++    // Marks every page the pixel rectangle (ox, oy, width, height) of a frame can touch, and the page after each.
++    void er145MarkFrame(GSCpuBackend::Er145PageMask &mask, const GSFrameReg &frame, bool frameBaseIsPages,
++                        uint32_t ox, uint32_t oy, uint32_t width, uint32_t height)
++    {
++        uint32_t pageW = 0u, pageH = 0u;
++        switch (frame.psm)
++        {
++        case GS_PSM_CT32:
++        case GS_PSM_CT24:
++            pageW = 64u;
++            pageH = 32u;
++            break;
++        case GS_PSM_CT16:
++        case GS_PSM_CT16S:
++            pageW = 64u;
++            pageH = 64u;
++            break;
++        default:
++            return; // CopyFrameToHostRgba reads nothing for other formats
++        }
++        if (width == 0u || height == 0u)
++            return;
++        // As CopyFrameToHostRgba: block base, buffer width in units of 64 pixels (0 means the host frame's).
++        const uint32_t basePtr = frameBaseIsPages ? GSInternal::framePageBaseToBlock(frame.fbp) : frame.fbp;
++        const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
++        const uint32_t pagesPerRow = (fbw * 64u) / pageW; // PageId's row term, (bw * 64) / page width
++        const uint32_t basePage = basePtr / 32u;           // PageId's base / BlocksPerPage
++        const uint32_t tx0 = ox / pageW, tx1 = (ox + width - 1u) / pageW;
++        const uint32_t ty0 = oy / pageH, ty1 = (oy + height - 1u) / pageH;
++        for (uint32_t ty = ty0; ty <= ty1; ++ty)
++            for (uint32_t tx = tx0; tx <= tx1; ++tx)
++            {
++                const uint32_t page = basePage + ty * pagesPerRow + tx;
++                for (uint32_t k = 0u; k < 2u; ++k)
++                {
++                    const uint32_t p = (page + k) & 511u;
++                    mask[p >> 6u] |= 1ull << (p & 63u);
++                }
++            }
++    }
++
++    template <GSMem::PixelStorageMode P>
++    void er145CopyRows(const uint8_t *vram, uint32_t basePtr, uint32_t fbw, uint32_t ox, uint32_t oy, uint32_t width,
++                       uint32_t height, bool preserveAlpha, uint8_t *out)
++    {
++        using Traits = GSMem::PixelStorageTraits<P>;
++        const auto &table = GSMem::PageTable<P>();
++        for (uint32_t y = 0; y < height; ++y)
++        {
++            uint8_t *dst = out + static_cast<size_t>(y) * kHostFrameWidth * 4u;
++            const uint32_t sy = oy + y;
++            for (uint32_t x = 0; x < width; ++x)
++            {
++                const uint32_t sx = ox + x;
++                uint32_t px;
++                if constexpr (P == GSMem::C32 || P == GSMem::C24)
++                {
++                    const uint32_t color = static_cast<uint32_t>(Traits::Read(table, vram, basePtr, fbw, sx, sy));
++                    // dst = color's bytes 0-2, then its byte 3 (CT32 with alpha kept) or 255
++                    px = (P == GSMem::C32 && preserveAlpha) ? color : ((color & 0x00FFFFFFu) | 0xFF000000u);
++                }
++                else
++                {
++                    const uint16_t color = static_cast<uint16_t>(Traits::Read(table, vram, basePtr, fbw, sx, sy));
++                    const uint32_t r = color & 31u;
++                    const uint32_t g = (color >> 5u) & 31u;
++                    const uint32_t b = (color >> 10u) & 31u;
++                    const uint32_t a = preserveAlpha ? ((color & 0x8000u) ? 0x80u : 0u) : 255u;
++                    px = ((r << 3u) | (r >> 2u)) | (((g << 3u) | (g >> 2u)) << 8u) | (((b << 3u) | (b >> 2u)) << 16u) |
++                         (a << 24u);
++                }
++                std::memcpy(dst + x * 4u, &px, 4u);
++            }
++            if (width < kHostFrameWidth)
++                std::memset(dst + width * 4u, 0, (kHostFrameWidth - width) * 4u);
++        }
++        if (height < kHostFrameHeight)
++            std::memset(out + static_cast<size_t>(height) * kHostFrameWidth * 4u, 0,
++                        static_cast<size_t>(kHostFrameHeight - height) * kHostFrameWidth * 4u);
++    }
++}
++
++void GSCpuBackend::Er145PresentPages(const GSPresentationRequest &request, Er145PageMask &mask)
++{
++    mask.fill(0ull);
++    // The decode of PresentFromLocalMemory, and every frame it may read with the size it may read it at.
++    const GSPmodeState pmode = decodePmode(request.pmode);
++    const GSFrameReg displayFrame1 = decodeDisplayFrame(request.dispfb1);
++    const GSFrameReg displayFrame2 = decodeDisplayFrame(request.dispfb2);
++    const GSDisplayReadOrigin origin1 = decodeDisplayReadOrigin(request.dispfb1);
++    const GSDisplayReadOrigin origin2 = decodeDisplayReadOrigin(request.dispfb2);
++    uint32_t width1 = 0u, height1 = 0u, width2 = 0u, height2 = 0u;
++    decodeDisplaySize(request.display1, width1, height1);
++    decodeDisplaySize(request.display2, width2, height2);
++    const bool valid1 = pmode.enableCrt1 && hasDisplaySetup(request.display1, displayFrame1);
++    const bool valid2 = pmode.enableCrt2 && hasDisplaySetup(request.display2, displayFrame2);
++    if (!valid1 && !valid2)
++        return;
++    // Full heights (the field-line read takes (height + 1) / 2 of them): a superset.
++    const uint32_t maxW = std::max(valid1 ? width1 : 0u, valid2 ? width2 : 0u);
++    const uint32_t maxH = std::max(valid1 ? height1 : 0u, valid2 ? height2 : 0u);
++    auto display = [&](const GSFrameReg &frame, const GSDisplayReadOrigin &origin, uint32_t w, uint32_t h)
++    {
++        er145MarkFrame(mask, frame, true, origin.x, origin.y, w, h);
++        if (frame.fbp == 0u) // the black-frame fallback reads the context frames
++            for (const GSFrameReg &candidate : request.contextFrames)
++                er145MarkFrame(mask, candidate, true, 0u, 0u, maxW, maxH);
++    };
++    if (valid1)
++        display(displayFrame1, origin1, width1, height1);
++    if (valid2)
++        display(displayFrame2, origin2, width2, height2);
++    if (request.hasPreferredSource)
++        er145MarkFrame(mask, request.preferredSource, false, 0u, 0u, maxW, maxH);
++}
++
++void GSCpuBackend::Er145SnapshotPages(std::vector<uint8_t> &out, const Er145PageMask &mask, bool poison) const
++{
++    std::lock_guard<std::mutex> lock(m_mutex);
++    if (!m_vram || m_vramSize == 0u)
++    {
++        out.clear();
++        return;
++    }
++    if (m_vramSize != GSMem::MEMORY_SIZE)
++    {
++        // not the 4 MiB layout the page set is computed for: the whole of it, as SnapshotVram
++        out.resize(m_vramSize);
++        std::memcpy(out.data(), m_vram, m_vramSize);
++        return;
++    }
++    out.resize(m_vramSize);
++    if (poison)
++        std::memset(out.data(), 0xA5, out.size());
++    // runs of consecutive marked pages, one memcpy each
++    uint32_t p = 0u;
++    while (p < 512u)
++    {
++        if (!((mask[p >> 6u] >> (p & 63u)) & 1ull))
++        {
++            ++p;
++            continue;
++        }
++        uint32_t end = p + 1u;
++        while (end < 512u && ((mask[end >> 6u] >> (end & 63u)) & 1ull))
++            ++end;
++        std::memcpy(out.data() + static_cast<size_t>(p) * 8192u, m_vram + static_cast<size_t>(p) * 8192u,
++                    static_cast<size_t>(end - p) * 8192u);
++        p = end;
++    }
++}
++
++PresentationFrame GSCpuBackend::Er145PresentFromSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request,
++                                                        std::vector<uint8_t> &recycle)
++{
++    if (snapshot.empty())
++        return {};
++
++    thread_local GSCpuBackend snapshotBackend; // its own, so the original PresentFromSnapshot's stays as it was
++    snapshotBackend.m_er145Fast = true;
++    snapshotBackend.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
++    snapshotBackend.m_er145Recycle.swap(recycle);
++    PresentationFrame frame = snapshotBackend.PresentFromLocalMemory(request);
++    snapshotBackend.m_er145Recycle.clear(); // a buffer the single-source path did not take is not kept
++    snapshotBackend.m_er145Recycle.shrink_to_fit();
++    return frame;
++}
++
++bool GSCpuBackend::Er145CopyFrame(const GSFrameReg &frame, uint32_t width, uint32_t height, std::vector<uint8_t> &outPixels,
++                                  bool preserveAlpha, bool frameBaseIsPages, uint32_t sourceOriginX,
++                                  uint32_t sourceOriginY) const
++{
++    if (width > kHostFrameWidth || height > kHostFrameHeight)
++        return false;
++    void (*rows)(const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, uint8_t *) = nullptr;
++    switch (frame.psm)
++    {
++    case GS_PSM_CT32: rows = er145CopyRows<GSMem::C32>; break;
++    case GS_PSM_CT24: rows = er145CopyRows<GSMem::C24>; break;
++    case GS_PSM_CT16: rows = er145CopyRows<GSMem::C16>; break;
++    case GS_PSM_CT16S: rows = er145CopyRows<GSMem::C16S>; break;
++    default: return false; // the original clears the buffer and fails
++    }
++    const uint32_t basePtr = frameBaseIsPages ? GSInternal::framePageBaseToBlock(frame.fbp) : frame.fbp;
++    const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
++    outPixels.resize(kHostFrameWidth * kHostFrameHeight * 4u);
++    rows(m_vram, basePtr, fbw, sourceOriginX, sourceOriginY, width, height, preserveAlpha, outPixels.data());
++    return true;
++}
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-26 03:57:46.641927800 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-26 04:26:12.965144600 -0500
+@@ -2161,6 +2161,11 @@
+     if (!m_vram || m_vramSize == 0u)
+         return false;
+ 
++    // ER-145 local: the same pixels with inlined reads and no full clear (er145_gs_present.inl)
++    if (m_er145Fast && useLocalMemoryLayout &&
++        Er145CopyFrame(frame, width, height, outPixels, preserveAlpha, frameBaseIsPages, sourceOriginX, sourceOriginY))
++        return true;
++
+     outPixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
+     const uint32_t baseBytes = frameBaseIsPages ? frame.fbp * 8192u : frame.fbp * 256u;
+     const uint32_t basePtr = frameBaseIsPages ? GSInternal::framePageBaseToBlock(frame.fbp) : frame.fbp;
+@@ -2366,6 +2371,8 @@
+     result.width = valid1 ? width1 : width2;
+     result.height = valid1 ? height1 : height2;
+     GSFrameReg selected = displayFrame;
++    if (m_er145Fast)
++        result.pixels.swap(m_er145Recycle); // ER-145 local: reuse the last frame's buffer (every byte is rewritten)
+     if (!copySource(displayFrame, origin, result.width, fieldLines ? (result.height + 1u) / 2u : result.height, true, false, selected,
+                     result.pixels, result.usedPreferred))
+         return {};
+@@ -2381,3 +2388,6 @@
+ 
+ // ER-143 local (Ringsmith): the faster rasteriser, in this file's scope so it shares its helpers.
+ #include "er143_gs_raster.inl"
++
++// ER-145 local (Ringsmith): the presenter's latch with less work.
++#include "er145_gs_present.inl"
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-26 03:57:46.647229800 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-26 04:30:33.967772200 -0500
+@@ -129,6 +129,7 @@
+         kEr141ClearFb,       // GSContext, u32 rgba, u8 predicted result
+         kEr141WriteVram,     // u32 psm, base, bw, x, y, value
+         kEr141Snapshot,      // std::vector<uint8_t> * (the presenter waits for it)
++        kEr145SnapshotPages, // ER-145 local: std::vector<uint8_t> *target, *full (check mode, else null), page mask, u8 poison
+     };
+     static_assert(std::is_trivially_copyable_v<GSPrimitiveBatch>, "batch is copied as bytes");
+     static_assert(std::is_trivially_copyable_v<GSTex0Reg> && std::is_trivially_copyable_v<GSTexClutReg>, "");
+@@ -650,6 +651,14 @@
+     uint64_t er141End = 0u;
+     thread_local std::vector<uint8_t> er141Snapshot;
+     PresentationFrame er141ShadowFrame{};
++    // ER-145 local: the pages the conversion can read are copied instead of all 4 MiB, the conversion is faster,
++    // and the frame buffer is reused (er145_gs_present.inl); check mode also converts a full snapshot the original way.
++    const GSCpuBackend::Er145Mode er145Mode = GSCpuBackend::Er145ModeFromEnv();
++    const bool er145Check = er145Mode == GSCpuBackend::Er145Mode::Check;
++    GSCpuBackend *er145Cpu = nullptr;
++    GSCpuBackend::Er145PageMask er145Mask{};
++    thread_local std::vector<uint8_t> er145Full;  // check mode: the full snapshot
++    thread_local std::vector<uint8_t> er145Spare; // the last presented frame's buffer, for reuse
+     {
+         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+         if (!m_backend || !m_privRegs)
+@@ -661,12 +670,24 @@
+             return;
+         }
+         request = buildPresentationRequestUnlocked();
++        if (er145Mode != GSCpuBackend::Er145Mode::Off)
++            er145Cpu = dynamic_cast<GSCpuBackend *>(m_backend.get());
++        if (er145Cpu)
++            GSCpuBackend::Er145PresentPages(request, er145Mask);
+         if (m_er141)
+         {
+             beFlush();
+             beSync(GSSyncReason::Presentation);
+             std::vector<uint8_t> *target = &er141Snapshot;
+-            er141Put(m_er141->begin(kEr141Snapshot, sizeof(target)), target);
++            if (er145Cpu)
++            {
++                std::vector<uint8_t> *full = er145Check ? &er145Full : nullptr;
++                const uint8_t poison = er145Check ? 1u : 0u;
++                uint8_t *p = m_er141->begin(kEr145SnapshotPages, sizeof(target) + sizeof(full) + sizeof(er145Mask) + 1u);
++                er141Put(er141Put(er141Put(er141Put(p, target), full), er145Mask), poison);
++            }
++            else
++                er141Put(m_er141->begin(kEr141Snapshot, sizeof(target)), target);
+             er141End = m_er141->commit();
+             er141Worker = m_er141.get();
+             if (m_er141Shadow)
+@@ -678,7 +699,14 @@
+     if (er141Worker)
+     {
+         er141Worker->waitConsumed(er141End);
+-        frame = m_backend->PresentFromSnapshot(er141Snapshot, request);
++        if (er145Cpu)
++        {
++            frame = er145Cpu->Er145PresentFromSnapshot(er141Snapshot, request, er145Spare);
++            if (er145Check)
++                er145CheckFrame(frame, m_backend->PresentFromSnapshot(er145Full, request), m_er145Checks, m_er145Mismatches);
++        }
++        else
++            frame = m_backend->PresentFromSnapshot(er141Snapshot, request);
+         if (m_er141Mode == static_cast<int>(er141::Mode::Check))
+         {
+             std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+@@ -700,7 +728,25 @@
+     else
+     {
+         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+-        if (m_backend)
++        if (m_backend && er145Cpu)
++        {
++            // ER-145 local: the snapshot under the backend lock (as Present's), the conversion outside it. Check mode
++            // takes both snapshots under the state lock too, so the game thread cannot draw between them.
++            m_backend->Flush();
++            m_backend->Sync(GSSyncReason::Presentation);
++            {
++                std::unique_lock<std::recursive_mutex> both(m_stateMutex, std::defer_lock);
++                if (er145Check)
++                    both.lock();
++                er145Cpu->Er145SnapshotPages(er141Snapshot, er145Mask, er145Check);
++                if (er145Check)
++                    er145Cpu->SnapshotVram(er145Full);
++            }
++            frame = er145Cpu->Er145PresentFromSnapshot(er141Snapshot, request, er145Spare);
++            if (er145Check)
++                er145CheckFrame(frame, er145Cpu->PresentFromSnapshot(er145Full, request), m_er145Checks, m_er145Mismatches);
++        }
++        else if (m_backend)
+         {
+             m_backend->Flush();
+             m_backend->Sync(GSSyncReason::Presentation);
+@@ -716,6 +762,8 @@
+     const bool usedPreferred = frame.usedPreferred;
+     {
+         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
++        if (er145Cpu)
++            er145Spare.swap(m_hostPresentationFrame); // ER-145 local: keep the old buffer for the next latch
+         m_hostPresentationFrame = std::move(frame.pixels);
+         m_hostPresentationWidth = width;
+         m_hostPresentationHeight = height;
+@@ -2322,6 +2370,17 @@
+         be->SnapshotVram(*target);
+         break;
+     }
++    case kEr145SnapshotPages: // ER-145 local: queued only when the backend is the CPU backend
++    {
++        std::vector<uint8_t> *target = nullptr, *full = nullptr;
++        GSCpuBackend::Er145PageMask mask{};
++        uint8_t poison = 0u;
++        er141Get(er141Get(er141Get(er141Get(p, target), full), mask), poison);
++        static_cast<GSCpuBackend *>(be)->Er145SnapshotPages(*target, mask, poison != 0u);
++        if (full)
++            be->SnapshotVram(*full);
++        break;
++    }
+     default:
+         std::cerr << "[er141] unknown GS thread command " << cmd << std::endl;
+         break;
+@@ -2344,6 +2403,7 @@
+     {
+         s_announced = true;
+         std::cerr << "[er143] rasteriser: " << GSCpuBackend::Er143ModeName(er143Mode) << std::endl;
++        std::cerr << "[er145] presenter: " << GSCpuBackend::Er145ModeName(GSCpuBackend::Er145ModeFromEnv()) << std::endl;
+         std::cerr << "[er141] GS thread: " << er141::modeName(mode);
+         if (mode != er141::Mode::Off && !supported)
+             std::cerr << "; not supported by this raster backend, single thread";
+@@ -2375,6 +2435,33 @@
+     m_er141Mode = static_cast<int>(mode);
+ }
+ 
++// ER-145 local: compares a latch's frame with the original conversion of a full snapshot (PS2X_GS_PRESENT=check).
++void GS::er145CheckFrame(const PresentationFrame &frame, const PresentationFrame &original, uint64_t &checks,
++                         uint64_t &mismatches)
++{
++    ++checks;
++    const bool same = frame.pixels == original.pixels && frame.width == original.width && frame.height == original.height &&
++                      frame.displayFbp == original.displayFbp && frame.sourceFbp == original.sourceFbp &&
++                      frame.usedPreferred == original.usedPreferred;
++    if (!same)
++    {
++        ++mismatches;
++        if (mismatches <= 10u)
++            std::cerr << "[er145] CHECK MISMATCH at latch " << checks << ": " << frame.width << "x" << frame.height
++                      << " fbp " << frame.displayFbp << "/" << frame.sourceFbp << " vs original " << original.width << "x"
++                      << original.height << " fbp " << original.displayFbp << "/" << original.sourceFbp << std::endl;
++    }
++    if (checks % 3600u == 0u)
++        std::cerr << "[er145] presenter check: " << checks << " latches, " << mismatches << " mismatches" << std::endl;
++}
++
++void GS::er145Report(const char *when) const
++{
++    if (GSCpuBackend::Er145ModeFromEnv() == GSCpuBackend::Er145Mode::Check)
++        std::cout << "[er145] " << when << ": presenter check " << m_er145Checks << " latches, " << m_er145Mismatches
++                  << " mismatches" << std::endl;
++}
++
+ void GS::er141Stop()
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+diff -ruN --binary a/ps2xRuntime/tools/er142_gs_replay.cpp b/ps2xRuntime/tools/er142_gs_replay.cpp
+--- a/ps2xRuntime/tools/er142_gs_replay.cpp	2026-11-26 03:58:42.981342800 -0500
++++ b/ps2xRuntime/tools/er142_gs_replay.cpp	2026-11-26 04:07:10.768811400 -0500
+@@ -350,7 +350,7 @@
+ 
+     const uint32_t toolMxcsr = er142::readMxcsr();
+     std::vector<uint8_t> scratch;
+-    std::vector<double> times, latchTimes;
++    std::vector<double> times, latchTimes, digestTimes; // ER-145 local: digestTimes
+     std::vector<std::string> endHashes;
+     bool allMatch = true;
+     std::vector<uint8_t> lastVram;
+@@ -366,6 +366,7 @@
+         uint64_t latchMismatch = 0, resultMismatch = 0, l2hMismatch = 0;
+         int64_t firstMismatch = -1;
+         double latchSeconds = 0.0;
++        double digestSeconds = 0.0; // ER-145 local: the share of latchSeconds spent hashing the presented frame (the tool's check, not presenter work)
+         std::vector<uint8_t> latchChain; // ER-141 local: every presented frame's digest, in order
+ 
+         er142::writeMxcsr(startMxcsr);
+@@ -402,8 +403,10 @@
+                 const auto l0 = std::chrono::steady_clock::now();
+                 regs->vsyncTick.store(o.a, std::memory_order_release);
+                 gs->latchHostPresentationFrame();
++                const auto d0 = std::chrono::steady_clock::now();
+                 er142::PresentDigest dg{};
+                 gs->er142PresentationDigest(dg);
++                digestSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - d0).count();
+                 latchSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - l0).count();
+                 {
+                     const uint32_t f[5] = {dg.width, dg.height, dg.displayFbp, dg.sourceFbp, dg.pixelBytes};
+@@ -483,12 +486,13 @@
+         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+         times.push_back(ms);
+         latchTimes.push_back(latchSeconds * 1000.0);
++        digestTimes.push_back(digestSeconds * 1000.0);
+         endHashes.push_back(er142::hex(sha, 32));
+         const bool repOk = liveMatch && latchMismatch == 0 && resultMismatch == 0 && l2hMismatch == 0;
+         allMatch = allMatch && repOk;
+ 
+         std::cout << "replay " << rep + 1 << ": " << ms << " ms (latches " << latchSeconds * 1000.0
+-                  << " ms), end VRAM SHA-256 " << endHashes.back() << (liveMatch ? " = live" : " != LIVE")
++                  << " ms), digest " << digestSeconds * 1000.0 << " ms, end VRAM SHA-256 " << endHashes.back() << (liveMatch ? " = live" : " != LIVE")
+                   << ", latch mismatches " << latchMismatch << ", result mismatches " << resultMismatch
+                   << ", local-to-host mismatches " << l2hMismatch << ", presented frames SHA-256 "
+                   << er142::hex(chainSha, 32).substr(0, 16);
+@@ -526,6 +530,7 @@
+               << gs->er141Mode() << "\n";
+     if (gs->er141Mode() != 0)
+         gs->er141Report("replay");
++    gs->er145Report("replay"); // ER-145 local: PS2X_GS_PRESENT=check results
+ 
+     if (!dumpVram.empty())
+     {
