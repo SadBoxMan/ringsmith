@@ -9,6 +9,7 @@ Usage (python -I er177_gs_diff.py ...):
   mutate  SRC DST --op N --byte K [--xor V]   copy SRC to DST with byte K of op record N's payload XORed with V
           SRC DST --vram end|start --addr X [--xor V]   ... or one byte of the end / start local memory
                                     (for testing this tool only; DST is game data too: keep it out of git)
+  selftest                          ER-232: check the field-by-field backend-state compare on made-up captures
 
 diff / summary options:
   --ignore LIST   comma list of: mxcsr (Mxcsr records), priv (Priv records), ticks (VBlank ticks: header start
@@ -16,6 +17,9 @@ diff / summary options:
                   vram (end local memory). Ignored records are dropped from both streams before they are paired.
   --max N         diff: list up to N differing ops / VRAM regions (default 8)
   --frames        summary: also one line per frame (frames split at the Priv records that change DISPFB1)
+  --raw-state     compare the backend-state blob byte for byte, struct padding included (the v1 behaviour,
+                  kept for one release). Default (ER-232): field by field; padding bytes are counted, not reported
+                  as a difference
 
 Exit status: 0 = no difference (after --ignore), 1 = a difference, 2 = file or usage error.
 Format: tools/recomp/ER-142_gs_capture.md "File format, version 1"; this tool: tools/recomp/ER-177_gs_diff.md.
@@ -26,6 +30,7 @@ import os
 import shutil
 import struct
 import sys
+import tempfile
 
 MAGIC = b'ER142GSC'
 VERSION = 1
@@ -64,6 +69,124 @@ GS_BLOCK = 256   # GS local memory block (bytes)
 
 class CaptureError(Exception):
     pass
+
+
+# ---- ER-232: the CPU backend state blob (layout "CPU1") ----
+# Written by GSCpuBackend::SaveCaptureState (ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp:770-787, C:\rs\recomp\game_build
+# as read Thu 26 Nov 2026; patch er142_gs_capture). The same fields GS::er141CompareBackendStates compares
+# (gs/gs_frontend.cpp:2562-2624, patch er141_gs_thread). Structs go in as raw bytes (er142Put, gs_cpu_backend.cpp:
+# 752-757), so their padding bytes are in the blob and hold whatever the memory held.
+# Struct members: include/runtime/gs/gs_types.h. Offsets inside the structs: offsetof / sizeof printed by MSVC x64
+# (/std:c++20) from that header, Thu 26 Nov 2026; the sizes are also checked against each capture's layout fingerprint.
+
+BE_TAG = b'CPU1'               # kEr142CpuStateTag 0x31555043 (gs_cpu_backend.cpp:750, written :774)
+
+BE_CLUT_OFF = 4                # m_clut, std::array<uint16_t, 512> (gs_cpu_backend.h:109; written .cpp:775)
+BE_CBP_OFF = 1028              # m_clutCbp, std::array<uint32_t, 2> (gs_cpu_backend.h:110; .cpp:776)
+BE_PAGE_OFF = 1036             # texture page cache bytes, kPageSize 8192 (gs_texture_page_cache.h:13; .cpp:778-779)
+BE_PAGEBASE_OFF = 9228         # TexturePageCache::PageBase(), written as 4 bytes (.cpp:780)
+BE_CMD_OFF = 9232              # m_transfer, GSTransferCommand, 36 bytes (gs_cpu_backend.h:113; .cpp:781)
+BE_STATE_OFF = 9268            # m_transferState, GSTransferSnapshot, 32 bytes (gs_cpu_backend.h:114; .cpp:782)
+BE_L2HSIZE_OFF = 9300          # u64 m_localToHostBuffer.size() (.cpp:783)
+BE_L2H_OFF = 9308              # the buffer bytes (.cpp:784); then u64 m_localToHostReadPos (.cpp:785)
+
+# (name, offset inside the struct, size); the comment is the member's line in gs_types.h
+BE_CMD_FIELDS = [
+    ('bitbltbuf.sbp', 0, 4),    # 210 (GSBitBltBuf, 208-216; at 0 in GSTransferCommand, 261)
+    ('bitbltbuf.sbw', 4, 1),    # 211
+    ('bitbltbuf.spsm', 5, 1),   # 212; bytes 6-7 padding
+    ('bitbltbuf.dbp', 8, 4),    # 213
+    ('bitbltbuf.dbw', 12, 1),   # 214
+    ('bitbltbuf.dpsm', 13, 1),  # 215; bytes 14-15 padding
+    ('trxpos.ssax', 16, 2),     # 220 (GSTrxPos, 218-225; at 16, 262)
+    ('trxpos.ssay', 18, 2),     # 221
+    ('trxpos.dsax', 20, 2),     # 222
+    ('trxpos.dsay', 22, 2),     # 223
+    ('trxpos.dir', 24, 1),      # 224; byte 25 padding
+    ('trxreg.rrw', 26, 2),      # 229 (GSTrxReg, 227-231; at 26, 263)
+    ('trxreg.rrh', 28, 2),      # 230; bytes 30-31 padding
+    ('direction', 32, 4),       # 264
+]
+BE_STATE_FIELDS = [             # GSTransferSnapshot, gs_types.h 267-275
+    ('x', 0, 4),                # 269
+    ('y', 4, 4),                # 270
+    ('totalPixels', 8, 4),      # 271
+    ('copiedPixels', 12, 4),    # 272
+    ('direction', 16, 4),       # 273; bytes 20-23 padding
+    ('localToHostPendingBytes', 24, 8),  # 274 (size_t)
+]
+BE_CMD_PADDING = [6, 7, 14, 15, 25, 30, 31]
+BE_STATE_PADDING = [20, 21, 22, 23]
+BE_PADDING = [BE_CMD_OFF + i for i in BE_CMD_PADDING] + [BE_STATE_OFF + i for i in BE_STATE_PADDING]
+# sizeof values the offsets above hold for, by name in the capture's layout fingerprint
+BE_SIZES = {'GSBitBltBuf': 16, 'GSTrxPos': 10, 'GSTrxReg': 4, 'GSTransferCommand': 36, 'GSTransferSnapshot': 32}
+
+
+def be_layout_problem(blob, layout):
+    """None if the blob can be read with the layout above, else the reason it cannot."""
+    for name, size in BE_SIZES.items():
+        i = LAYOUT_NAMES.index(name)
+        if i >= len(layout) or layout[i] != size:
+            return 'sizeof(%s) in the capture is %s, this tool knows %d' % (
+                name, layout[i] if i < len(layout) else 'missing', size)
+    if blob[:4] != BE_TAG:
+        return 'tag is not CPU1'
+    if len(blob) < BE_L2H_OFF + 8:
+        return 'blob too short (%d bytes)' % len(blob)
+    n = struct.unpack_from('<Q', blob, BE_L2HSIZE_OFF)[0]
+    if len(blob) != BE_L2H_OFF + n + 8:
+        return 'blob is %d bytes, its local-to-host size %d implies %d' % (len(blob), n, BE_L2H_OFF + n + 8)
+    return None
+
+
+def be_fields(blob):
+    """(name, offset, size, element size or 0) of every field of a blob that be_layout_problem accepts."""
+    n = struct.unpack_from('<Q', blob, BE_L2HSIZE_OFF)[0]
+    f = [('layout tag', 0, 4, 0),
+         ('CLUT buffer m_clut', BE_CLUT_OFF, 1024, 2),
+         ('CBP0 / CBP1 m_clutCbp', BE_CBP_OFF, 8, 4),
+         ('texture page cache bytes', BE_PAGE_OFF, 8192, 1),
+         ('texture page cache page base', BE_PAGEBASE_OFF, 4, 0)]
+    f += [('transfer command ' + name, BE_CMD_OFF + o, s, 0) for name, o, s in BE_CMD_FIELDS]
+    f += [('transfer state ' + name, BE_STATE_OFF + o, s, 0) for name, o, s in BE_STATE_FIELDS]
+    f += [('local-to-host buffer size', BE_L2HSIZE_OFF, 8, 0),
+          ('local-to-host buffer', BE_L2H_OFF, n, 1),
+          ('local-to-host read position', BE_L2H_OFF + n, 8, 0)]
+    return f
+
+
+def be_compare(a, b):
+    """Field-by-field compare of two blobs be_layout_problem accepts: (lines naming differing fields, offsets of
+    differing padding bytes)."""
+    lines = []
+    # fields are matched by name: the read position moves when the local-to-host sizes differ
+    fb = {f[0]: f for f in be_fields(b)}
+    for name, off, size, elem in be_fields(a):
+        _, off_b, size_b, _ = fb[name]
+        xa, xb = a[off:off + size], b[off_b:off_b + size_b]
+        if xa == xb:
+            continue
+        if elem == 0:
+            lines.append('backend state, %s (blob byte %d): A 0x%0*X / B 0x%0*X' %
+                         (name, off, size * 2, int.from_bytes(xa, 'little'),
+                          size_b * 2, int.from_bytes(xb, 'little')))
+            continue
+        d = first_diff(xa, xb)
+        i = d // elem
+        count = sum(1 for k in range(0, min(len(xa), len(xb)), elem) if xa[k:k + elem] != xb[k:k + elem])
+        extra = ', lengths %d / %d' % (len(xa), len(xb)) if len(xa) != len(xb) else ''
+        lines.append('backend state, %s: %d element(s) differ%s; first [%d] (blob byte %d): A %s / B %s' %
+                     (name, count, extra, i, off + i * elem, xa[i * elem:i * elem + 8].hex() or '(none)',
+                      xb[i * elem:i * elem + 8].hex() or '(none)'))
+    pad = [o for o in BE_PADDING if a[o] != b[o]]
+    return lines, pad
+
+
+def padding_text(pad):
+    where = ['%d (transfer %s +%d)' % ((o, 'command', o - BE_CMD_OFF) if o < BE_STATE_OFF else
+                                       (o, 'state', o - BE_STATE_OFF)) for o in pad]
+    return ('backend state: %d struct padding byte(s) differ, not counted as a difference: blob byte %s' %
+            (len(pad), ', '.join(where)))
 
 
 def reg_name(r):
@@ -419,9 +542,18 @@ def records_equal(ra, rb, ignore):
     return ra.payload == rb.payload
 
 
-def compare_start(a, b, ignore):
-    """Lines naming start-state differences."""
+def raw_blob_line(name, xa, xb):
+    d = first_diff(xa, xb)
+    if d < 0:
+        return None
+    return ('%s: first differing byte %d of %d / %d (A %s / B %s)' %
+            (name, d, len(xa), len(xb), xa[d:d + 8].hex(), xb[d:d + 8].hex()))
+
+
+def compare_start(a, b, ignore, raw_state=False):
+    """(lines naming start-state differences, differing backend-state padding offsets, which are not differences)."""
     out = []
+    pad = []
     if a.layout != b.layout:
         for i, (x, y) in enumerate(zip(a.layout, b.layout)):
             if x != y:
@@ -439,17 +571,27 @@ def compare_start(a, b, ignore):
         if x != y and not (i == PRIV_TICK and 'ticks' in ignore):
             out.append('start privileged register %s: A 0x%016X / B 0x%016X' % (PRIV_NAMES[i], x, y))
     if 'start' not in ignore:
-        for name, xa, xb in (('frontend state (FE01)', a.fe, b.fe), ('backend state (CPU1)', a.be, b.be)):
-            d = first_diff(xa, xb)
-            if d >= 0:
-                out.append('%s: first differing byte %d of %d / %d (A %s / B %s)' %
-                           (name, d, len(xa), len(xb), xa[d:d + 8].hex(), xb[d:d + 8].hex()))
-    return out
+        line = raw_blob_line('frontend state (FE01)', a.fe, b.fe)
+        if line:
+            out.append(line)
+        if a.be != b.be:
+            problem = None
+            if not raw_state:
+                problem = be_layout_problem(a.be, a.layout) or be_layout_problem(b.be, b.layout)
+            if raw_state or problem:
+                if problem:
+                    out.append('backend state: not compared field by field (%s); byte compare:' % problem)
+                out.append(raw_blob_line('backend state (CPU1)', a.be, b.be))
+            else:
+                lines, pad = be_compare(a.be, b.be)
+                out += lines
+    return out, pad
 
 
 class Result:
     def __init__(self):
         self.start = []
+        self.padding = []      # differing backend-state padding offsets (not a difference)
         self.first_op = None   # (index A, index B, lines)
         self.op_diffs = 0
         self.len_a = self.len_b = 0
@@ -462,9 +604,9 @@ class Result:
         return bool(self.start or self.first_op or self.vram_start or self.vram_end)
 
 
-def compare(a, b, ignore):
+def compare(a, b, ignore, raw_state=False):
     res = Result()
-    res.start = compare_start(a, b, ignore)
+    res.start, res.padding = compare_start(a, b, ignore, raw_state)
     if 'start' not in ignore:
         res.vram_start = vram_regions(a.vram0, b.vram0)
     if 'vram' not in ignore:
@@ -516,6 +658,8 @@ def print_diff(a, b, res, maxn, ignore):
     print('Start state: %s' % ('equal' if not res.start and not res.vram_start else 'DIFFERS'))
     for line in res.start:
         print('  ' + line)
+    if res.padding:
+        print('  note: ' + padding_text(res.padding))
     if res.vram_start:
         nbytes = sum(r[2] for r in res.vram_start)
         print('  start local memory: %d region(s), %d bytes differ; first:' % (len(res.vram_start), nbytes))
@@ -625,14 +769,15 @@ def cmd_info(args):
 def cmd_diff(args):
     ignore = parse_ignore(args.ignore)
     a, b = Capture(args.a), Capture(args.b)
-    res = compare(a, b, ignore)
+    res = compare(a, b, ignore, args.raw_state)
     print_diff(a, b, res, args.max, ignore)
     return 1 if res.differs else 0
 
 
 def summary_line(name, a, b, res):
+    note = '  (%d backend-state padding byte(s) differ, not counted)' % len(res.padding) if res.padding else ''
     if not res.differs:
-        return '%-40s IDENTICAL  ops %d' % (name, res.len_a)
+        return '%-40s IDENTICAL  ops %d%s' % (name, res.len_a, note)
     parts = []
     if res.start or res.vram_start:
         parts.append('start state (%d item(s), %d VRAM bytes)' %
@@ -648,7 +793,7 @@ def summary_line(name, a, b, res):
         r0 = res.vram_end[0]
         parts.append('end VRAM %d bytes in %d region(s), first 0x%06X' %
                      (sum(r[2] for r in res.vram_end), len(res.vram_end), r0[0]))
-    return '%-40s DIFFERENT  %s' % (name, '; '.join(parts))
+    return '%-40s DIFFERENT  %s%s' % (name, '; '.join(parts), note)
 
 
 def cmd_summary(args):
@@ -667,7 +812,7 @@ def cmd_summary(args):
     any_diff = False
     for pa, pb in pairs:
         a, b = Capture(pa), Capture(pb)
-        res = compare(a, b, ignore)
+        res = compare(a, b, ignore, args.raw_state)
         any_diff |= res.differs
         name = os.path.basename(pa) if os.path.basename(pa) == os.path.basename(pb) else \
             '%s ~ %s' % (os.path.basename(pa), os.path.basename(pb))
@@ -721,6 +866,91 @@ def cmd_mutate(args):
     return 0
 
 
+def synthetic_backend(l2h=b'\x11\x22\x33\x44'):
+    """A made-up CPU1 blob (no game data): every byte nonzero-patterned, l2h as the local-to-host buffer."""
+    head = bytearray((i * 7 + 3) & 0xFF for i in range(BE_L2HSIZE_OFF))
+    head[:4] = BE_TAG
+    return bytes(head) + struct.pack('<Q', len(l2h)) + l2h + struct.pack('<Q', 2)
+
+
+def synthetic_capture(path, backend, layout=None):
+    """A minimal valid format-v1 capture with no op records and 256 bytes of "local memory"."""
+    layout = layout or [BE_SIZES.get(n, 1) for n in LAYOUT_NAMES]
+    vram = bytes(256)
+    blob = lambda x: struct.pack('<I', len(x)) + x
+    out = MAGIC + struct.pack('<II', VERSION, len(layout)) + struct.pack('<%dI' % len(layout), *layout)
+    out += blob(b'') + struct.pack('<QIII', 0, 1, 1, 0) + struct.pack('<20Q', *([0] * 20))
+    out += blob(b'FE01') + blob(backend) + blob(vram) + struct.pack('<QQ', 0, 0) + blob(vram)
+    out += hashlib.sha256(vram).digest()
+    with open(path, 'wb') as f:
+        f.write(out)
+
+
+def flip(blob, *offsets):
+    b = bytearray(blob)
+    for o in offsets:
+        b[o] ^= 0x5A
+    return bytes(b)
+
+
+def cmd_selftest(args):
+    failures = []
+    count = [0]
+
+    def check(ok, what):
+        count[0] += 1
+        if not ok:
+            failures.append(what)
+
+    base = synthetic_backend()
+    # every byte of the blob is either a named field or listed padding, never both
+    covered = [0] * len(base)
+    for _, off, size, _ in be_fields(base):
+        for i in range(off, off + size):
+            covered[i] += 1
+    for o in BE_PADDING:
+        covered[o] += 1
+    check(all(c == 1 for c in covered), 'fields + padding do not cover each blob byte exactly once')
+    # padding only: no difference, all bytes counted
+    lines, pad = be_compare(base, flip(base, *BE_PADDING))
+    check(lines == [] and pad == BE_PADDING, 'padding-only blobs reported: %s / %s' % (lines, pad))
+    # every field: reported alone, by its name, for a change in its first and in its last byte
+    for name, off, size, _ in be_fields(base):
+        if name in ('layout tag', 'local-to-host buffer size'):
+            continue  # changing these makes the blob unreadable / another length: tested below
+        for o in (off, off + size - 1):
+            lines, pad = be_compare(base, flip(base, o))
+            check(len(lines) == 1 and ('backend state, %s' % name) in lines[0] and not pad,
+                  'change at byte %d (%s) reported as %s' % (o, name, lines))
+    lines, _ = be_compare(base, synthetic_backend(b'\x11\x22\x33\x44\x55'))
+    check([x.split(':')[0].split(' (')[0] for x in lines] ==
+          ['backend state, local-to-host buffer size', 'backend state, local-to-host buffer'],
+          'a longer local-to-host buffer reported as %s' % lines)
+    # whole captures, as diff / summary see them
+    with tempfile.TemporaryDirectory() as d:
+        def run(be, raw=False, layout=None):
+            pa, pb = os.path.join(d, 'a.er142gs'), os.path.join(d, 'b.er142gs')
+            synthetic_capture(pa, base, layout)
+            synthetic_capture(pb, be, layout)
+            return compare(Capture(pa), Capture(pb), set(), raw)
+        r = run(flip(base, *BE_PADDING))
+        check(not r.differs and len(r.padding) == len(BE_PADDING), 'padding-only captures differ: %s' % r.start)
+        r = run(flip(base, *BE_PADDING), raw=True)
+        check(r.differs and 'first differing byte %d ' % BE_PADDING[0] in r.start[0],
+              '--raw-state did not report the padding byte: %s' % r.start)
+        r = run(flip(base, BE_CMD_OFF + 8, BE_CMD_OFF + 6))
+        check(r.differs and len(r.start) == 1 and 'transfer command bitbltbuf.dbp' in r.start[0] and
+              r.padding == [BE_CMD_OFF + 6], 'dbp + padding change: %s / %s' % (r.start, r.padding))
+        r = run(flip(base, 0))
+        check(r.differs and 'not compared field by field' in r.start[0], 'bad tag: %s' % r.start)
+        r = run(flip(base, BE_CMD_OFF + 6), layout=[1] * len(LAYOUT_NAMES))
+        check(r.differs and 'not compared field by field' in r.start[0], 'unknown struct sizes: %s' % r.start)
+    for f in failures:
+        print('FAIL: ' + f)
+    print('selftest: %d checks, %d failed' % (count[0], len(failures)))
+    return 1 if failures else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='ER-177: compare ER-142 GS captures (format v1).')
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -733,12 +963,14 @@ def main(argv=None):
     p.add_argument('b')
     p.add_argument('--ignore', default='')
     p.add_argument('--max', type=int, default=8)
+    p.add_argument('--raw-state', action='store_true', help='byte compare of the backend state (v1)')
     p.set_defaults(fn=cmd_diff)
     p = sub.add_parser('summary')
     p.add_argument('files', nargs='*')
     p.add_argument('--dirs', nargs=2, metavar=('DIR_A', 'DIR_B'))
     p.add_argument('--ignore', default='')
     p.add_argument('--frames', action='store_true')
+    p.add_argument('--raw-state', action='store_true', help='byte compare of the backend state (v1)')
     p.set_defaults(fn=cmd_summary)
     p = sub.add_parser('mutate')
     p.add_argument('src')
@@ -749,6 +981,8 @@ def main(argv=None):
     p.add_argument('--addr', type=lambda s: int(s, 0))
     p.add_argument('--xor', type=lambda s: int(s, 0), default=1)
     p.set_defaults(fn=cmd_mutate)
+    p = sub.add_parser('selftest')
+    p.set_defaults(fn=cmd_selftest)
     args = ap.parse_args(argv)
     try:
         return args.fn(args)
