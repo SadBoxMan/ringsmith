@@ -1,0 +1,278 @@
+diff -ruN --binary a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-27 15:19:33.459438800 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-27 16:46:41.812351500 -0500
+@@ -628,9 +628,17 @@
+ # compiled into the game and the VU1 replay tool from src/runner_vu1/; without files there nothing is registered.
+ file(GLOB PS2X_RUNNER_VU1_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/runner_vu1/*.cpp")
+ if(PS2X_RUNNER_VU1_SRC)
+-    target_sources(ps2EntryRunner PRIVATE ${PS2X_RUNNER_VU1_SRC})
+-    target_sources(er139_vu1_replay PRIVATE ${PS2X_RUNNER_VU1_SRC})
+-    target_include_directories(ps2EntryRunner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu)
++    # ER-259 local (Ringsmith): the generated files build as their own object library, so each keeps its own
++    # #pragma fenv_access (on) (no unity build, no precompiled header) and gets /Ob2 (the game's runner uses /Ob1);
++    # /fp:precise and every other flag as the runtime's. ER-145's LTCG / AVX2 study options are mirrored below.
++    add_library(ps2_runner_vu1 OBJECT ${PS2X_RUNNER_VU1_SRC})
++    target_include_directories(ps2_runner_vu1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu)
++    target_link_libraries(ps2_runner_vu1 PRIVATE ps2_runtime)
++    if(MSVC)
++        target_compile_options(ps2_runner_vu1 PRIVATE $<$<CONFIG:RelWithDebInfo>:/Ob2>)
++    endif()
++    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ps2_runner_vu1>)
++    target_sources(er139_vu1_replay PRIVATE $<TARGET_OBJECTS:ps2_runner_vu1>)
+ endif()
+ 
+ # ER-145 local (Ringsmith): build studies for the runtime library, both OFF by default (spike 27).
+@@ -646,9 +654,15 @@
+     target_link_options(er142_gs_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>)
+     target_link_options(er139_vu1_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>) # ER-257 local
+     target_link_options(er139_vu1_tests PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>) # ER-258 local
++    if(TARGET ps2_runner_vu1)
++        target_compile_options(ps2_runner_vu1 PRIVATE $<$<CONFIG:RelWithDebInfo>:/GL>) # ER-259 local
++    endif()
+ endif()
+ if(MSVC AND PS2X_RUNTIME_AVX2)
+     target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/arch:AVX2>)
++    if(TARGET ps2_runner_vu1)
++        target_compile_options(ps2_runner_vu1 PRIVATE $<$<CONFIG:RelWithDebInfo>:/arch:AVX2>) # ER-259 local
++    endif()
+ endif()
+ 
+ # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
+diff -ruN --binary a/ps2xRuntime/include/runtime/ps2_vu1_recomp.h b/ps2xRuntime/include/runtime/ps2_vu1_recomp.h
+--- a/ps2xRuntime/include/runtime/ps2_vu1_recomp.h	2026-11-27 15:13:38.147341300 -0500
++++ b/ps2xRuntime/include/runtime/ps2_vu1_recomp.h	2026-11-27 16:45:33.528153700 -0500
+@@ -106,6 +106,38 @@
+ 
+         // The interpreter's flushPipelines (commits everything left in cycle order, finishes the XGKICK).
+         void flush();
++
++        // ER-259 local (Ringsmith): what the generated programs (tools/recomp/vu1recomp) use beyond the calls above.
++        // The scheduler bookkeeping as raw pointers into the interpreter, written directly by the generated code (once
++        // per stretch of pairs, exactly the values the interpreter would hold): ready cycles and latest-write marks
++        // (VF arrays indexed reg * 4 + component), the write sequence, ER-104's commit hint, the EFU resource cycle,
++        // the working clip, the last upper word and the old-VI branch backup.
++        struct Book
++        {
++            uint64_t *vfReady, *viReady, *accReady;
++            uint64_t *vfLatest, *viLatest, *accLatest;
++            uint64_t *nextWriteSequence, *nextCommitCycle, *efuResourceReady;
++            uint32_t *workingClip, *currentUpper;
++            int32_t *branchBackupValue;
++            uint8_t *branchBackupReg;
++            bool *branchBackupValid;
++        };
++        Book book();
++        // A bail-out with the interpreter's own queue layout: queue slot `slot` gets exactly these fields (and is
++        // valid); nothing else changes (no bookkeeping, no commit hint: the caller writes those).
++        void putVf(uint32_t slot, uint64_t readyCycle, uint64_t sequence, uint8_t reg, uint8_t laneMask, const float value[4]);
++        void putVi(uint32_t slot, uint64_t readyCycle, uint64_t sequence, uint8_t reg, int32_t value);
++        void putAcc(uint32_t slot, uint64_t readyCycle, uint64_t sequence, uint8_t laneMask, const float value[4]);
++        void putFlags(uint32_t slot, const FlagEntry &entry);
++        void putQ(uint64_t readyCycle, float value, uint32_t statusDi);
++        void putP(uint32_t slot, uint64_t readyCycle, float value);
++        // XGKICK: n PATH1 cycles at once (progressXgkick n times; it does nothing once the transfer has ended).
++        // Returns whether a transfer is still active.
++        bool xgkickCycles(uint64_t n);
++        // The packet an XGKICK at qwordAddress would send if VU1 data memory stays as it is now: its first byte in data
++        // memory and its size, from the GIF tags exactly as progressXgkick reads them. False if the interpreter's
++        // transfer would stop with an error (a tag or packet past the 64 KiB buffer) or not start.
++        bool xgkickScan(uint32_t qwordAddress, uint32_t &sourceByte, uint32_t &totalBytes) const;
+     };
+ 
+     using ProgramFn = Exit (*)(Ctx &ctx, uint32_t entryPc);
+diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-11-27 15:23:05.120040100 -0500
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-11-27 16:46:23.577177300 -0500
+@@ -6,6 +6,7 @@
+ #include "runtime/ps2_vu1.h"
+ #include "er139_vu1_capture.h"
+ #include "ps2_vu1_recomp_detail.h"
++#include "ps2_vu1_exact.h" // ER-259 local: gifTagBytes (the XGKICK pre-scan)
+ 
+ #include <algorithm>
+ #include <cctype>
+@@ -248,6 +249,119 @@
+         static bool xgkickActive(const V &v) { return v.m_xgkick.active; }
+         static void flush(V &v) { v.flushPipelines(); }
+ 
++        // ER-259 local: raw bookkeeping, slot-exact queue entries, XGKICK cycles and pre-scan.
++        static Ctx::Book book(V &v)
++        {
++            static_assert(sizeof(v.m_vfReady) == 32u * 4u * sizeof(uint64_t), "m_vfReady must be contiguous");
++            static_assert(sizeof(v.m_vfLatestWrite) == 32u * 4u * sizeof(uint64_t), "m_vfLatestWrite must be contiguous");
++            return {&v.m_vfReady[0][0], v.m_viReady.data(), v.m_accReady.data(),
++                    &v.m_vfLatestWrite[0][0], v.m_viLatestWrite.data(), v.m_accLatestWrite.data(),
++                    &v.m_nextWriteSequence, &v.m_nextCommitCycle, &v.m_efuResourceReady,
++                    &v.m_workingClip, &v.m_currentUpperInstruction,
++                    &v.m_viBranchBackupValue, &v.m_viBranchBackupReg, &v.m_viBranchBackupValid};
++        }
++        static void putVf(V &v, uint32_t slot, uint64_t ready, uint64_t sequence, uint8_t reg, uint8_t laneMask, const float value[4])
++        {
++            auto &w = v.m_vfWritePipeline[slot % V::kMaxPendingVfWrites];
++            w = {};
++            w.valid = true;
++            w.readyCycle = ready;
++            w.sequence = sequence;
++            w.reg = reg;
++            w.laneMask = laneMask;
++            std::copy(value, value + 4, w.value.begin());
++        }
++        static void putVi(V &v, uint32_t slot, uint64_t ready, uint64_t sequence, uint8_t reg, int32_t value)
++        {
++            auto &w = v.m_viWritePipeline[slot % V::kMaxPendingViWrites];
++            w = {};
++            w.valid = true;
++            w.readyCycle = ready;
++            w.sequence = sequence;
++            w.reg = reg;
++            w.value = value;
++        }
++        static void putAcc(V &v, uint32_t slot, uint64_t ready, uint64_t sequence, uint8_t laneMask, const float value[4])
++        {
++            auto &w = v.m_accWritePipeline[slot % V::kMaxPendingAccWrites];
++            w = {};
++            w.valid = true;
++            w.readyCycle = ready;
++            w.sequence = sequence;
++            w.laneMask = laneMask;
++            std::copy(value, value + 4, w.value.begin());
++        }
++        static void putFlags(V &v, uint32_t slot, const Ctx::FlagEntry &e)
++        {
++            auto &f = v.m_flagPipeline[slot % V::kMaxFlagEntries];
++            f = {};
++            f.valid = true;
++            f.issueCycle = e.issueCycle;
++            f.readyCycle = e.readyCycle;
++            f.mac = e.mac;
++            f.status = e.status;
++            f.extraSticky = e.extraSticky;
++            f.clip = e.clip;
++            f.writesMac = e.writesMac;
++            f.writesStatus = e.writesStatus;
++            f.writesSticky = e.writesSticky;
++            f.writesClip = e.writesClip;
++        }
++        static void putQ(V &v, uint64_t ready, float value, uint32_t statusDi)
++        {
++            v.m_fdiv = {};
++            v.m_fdiv.valid = true;
++            v.m_fdiv.readyCycle = ready;
++            v.m_fdiv.value = value;
++            v.m_fdiv.statusDi = statusDi & 0x30u;
++        }
++        static void putP(V &v, uint32_t slot, uint64_t ready, float value)
++        {
++            auto &e = v.m_efu[slot % 2u];
++            e = {};
++            e.valid = true;
++            e.readyCycle = ready;
++            e.value = value;
++        }
++        static bool xgkickCycles(V &v, uint64_t n)
++        {
++            for (uint64_t k = 0; k < n && v.m_xgkick.active; ++k)
++                v.progressXgkick();
++            return v.m_xgkick.active;
++        }
++        // The tag walk of progressXgkick without copying: a tag at every primitive's start, its size from
++        // gifTagBytes, the same two buffer-limit stops, the end at the first EOP tag.
++        static bool xgkickScan(const V &v, uint32_t q, uint32_t &src, uint32_t &total)
++        {
++            const uint8_t *d = v.m_activeVuData;
++            const uint32_t size = v.m_activeVuDataSize;
++            if (v.m_unit != V::Unit::VU1 || !d || size < 16u)
++                return false;
++            src = (q * 16u) % size;
++            constexpr uint32_t kBuffer = V::XgkickPipeline::kBufferSize;
++            uint32_t offset = 0;
++            for (;;)
++            {
++                if (offset > kBuffer - 16u)
++                    return false;
++                uint8_t tag[8];
++                for (uint32_t i = 0; i < 8u; ++i)
++                    tag[i] = d[(src + offset + i) % size];
++                uint64_t tagLo = 0;
++                std::memcpy(&tagLo, tag, sizeof(tagLo));
++                uint64_t tagBytes = 0;
++                bool eop = false;
++                if (!vu1x::gifTagBytes(tagLo, tagBytes, eop) || tagBytes > kBuffer - offset)
++                    return false;
++                offset += static_cast<uint32_t>(tagBytes);
++                if (eop)
++                {
++                    total = offset;
++                    return true;
++                }
++            }
++        }
++
+         static void summarise(const V::InstructionUsage &u, UsageSummary &o)
+         {
+             o = {};
+@@ -333,6 +447,16 @@
+     void Ctx::xgkickCycle() { Access::xgkickCycle(*vu); }
+     bool Ctx::xgkickActive() const { return Access::xgkickActive(*vu); }
+     void Ctx::flush() { Access::flush(*vu); }
++    // ER-259 local
++    Ctx::Book Ctx::book() { return Access::book(*vu); }
++    void Ctx::putVf(uint32_t slot, uint64_t r, uint64_t q, uint8_t reg, uint8_t m, const float value[4]) { Access::putVf(*vu, slot, r, q, reg, m, value); }
++    void Ctx::putVi(uint32_t slot, uint64_t r, uint64_t q, uint8_t reg, int32_t value) { Access::putVi(*vu, slot, r, q, reg, value); }
++    void Ctx::putAcc(uint32_t slot, uint64_t r, uint64_t q, uint8_t m, const float value[4]) { Access::putAcc(*vu, slot, r, q, m, value); }
++    void Ctx::putFlags(uint32_t slot, const FlagEntry &e) { Access::putFlags(*vu, slot, e); }
++    void Ctx::putQ(uint64_t r, float value, uint32_t di) { Access::putQ(*vu, r, value, di); }
++    void Ctx::putP(uint32_t slot, uint64_t r, float value) { Access::putP(*vu, slot, r, value); }
++    bool Ctx::xgkickCycles(uint64_t n) { return Access::xgkickCycles(*vu, n); }
++    bool Ctx::xgkickScan(uint32_t q, uint32_t &src, uint32_t &total) const { return Access::xgkickScan(*vu, q, src, total); }
+ 
+     // ==============================================================================================================
+     // Decode check
+diff -ruN --binary a/ps2xRuntime/tools/er139_vu1_replay.cpp b/ps2xRuntime/tools/er139_vu1_replay.cpp
+--- a/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-11-27 15:09:32.599489800 -0500
++++ b/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-11-27 16:55:52.256034100 -0500
+@@ -1,6 +1,8 @@
+ // ER-257 local (Ringsmith; ER-139's build card 1): offline replay of a VU1 run capture (er139_vu1_capture.h).
+ //
+-// er139_vu1_replay <file.er139vu> [--repeat N] [--quiet] [--max-report N]
++// er139_vu1_replay <file.er139vu> [--repeat N] [--quiet] [--max-report N] [--budget CYCLES]
++// (ER-259 local: --budget gives every run that cycle budget instead of the recorded one, to test the budget-stop path
++// with PS2X_VU1_RECOMP=check; the comparison with the live run then differs by design.)
+ //
+ // Feeds every captured run again through VU1Interpreter::run (the same ps2_runtime library the game links): each run
+ // starts from its recorded entry state (VU1State and every scheduler member) and entry data memory, with the micro
+@@ -130,7 +132,7 @@
+ 
+     int usage()
+     {
+-        std::cerr << "usage: er139_vu1_replay <file.er139vu> [--repeat N] [--quiet] [--max-report N]\n";
++        std::cerr << "usage: er139_vu1_replay <file.er139vu> [--repeat N] [--quiet] [--max-report N] [--budget CYCLES]\n";
+         return 2;
+     }
+ }
+@@ -143,6 +145,7 @@
+     int repeat = 3;
+     bool quiet = false;
+     int maxReport = 10;
++    uint32_t budget = 0; // ER-259 local: 0 = each run's recorded budget
+     for (int i = 2; i < argc; ++i)
+     {
+         const std::string a = argv[i];
+@@ -152,6 +155,8 @@
+             quiet = true;
+         else if (a == "--max-report" && i + 1 < argc)
+             maxReport = std::max(0, std::atoi(argv[++i]));
++        else if (a == "--budget" && i + 1 < argc) // ER-259 local: every run with this cycle budget (rare-path test)
++            budget = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
+         else
+             return usage();
+     }
+@@ -388,7 +393,7 @@
+             const uint64_t cyc0 = er139::Vu1Access::cycle(*vu);
+             const auto t0 = std::chrono::steady_clock::now();
+             er139::Vu1Access::run(*vu, mem->getVU1Code(), run.codeSize, mem->getVU1Data(), run.dataSize, *gs,
+-                                  mem.get(), run.maxCycles);
++                                  mem.get(), budget ? budget : run.maxCycles);
+             const auto t1 = std::chrono::steady_clock::now();
+             const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
+             passNs += ns;
