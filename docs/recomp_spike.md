@@ -2429,3 +2429,116 @@ exact arithmetic (design section 7). Build cards ER-139a (capture and replay), E
 ER-139c (generator), optional ER-139d (fast flag paths): design section 8. Evidence scripts
 `tools/recomp/er139_vu_dump.py` and `tools/recomp/er139_vu_sched.py` (their outputs are game data, in
 `C:\rs\recomp\work_er139\out\`).
+
+## 29. ER-257: VU1 run capture and offline replay (ER-139's build card 1) (Thu 26 Nov 2026)
+
+Written by ER-257 (Opus 5.5, medium), Thu 26 Nov 2026, 15:00-20:10 Eastern. ER-139's design (section 28,
+`docs/vu1_recomp_design.md`) asked for a VU1 run capture with an offline replay first (its card "ER-139a"): the proof
+harness for the recompiler cards ER-258 / ER-259, the interpreter half of ER-145's LTCG question, and answers to the
+design's open questions Q1-Q3. Change: the twenty-first local patch `er139_vu1_capture.patch` (diagnostic, off by
+default); how it works and the file format: `tools/recomp/ER-139_vu1_capture.md`.
+
+### 29.1 What was built
+
+- `PS2X_VU1_CAPTURE=<folder>` turns on statistics (every 600 VBlank ticks: runs, VU cycles and host ms per program
+  window and entry kind, game frames counted as DISPFB1 changes), a log line per VIF1 `MPG` upload and per change of
+  micro memory, and F9 / `PS2X_VU1_CAPTURE_AT` capture arming (`PS2X_VU1_CAPTURE_FRAMES` game frames per capture).
+- A capture holds, per VU1 run, the interpreter's whole state at `VU1Interpreter::run`'s entry and exit (366 fields,
+  4,697 bytes plus the XGKICK bytes copied so far; never padding), the VU1 data memory as deltas, every PATH1 packet,
+  and micro memory images.
+- `er139_vu1_replay` (CMake target, `tools/recomp/build_vu1_replay.bat`) replays every run through the same
+  `VU1Interpreter::run` the game links and compares exit state, data memory and packets. `build_vu1_replay.bat ON
+  OFF` / `OFF ON` / `ON ON` builds it with ER-145's LTCG / AVX2 options in separate trees.
+- Run script `C:\rs\recomp\scripts\er257_run.ps1` (er145_run.ps1 plus `-Vu1 <folder>` and `-Vu1Frames N`).
+
+One bug was found and fixed during the card: the recorder wrote the micro memory image only when the code generation
+had changed since the previous run, so a capture armed after boot had none (the first save-room capture,
+`vu1_20261126_161700_1`, is unusable and was left out). Now a capture's first run always records it.
+
+### 29.2 The game is unchanged with the capture off
+
+- ER-145's proof matrix rerun with `er142_gs_replay` linked against the patched `ps2_runtime`: 26 settings x 10 GS
+  captures x 3 replays, every summary line identical to ER-145's references apart from the timings
+  (`C:\rs\recomp\work_er257\logs\sum_fin_*.txt`, compared with `work_er145\logs\sum_fin_*.txt`).
+- With `PS2X_VU1_CAPTURE` unset the hooks cost one test of a plain `bool` per VU1 run, per XGKICK submit and per
+  VIF1 `MPG`. LuciDin saw no change from earlier builds while playing (run 1, with the capture on).
+
+### 29.3 Live runs (LuciDin drove; card 2 = `p.ps2`, muted, secondary monitor, console hidden)
+
+| Run | Route | Captures (`E:\Claude\Project Ringsmith\captures\vu1\`) |
+|---|---|---|
+| 1 (16:15) | boot, CONTINUE, save room | `vu1_20261126_161700_1` (save room; no micro memory image: the bug above) |
+| 2 (16:34) | boot, CONTINUE, save room, cave corridor | `vu1_20261126_163429_1` (save room), `_163454_2` and `_163524_3` (corridor) |
+| 3 (16:45) | boot, NEWGAME, opening cutscene | `vu1_20261126_164622_1` (cutscene, heavy part) |
+
+**Q1 (upload identity): yes.** In every run the seven uploads came at boot (VBlank tick 0, before the first VU1
+run), in ER-102's order 0x1000, 0x0000, 0x0000, 0x2000, 0x1000, 0x0000, 0x3000, each with exactly the SHA-256 of
+one `.vudata` copy (`421c703c...`, `1047e850...`, `8b3e705f...`, `308dc425...`; design section 1). The VIF data
+was a DMA copy (not a pointer into RDRAM); the same bytes sit in RDRAM exactly once each, at the `.vudata` load
+addresses 0x00352EB0 / 0x00353420 / 0x003527A0 / 0x00353900. No later change of micro memory (by `MPG` or EE stores)
+was seen in any of the three runs.
+
+**Q2: programs 0x0000 and 0x3000 never ran** in the scenes covered: 23 ten-second statistics windows over the three
+runs list only 0x1000 and 0x2000. The captures' entry pcs are only 0x1000 / 0x1528 (`MSCAL` / `MSCNT`) and
+0x2000 / 0x26D0. The cutscene ran 0x1000 only. Not covered: combat, menus, world map, later areas.
+
+### 29.4 Replays: 0 differences; runs, cycles and ms per program (Q3)
+
+Every run of the four good captures (29,185 runs) replays to its live exit state, data memory and packets, 3 passes
+each, in **4 builds (as shipped, LTCG, AVX2, LTCG + AVX2) x 3 `PS2X_SPEEDUPS` modes (1, 0, check)**: 0 differences,
+0 ER-104 check violations (`C:\rs\recomp\work_er257\logs\variants.txt`). So the interpreter gives the same bits
+under LTCG and AVX2 (the interpreter half of ER-145's question).
+
+Per program (as-shipped build, replay ms = mean of 3 passes over the 5 captured frames; live ms from the capture):
+
+| Scene | Program, entry | Runs per frame | Cycles per run (min-max) | Replay us per run | Replay ms per frame |
+|---|---|---|---|---|---|
+| Save room | 0x1000 MSCAL | 13 | 835 (345-939) | 104.7 | 1.36 |
+| | 0x1000 MSCNT | 513 | 416 (142-967) | 48.6 | 24.9 |
+| | 0x2000 MSCAL | 1 | 795 | 117.1 | 0.12 |
+| | 0x2000 MSCNT | 113 | 592 (170-2,621) | 66.7 | 7.53 |
+| Cave corridor | 0x1000 MSCAL | 16 | 828 (213-1,467) | 105.4 | 1.69 |
+| | 0x1000 MSCNT | 1,358 | 451 (142-2,023) | 53.8 | 73.1 |
+| | 0x2000 MSCAL | 1 | 795 | 121.1 | 0.12 |
+| | 0x2000 MSCNT | 113 | 592 (170-2,621) | 66.2 | 7.48 |
+| NEWGAME cutscene | 0x1000 MSCAL | 86 | 522 (180-2,061) | 66.6 | 5.73 |
+| | 0x1000 MSCNT | 2,135 | 521 (142-2,023) | 62.2 | 132.7 |
+
+| Scene | Runs per frame | VU cycles per frame | PATH1 packets per frame (KiB) | VU1 ms per frame, live / replay |
+|---|---|---|---|---|
+| Save room | 640 | 292,038 | 1,280 (404.5) | 34.7 / 33.7 |
+| Cave corridor | 1,488 | 692,771 | 2,976 (988.0) | 82.9 / 82.8 |
+| NEWGAME cutscene, heavy part | 2,221 | 1,156,949 | 4,442 (1,676.6) | 139.7 / 136.0 |
+
+- Q3: ER-104's "about 640 runs per frame" is the save room; the "about 250" estimate from its XGKICK rate does not
+  hold. Every run sends exactly two packets. The statistics lines agree with the captures (save room 640.0, corridor
+  1,488-1,619, cutscene 2,205-2,251 runs per frame).
+- At about 0.12 us per VU cycle the interpreter needs about 34 ms per frame in the save room, 83 in the corridor and
+  136-140 in the cutscene: VU1 alone is 2x / 5x / 8x the 16.7 ms budget (design section 7's figures, now measured).
+- Passes per run were not counted; a cycle-model estimate (about 10-14 for the mean run) is **Unconfirmed**.
+
+Replay time per build (median pass, ms; save room / corridor / cutscene; `PS2X_SPEEDUPS=1`):
+
+| Build | Save room | Corridor (capture 2) | Cutscene |
+|---|---|---|---|
+| As shipped | 168.5 | 414.0 | 680.0 |
+| LTCG | 151.3 (-10%) | 362.8 (-12%) | 607.3 (-11%) |
+| AVX2 | 170.6 (+1%) | 399.0 (-4%) | 683.6 (+1%) |
+| LTCG + AVX2 | 153.7 | 370.5 | 612.6 |
+| As shipped, `PS2X_SPEEDUPS=0` | 221.6 | 531.0 | 864.4 |
+
+LTCG makes the VU1 interpreter about 10-12% faster with identical results. Whether LTCG goes on in
+`build_game.bat` is LuciDin's ruling (design Q7), weighing ER-254's 12% slower FromSoftware logo on the GS side.
+
+### 29.5 Not verified / Unconfirmed
+
+- Scenes outside boot / title / save room / cave corridor / NEWGAME cutscene (combat, menus, world map, later areas):
+  Q1 and Q2 hold only for the scenes run.
+- The capture's rare paths: a run that hits the 65,536-cycle budget, an XGKICK error, `MSCNT` after an abnormal
+  stop, a micro memory change inside a capture, `PS2X_VU1_CAPTURE_AT` and captures longer than 5 frames: none
+  occurred or were tried.
+- Live host ms per run includes a few `steady_clock` reads; the per-run timing while recording also includes the
+  packet copy. The replay figures are the clean ones.
+- Passes per run (Unconfirmed estimate above); what each program draws (design section 1's readings stay
+  Unconfirmed).
+- The LTCG / AVX2 game exes were not run live (only the replay tool was built with those options).

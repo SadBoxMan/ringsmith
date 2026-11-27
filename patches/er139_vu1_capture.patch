@@ -1,0 +1,1533 @@
+diff -ruN --binary a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-26 04:15:49.422714200 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-26 15:08:51.203957600 -0500
+@@ -396,6 +396,7 @@
+     src/lib/vu/ps2_vu1_core.cpp
+     src/lib/vu/ps2_vu1_upper.cpp
+     src/lib/vu/ps2_vu1_lower.cpp
++    src/lib/vu/er139_vu1_capture.cpp
+     src/lib/games_database.cpp
+ )
+ 
+@@ -594,6 +595,15 @@
+     target_link_options(er142_gs_replay PRIVATE "/FORCE:MULTIPLE")
+ endif()
+ 
++# ER-257 local (Ringsmith): VU1 run replay (ER-139's capture; links the same ps2_runtime as the game). Not built by
++# default: cmake --build <dir> --target er139_vu1_replay
++add_executable(er139_vu1_replay EXCLUDE_FROM_ALL tools/er139_vu1_replay.cpp)
++target_include_directories(er139_vu1_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu)
++target_link_libraries(er139_vu1_replay PRIVATE ps2_runtime)
++if(MSVC)
++    target_link_options(er139_vu1_replay PRIVATE "/FORCE:MULTIPLE")
++endif()
++
+ # ER-145 local (Ringsmith): build studies for the runtime library, both OFF by default (spike 27).
+ # PS2X_RUNTIME_LTCG=ON: ps2_runtime compiled with /GL and the game and the replay tool linked with /LTCG (whole-program
+ # optimisation of the runtime; /fp:precise and every other flag unchanged).
+@@ -605,6 +615,7 @@
+     set_property(TARGET ps2_runtime APPEND PROPERTY STATIC_LIBRARY_OPTIONS $<$<CONFIG:RelWithDebInfo>:/LTCG>)
+     target_link_options(ps2EntryRunner PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>)
+     target_link_options(er142_gs_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>)
++    target_link_options(er139_vu1_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>) # ER-257 local
+ endif()
+ if(MSVC AND PS2X_RUNTIME_AVX2)
+     target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/arch:AVX2>)
+diff -ruN --binary a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h	2026-11-23 03:55:47.541142400 -0500
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h	2026-11-26 15:08:51.202952200 -0500
+@@ -6,6 +6,7 @@
+ 
+ class GS;
+ class PS2Memory;
++namespace er139 { struct Vu1Access; } // ER-257 local (Ringsmith): VU1 run capture / replay
+ 
+ struct VU1State
+ {
+@@ -63,6 +64,8 @@
+     const VU1State &state() const { return m_state; }
+ 
+ private:
++    friend struct er139::Vu1Access; // ER-257 local (Ringsmith): field-wise state save / load (er139_vu1_capture.h)
++
+     enum Pipeline : uint8_t
+     {
+         PipelineNone = 0,
+diff -ruN --binary a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-24 14:30:17.732389300 -0500
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-26 15:08:51.203957600 -0500
+@@ -6,6 +6,7 @@
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/er142_gs_capture.h"
++#include "vu/er139_vu1_capture.h" // ER-257 local (Ringsmith)
+ #include "runtime/ee_scheduler.h"
+ #include "ThreadNaming.h"
+ #include "Kernel/Stubs/Audio.h"
+@@ -2430,6 +2431,9 @@
+         // ER-142 local: F9 arms a GS capture (only with PS2X_GS_CAPTURE set).
+         if (er142::Capture::on() && IsKeyPressed(KEY_F9))
+             er142::Capture::instance().arm();
++        // ER-257 local: F9 also arms a VU1 capture (only with PS2X_VU1_CAPTURE set).
++        if (er139::Vu1Capture::on() && IsKeyPressed(KEY_F9))
++            er139::Vu1Capture::instance().arm();
+         UploadFrame(frameTex, this, presentWidth, presentHeight);
+ 
+         BeginDrawing();
+diff -ruN --binary a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp	2026-11-22 17:48:24.847216100 -0500
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp	2026-11-26 15:08:51.203957600 -0500
+@@ -1,5 +1,6 @@
+ // Based on Blackline Interactive implementation
+ #include "runtime/ps2_memory.h"
++#include "vu/er139_vu1_capture.h" // ER-257 local (Ringsmith)
+ #include <cstring>
+ 
+ enum VIFCmd : uint8_t
+@@ -478,6 +479,10 @@
+                 {
+                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
+                     markVU1CodeModified();
++                    // ER-257 local: log the upload (only with PS2X_VU1_CAPTURE set).
++                    if (er139::Vu1Capture::on())
++                        er139::Vu1Capture::instance().onMpg(destAddr, data + pos, copyBytes, m_rdram, PS2_RAM_SIZE,
++                                                            getVU1CodeGeneration());
+                 }
+             }
+             pos += mpgBytes;
+diff -ruN --binary a/ps2xRuntime/src/lib/vu/er139_vu1_capture.cpp b/ps2xRuntime/src/lib/vu/er139_vu1_capture.cpp
+--- a/ps2xRuntime/src/lib/vu/er139_vu1_capture.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/vu/er139_vu1_capture.cpp	2026-11-26 20:05:12.384170500 -0500
+@@ -0,0 +1,550 @@
++// ER-257 local (Ringsmith; ER-139's build card 1): VU1 run capture. See er139_vu1_capture.h.
++
++#include "er139_vu1_capture.h"
++
++#include "runtime/gs/er142_gs_capture.h"
++#include "runtime/ps2_memory.h"
++
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <iostream>
++#include <memory>
++#include <sstream>
++
++namespace er139
++{
++    namespace
++    {
++        void put8(std::vector<uint8_t> &o, uint8_t v) { o.push_back(v); }
++        void put16(std::vector<uint8_t> &o, uint16_t v)
++        {
++            for (int i = 0; i < 2; ++i)
++                o.push_back(static_cast<uint8_t>(v >> (8 * i)));
++        }
++        void put32(std::vector<uint8_t> &o, uint32_t v)
++        {
++            for (int i = 0; i < 4; ++i)
++                o.push_back(static_cast<uint8_t>(v >> (8 * i)));
++        }
++        void put64(std::vector<uint8_t> &o, uint64_t v)
++        {
++            for (int i = 0; i < 8; ++i)
++                o.push_back(static_cast<uint8_t>(v >> (8 * i)));
++        }
++        void putBytes(std::vector<uint8_t> &o, const void *p, size_t n)
++        {
++            const uint8_t *b = static_cast<const uint8_t *>(p);
++            o.insert(o.end(), b, b + n);
++        }
++
++        const char *kEntryName[3] = {"other", "MSCAL", "MSCNT"};
++
++        bool readEnvOn()
++        {
++            const char *folder = std::getenv("PS2X_VU1_CAPTURE");
++            return folder != nullptr && folder[0] != '\0';
++        }
++    }
++
++    bool Vu1Capture::s_on = readEnvOn();
++
++    // ---------------------------------------------------------------- state blobs
++
++    void Vu1Access::save(VU1Interpreter &v, std::vector<uint8_t> &out)
++    {
++        visit(v, [&](const char *, int, void *p, size_t n) { putBytes(out, p, n); });
++    }
++
++    bool Vu1Access::load(VU1Interpreter &v, const uint8_t *data, size_t size)
++    {
++        size_t pos = 0;
++        bool ok = true;
++        visit(v, [&](const char *, int, void *p, size_t n)
++              {
++                  if (!ok || pos + n > size)
++                  {
++                      ok = false;
++                      return;
++                  }
++                  std::memcpy(p, data + pos, n);
++                  pos += n;
++              });
++        return ok && pos == size;
++    }
++
++    std::string Vu1Access::firstDifference(const uint8_t *a, size_t aSize, const uint8_t *b, size_t bSize)
++    {
++        auto scratch = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
++        if (!load(*scratch, a, aSize))
++            return "expected state blob malformed";
++        size_t pos = 0;
++        std::string diff;
++        visit(*scratch, [&](const char *name, int idx, void *, size_t n)
++              {
++                  if (!diff.empty())
++                      return;
++                  for (size_t i = 0; i < n; ++i)
++                  {
++                      const size_t at = pos + i;
++                      if (at >= bSize || a[at] != b[at])
++                      {
++                          std::ostringstream s;
++                          s << name;
++                          if (idx >= 0)
++                              s << '[' << idx << ']';
++                          s << " byte " << i;
++                          if (at < bSize)
++                              s << ": expected 0x" << std::hex << static_cast<unsigned>(a[at]) << " got 0x"
++                                << static_cast<unsigned>(b[at]);
++                          else
++                              s << ": replay blob short";
++                          diff = s.str();
++                          return;
++                      }
++                  }
++                  pos += n;
++              });
++        if (diff.empty() && aSize != bSize)
++            diff = "state blob sizes differ";
++        return diff;
++    }
++
++    void Vu1Access::fingerprint(uint32_t &fields, uint32_t &fixedBytes)
++    {
++        auto scratch = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
++        fields = 0;
++        fixedBytes = 0;
++        visit(*scratch, [&](const char *name, int, void *, size_t n)
++              {
++                  ++fields;
++                  if (std::strcmp(name, "xgkick.packet") != 0)
++                      fixedBytes += static_cast<uint32_t>(n);
++              });
++    }
++
++    // ---------------------------------------------------------------- data deltas
++
++    void putDelta(std::vector<uint8_t> &out, const uint8_t *ref, const uint8_t *cur, uint32_t size)
++    {
++        const uint32_t qwords = size / 16u;
++        const size_t countAt = out.size();
++        put32(out, 0u);
++        uint32_t runs = 0;
++        uint32_t q = 0;
++        while (q < qwords)
++        {
++            if (ref != nullptr && std::memcmp(ref + q * 16u, cur + q * 16u, 16u) == 0)
++            {
++                ++q;
++                continue;
++            }
++            uint32_t end = q + 1u;
++            while (end < qwords && end - q < 0xFFFFu &&
++                   (ref == nullptr || std::memcmp(ref + end * 16u, cur + end * 16u, 16u) != 0))
++                ++end;
++            put16(out, static_cast<uint16_t>(q));
++            put16(out, static_cast<uint16_t>(end - q));
++            putBytes(out, cur + q * 16u, (end - q) * 16u);
++            ++runs;
++            q = end;
++        }
++        for (int i = 0; i < 4; ++i)
++            out[countAt + i] = static_cast<uint8_t>(runs >> (8 * i));
++    }
++
++    bool applyDelta(uint8_t *img, uint32_t size, const uint8_t *&p, const uint8_t *end)
++    {
++        if (end - p < 4)
++            return false;
++        uint32_t runs = 0;
++        std::memcpy(&runs, p, 4);
++        p += 4;
++        for (uint32_t r = 0; r < runs; ++r)
++        {
++            if (end - p < 4)
++                return false;
++            uint16_t first = 0, count = 0;
++            std::memcpy(&first, p, 2);
++            std::memcpy(&count, p + 2, 2);
++            p += 4;
++            const size_t bytes = static_cast<size_t>(count) * 16u;
++            if (static_cast<size_t>(first) * 16u + bytes > size || static_cast<size_t>(end - p) < bytes)
++                return false;
++            std::memcpy(img + static_cast<size_t>(first) * 16u, p, bytes);
++            p += bytes;
++        }
++        return true;
++    }
++
++    // ---------------------------------------------------------------- recorder
++
++    Vu1Capture &Vu1Capture::instance()
++    {
++        static Vu1Capture s;
++        return s;
++    }
++
++    Vu1Capture::Vu1Capture()
++    {
++        const char *folder = std::getenv("PS2X_VU1_CAPTURE");
++        if (folder == nullptr || folder[0] == '\0')
++            return;
++        m_live = true;
++        m_folder = folder;
++        if (const char *frames = std::getenv("PS2X_VU1_CAPTURE_FRAMES"))
++        {
++            const long n = std::strtol(frames, nullptr, 10);
++            m_framesWanted = static_cast<uint32_t>(std::max(1L, std::min(600L, n)));
++        }
++        if (const char *at = std::getenv("PS2X_VU1_CAPTURE_AT"))
++            m_armAtTick = std::strtoull(at, nullptr, 10);
++        std::cerr << "[er139] VU1 capture on: folder " << m_folder << ", " << m_framesWanted
++                  << " frame(s) per capture, arm with F9"
++                  << (m_armAtTick != UINT64_MAX ? " or at VBlank tick " + std::to_string(m_armAtTick) : std::string())
++                  << std::endl;
++    }
++
++    void Vu1Capture::setReplaySink(std::vector<std::vector<uint8_t>> *sink)
++    {
++        m_sink = sink;
++        m_live = false;
++        s_on = sink != nullptr || readEnvOn();
++    }
++
++    void Vu1Capture::arm()
++    {
++        if (!m_live)
++            return;
++        if (!m_armed.exchange(true))
++            std::cerr << "[er139] VU1 capture armed (starts at the next frame)" << std::endl;
++    }
++
++    void Vu1Capture::putRecord(Rec kind, const std::vector<uint8_t> &payload)
++    {
++        if (!m_file)
++            return;
++        uint8_t head[5];
++        head[0] = static_cast<uint8_t>(kind);
++        const uint32_t n = static_cast<uint32_t>(payload.size());
++        std::memcpy(head + 1, &n, 4);
++        std::fwrite(head, 1, 5, m_file);
++        if (n)
++            std::fwrite(payload.data(), 1, n, m_file);
++    }
++
++    void Vu1Capture::startCapture()
++    {
++        ++m_captureIndex;
++        std::time_t now = std::time(nullptr);
++        std::tm tmv{};
++#ifdef _WIN32
++        localtime_s(&tmv, &now);
++#else
++        localtime_r(&now, &tmv);
++#endif
++        char stamp[32];
++        std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tmv);
++        char when[40];
++        std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &tmv);
++        m_path = m_folder + "/vu1_" + stamp + "_" + std::to_string(m_captureIndex) + ".er139vu";
++        m_file = std::fopen(m_path.c_str(), "wb");
++        if (!m_file)
++        {
++            std::cerr << "[er139] cannot open " << m_path << "; capture dropped" << std::endl;
++            return;
++        }
++        static char buf[1 << 20];
++        std::setvbuf(m_file, buf, _IOFBF, sizeof(buf));
++
++        std::vector<uint8_t> h;
++        putBytes(h, kMagic, 8);
++        put32(h, kVersion);
++        uint32_t fields = 0, fixedBytes = 0;
++        Vu1Access::fingerprint(fields, fixedBytes);
++        put32(h, fields);
++        put32(h, fixedBytes);
++        put32(h, static_cast<uint32_t>(sizeof(VU1State)));
++        std::ostringstream meta;
++        const char *speed = std::getenv("PS2X_SPEEDUPS");
++        meta << "writer=ER-257 er139_vu1_capture v1\nlocal_time=" << when << "\nPS2X_SPEEDUPS="
++             << (speed ? speed : "") << "\nframes=" << m_framesWanted << "\nstart_tick=" << m_tickNow << "\n";
++        const std::string m = meta.str();
++        put32(h, static_cast<uint32_t>(m.size()));
++        putBytes(h, m.data(), m.size());
++        std::fwrite(h.data(), 1, h.size(), m_file);
++
++        m_recording = true;
++        m_framesDone = 0;
++        m_captureRuns = 0;
++        m_haveLastData = false;
++        m_codeRecorded = false;
++        std::cerr << "[er139] VU1 capture " << m_captureIndex << " started at VBlank tick " << m_tickNow << ": "
++                  << m_path << std::endl;
++    }
++
++    void Vu1Capture::finishCapture()
++    {
++        if (!m_recording)
++            return;
++        std::vector<uint8_t> e;
++        put64(e, m_captureRuns);
++        put32(e, m_framesDone);
++        putRecord(Rec::End, e);
++        const long size = m_file ? std::ftell(m_file) : 0;
++        if (m_file)
++            std::fclose(m_file);
++        m_file = nullptr;
++        m_recording = false;
++        std::cerr << "[er139] VU1 capture " << m_captureIndex << " written: " << m_path << ", " << m_captureRuns
++                  << " runs, " << m_framesDone << " frame(s), " << size << " bytes" << std::endl;
++    }
++
++    void Vu1Capture::noteCode(const uint8_t *code, uint32_t codeSize, uint64_t generation, bool force)
++    {
++        // A capture's first run always records the micro memory, even when it has not changed since boot.
++        if (generation == m_codeGeneration && !force && m_code.size() == codeSize && (!m_recording || m_codeRecorded))
++            return;
++        const bool first = m_code.size() != codeSize;
++        bool changed = first;
++        if (!first)
++        {
++            for (uint32_t w = 0; w < codeSize / 0x1000u; ++w)
++            {
++                if (std::memcmp(m_code.data() + w * 0x1000u, code + w * 0x1000u, 0x1000u) == 0)
++                    continue;
++                changed = true;
++                uint8_t sha[32];
++                er142::sha256(code + w * 0x1000u, 0x1000u, sha);
++                std::cerr << "[er139] micro memory window 0x" << std::hex << (w * 0x1000u) << std::dec
++                          << " changed (generation " << generation << "), SHA-256 of its 4 KiB "
++                          << er142::hex(sha, 32) << std::endl;
++            }
++        }
++        if (changed)
++            m_code.assign(code, code + codeSize);
++        m_codeGeneration = generation;
++        if (m_recording && (changed || !m_codeRecorded))
++        {
++            std::vector<uint8_t> c;
++            put64(c, generation);
++            put32(c, codeSize);
++            putBytes(c, code, codeSize);
++            putRecord(Rec::Code, c);
++            m_codeRecorded = true;
++        }
++    }
++
++    void Vu1Capture::statsLine(uint64_t tick)
++    {
++        uint64_t runs = 0, cycles = 0, ns = 0;
++        for (auto &w : m_stat)
++            for (auto &b : w)
++            {
++                runs += b.runs;
++                cycles += b.cycles;
++                ns += b.ns;
++            }
++        std::ostringstream s;
++        s << "[er139] stats ticks " << m_statStartTick << "-" << tick << ", frames " << m_statFrames << ": runs "
++          << runs << ", VU cycles " << cycles << ", host ms " << (ns / 1.0e6);
++        if (m_statFrames)
++            s << " (per frame: runs " << (double(runs) / m_statFrames) << ", cycles " << (double(cycles) / m_statFrames)
++              << ", ms " << (ns / 1.0e6 / m_statFrames) << ")";
++        for (int w = 0; w < 4; ++w)
++            for (int e = 0; e < 3; ++e)
++            {
++                const Bucket &b = m_stat[w][e];
++                if (!b.runs)
++                    continue;
++                s << "; 0x" << std::hex << (w * 0x1000) << std::dec << ' ' << kEntryName[e] << ' ' << b.runs
++                  << " runs " << b.cycles << " cyc " << (b.ns / 1.0e6) << " ms " << b.packets << " pkts "
++                  << b.packetBytes << " B";
++            }
++        std::cerr << s.str() << std::endl;
++        for (auto &w : m_stat)
++            for (auto &b : w)
++                b = {};
++        m_statFrames = 0;
++        m_statStartTick = tick;
++    }
++
++    void Vu1Capture::beforeRun(VU1Interpreter &v, const uint8_t *code, uint32_t codeSize, const uint8_t *data,
++                               uint32_t dataSize, PS2Memory *memory, uint32_t maxCycles)
++    {
++        if (!m_live)
++            return;
++        const Entry entry = t_entry;
++        t_entry = Entry::Unknown;
++        m_curEntry = static_cast<uint64_t>(entry);
++        m_curWindow = windowOf(v.state().pc);
++        ++m_totalRuns;
++
++        // Frame boundary: DISPFB1 changed since the last run.
++        uint64_t tick = m_tickNow;
++        if (memory)
++        {
++            GSRegisters &regs = memory->gs();
++            tick = regs.vsyncTick.load(std::memory_order_acquire);
++            const uint64_t dispfb1 = regs.dispfb1;
++            bool swapped = false;
++            if (!m_haveDispfb)
++            {
++                m_haveDispfb = true;
++                m_lastDispfb1 = dispfb1;
++            }
++            else if (dispfb1 != m_lastDispfb1)
++            {
++                m_lastDispfb1 = dispfb1;
++                swapped = true;
++            }
++            if (swapped)
++            {
++                ++m_frames;
++                ++m_statFrames;
++                if (m_recording && ++m_framesDone >= m_framesWanted)
++                    finishCapture();
++                if (!m_recording && (m_armed.load() || tick >= m_armAtTick))
++                {
++                    m_armed.store(false);
++                    if (tick >= m_armAtTick)
++                        m_armAtTick = UINT64_MAX;
++                    startCapture();
++                }
++            }
++        }
++        m_tickNow = tick;
++        if (m_statStartTick == UINT64_MAX)
++            m_statStartTick = tick;
++        else if (tick >= m_statStartTick + 600u)
++            statsLine(tick);
++
++        const uint64_t generation = memory ? memory->getVU1CodeGeneration() : 0u;
++        noteCode(code, codeSize, generation, false);
++
++        m_inRun = true;
++        m_packets.clear();
++        m_runCycleIn = Vu1Access::cycle(v);
++        if (m_recording)
++        {
++            m_runBuf.clear();
++            put64(m_runBuf, m_captureRuns);
++            put8(m_runBuf, static_cast<uint8_t>(entry));
++            put32(m_runBuf, maxCycles);
++            put32(m_runBuf, codeSize);
++            put32(m_runBuf, dataSize);
++            put64(m_runBuf, tick);
++            put32(m_runBuf, m_framesDone);
++            put64(m_runBuf, generation);
++            std::vector<uint8_t> blob;
++            Vu1Access::save(v, blob);
++            put32(m_runBuf, static_cast<uint32_t>(blob.size()));
++            putBytes(m_runBuf, blob.data(), blob.size());
++            putDelta(m_runBuf, m_haveLastData && m_lastData.size() == dataSize ? m_lastData.data() : nullptr, data,
++                     dataSize);
++            m_inData.assign(data, data + dataSize);
++        }
++        m_t0 = std::chrono::steady_clock::now();
++    }
++
++    void Vu1Capture::afterRun(VU1Interpreter &v, const uint8_t *data, uint32_t dataSize)
++    {
++        if (!m_live || !m_inRun)
++            return;
++        const auto t1 = std::chrono::steady_clock::now();
++        m_inRun = false;
++        const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - m_t0).count());
++        const uint64_t cycles = Vu1Access::cycle(v) - m_runCycleIn;
++        Bucket &b = m_stat[m_curWindow][m_curEntry < 3 ? m_curEntry : 0];
++        ++b.runs;
++        b.cycles += cycles;
++        b.ns += ns;
++        b.packets += m_packets.size();
++        for (const auto &p : m_packets)
++            b.packetBytes += p.size();
++
++        if (!m_recording)
++            return;
++        // Run record: u64 index, u8 entry, u32 maxCycles, codeSize, dataSize, u64 VBlank tick, u32 frame, u64 code
++        // generation, u32 + entry state blob, entry data delta (against the previous run's exit data), u32 + exit
++        // state blob, exit data delta (against the entry data), u64 live host ns, u32 packets, per packet u32 size
++        // and bytes.
++        std::vector<uint8_t> blob;
++        Vu1Access::save(v, blob);
++        put32(m_runBuf, static_cast<uint32_t>(blob.size()));
++        putBytes(m_runBuf, blob.data(), blob.size());
++        putDelta(m_runBuf, m_inData.data(), data, dataSize);
++        put64(m_runBuf, ns);
++        put32(m_runBuf, static_cast<uint32_t>(m_packets.size()));
++        for (const auto &p : m_packets)
++        {
++            put32(m_runBuf, static_cast<uint32_t>(p.size()));
++            putBytes(m_runBuf, p.data(), p.size());
++        }
++        putRecord(Rec::Run, m_runBuf);
++        m_lastData.assign(data, data + dataSize);
++        m_haveLastData = true;
++        ++m_captureRuns;
++    }
++
++    bool Vu1Capture::onPacket(const uint8_t *bytes, uint32_t size)
++    {
++        if (m_sink)
++        {
++            m_sink->emplace_back(bytes, bytes + size);
++            return true;
++        }
++        if (m_live && m_inRun)
++            m_packets.emplace_back(bytes, bytes + size);
++        return false;
++    }
++
++    void Vu1Capture::onMpg(uint32_t vuAddr, const uint8_t *src, uint32_t bytes, const uint8_t *rdram,
++                           uint32_t rdramSize, uint64_t generation)
++    {
++        if (!m_live || src == nullptr || bytes == 0u)
++            return;
++        ++m_mpgCount;
++        uint8_t sha[32];
++        er142::sha256(src, bytes, sha);
++        uint32_t direct = 0xFFFFFFFFu;
++        if (rdram && src >= rdram && src + bytes <= rdram + rdramSize)
++            direct = static_cast<uint32_t>(src - rdram);
++        // Where else the same bytes sit in RDRAM (8-byte aligned; at most 4 listed).
++        std::vector<uint32_t> found;
++        size_t matches = 0;
++        if (rdram && bytes >= 8u)
++        {
++            for (uint32_t a = 0; a + bytes <= rdramSize; a += 8u)
++            {
++                if (std::memcmp(rdram + a, src, 8u) != 0 || std::memcmp(rdram + a, src, bytes) != 0)
++                    continue;
++                ++matches;
++                if (found.size() < 4u)
++                    found.push_back(a);
++            }
++        }
++        std::ostringstream s;
++        s << "[er139] MPG " << m_mpgCount << ": VU1 0x" << std::hex << vuAddr << std::dec << ", " << bytes << " bytes ("
++          << bytes / 8u << " pairs), generation " << generation << ", SHA-256 " << er142::hex(sha, 32) << ", source ";
++        if (direct != 0xFFFFFFFFu)
++            s << "RDRAM 0x" << std::hex << direct << std::dec;
++        else
++            s << "not in RDRAM (a DMA copy)";
++        s << ", same bytes in RDRAM at " << matches << " place(s)";
++        for (uint32_t a : found)
++            s << " 0x" << std::hex << a << std::dec;
++        s << ", VBlank tick " << m_tickNow;
++        std::cerr << s.str() << std::endl;
++        if (m_recording)
++        {
++            std::vector<uint8_t> r;
++            put32(r, vuAddr);
++            put32(r, bytes);
++            put32(r, direct);
++            put64(r, generation);
++            putBytes(r, sha, 32);
++            putRecord(Rec::Mpg, r);
++        }
++    }
++}
+diff -ruN --binary a/ps2xRuntime/src/lib/vu/er139_vu1_capture.h b/ps2xRuntime/src/lib/vu/er139_vu1_capture.h
+--- a/ps2xRuntime/src/lib/vu/er139_vu1_capture.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/vu/er139_vu1_capture.h	2026-11-26 20:05:12.255733200 -0500
+@@ -0,0 +1,293 @@
++#pragma once
++
++// ER-257 local (Ringsmith; ER-139's build card 1): VU1 run capture and deterministic offline replay.
++//
++// PS2X_VU1_CAPTURE=<folder> turns the hooks on (unset: one plain bool test per VU1 run, per XGKICK submit and per
++// VIF1 MPG; nothing else changes). With it set:
++//   - statistics: every 600 guest VBlank ticks one stderr line with the runs, VU cycles and host time per program
++//     window (micro address bits 12-13) and entry kind (MSCAL / MSCNT), and the game frames (DISPFB1 changes);
++//   - every VIF1 MPG upload is logged (VU address, bytes, SHA-256, where the same bytes sit in RDRAM), and every
++//     change of the VU1 micro memory seen at a run start (any writer) is logged per 4 KiB window;
++//   - F9 in the game window (shared with ER-142's GS capture) or PS2X_VU1_CAPTURE_AT=<guest VBlank tick> arms a
++//     capture: from the first run after the next DISPFB1 change, PS2X_VU1_CAPTURE_FRAMES game frames (default 1,
++//     at most 600) of VU1 runs are written to <folder>\vu1_<date>_<time>_<k>.er139vu.
++// Each run record holds the interpreter's whole run state at the entry of VU1Interpreter::run (VU1State and every
++// scheduler member, field by field), the VU1 data memory (as a delta), the same at the exit, and every PATH1 packet
++// the run submitted; micro memory is recorded whenever it changes. Replay: tools/er139_vu1_replay.cpp (CMake target
++// er139_vu1_replay). Format: Recomp tools/recomp/ER-139_vu1_capture.md.
++
++#include "runtime/ps2_vu1.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <vector>
++
++class GS;
++class PS2Memory;
++
++namespace er139
++{
++    inline constexpr char kMagic[8] = {'E', 'R', '1', '3', '9', 'V', 'U', '1'};
++    inline constexpr uint32_t kVersion = 1u;
++
++    // Every record: u8 kind, u32 payload bytes, payload. Integers little-endian.
++    enum class Rec : uint8_t
++    {
++        Code = 1, // u64 code generation, u32 size, micro memory bytes
++        Run = 2,  // see Vu1Capture::afterRun
++        Mpg = 3,  // u32 VU address, u32 bytes copied, u32 RDRAM source (0xFFFFFFFF = not in RDRAM), u64 generation, 32-byte SHA-256
++        End = 4,  // u64 runs, u32 frames
++    };
++
++    enum class Entry : uint8_t
++    {
++        Unknown = 0,
++        Mscal = 1, // VU1Interpreter::execute
++        Mscnt = 2, // VU1Interpreter::resume
++    };
++
++    // Set by execute / resume (only while the hooks are on), read by run's entry hook.
++    inline thread_local Entry t_entry = Entry::Unknown;
++
++    // Field-wise access to an interpreter's whole run state (friend of VU1Interpreter). Not visited: the unit, the
++    // decoded-code cache (derived from micro memory), the run's pointers (set by every run), and the bytes of the
++    // XGKICK packet buffer past copiedBytes (never read: ER-104).
++    struct Vu1Access
++    {
++        // f(name, index, pointer, bytes) for every scalar or scalar-array field, in a fixed order; index is the
++        // element of a queue (-1 for a single field). Never visits padding.
++        template <class F>
++        static void visit(VU1Interpreter &v, F &&f)
++        {
++            auto &s = v.m_state;
++#define ER139_F(name, idx, field) f(name, idx, static_cast<void *>(&(field)), sizeof(field))
++            ER139_F("state.vf", -1, s.vf);
++            ER139_F("state.vi", -1, s.vi);
++            ER139_F("state.acc", -1, s.acc);
++            ER139_F("state.q", -1, s.q);
++            ER139_F("state.p", -1, s.p);
++            ER139_F("state.i", -1, s.i);
++            ER139_F("state.r", -1, s.r);
++            ER139_F("state.pc", -1, s.pc);
++            ER139_F("state.mac", -1, s.mac);
++            ER139_F("state.clip", -1, s.clip);
++            ER139_F("state.status", -1, s.status);
++            ER139_F("state.cycles", -1, s.cycles);
++            ER139_F("state.ebit", -1, s.ebit);
++            ER139_F("state.haltAfterDelaySlot", -1, s.haltAfterDelaySlot);
++            ER139_F("state.dBitEnabled", -1, s.dBitEnabled);
++            ER139_F("state.tBitEnabled", -1, s.tBitEnabled);
++            ER139_F("state.stoppedByD", -1, s.stoppedByD);
++            ER139_F("state.stoppedByT", -1, s.stoppedByT);
++            ER139_F("state.top", -1, s.top);
++            ER139_F("state.itop", -1, s.itop);
++            ER139_F("state.branchPending", -1, s.branchPending);
++            ER139_F("state.branchTarget", -1, s.branchTarget);
++            ER139_F("state.branchDelay", -1, s.branchDelay);
++            for (int k = 0; k < static_cast<int>(v.m_flagPipeline.size()); ++k)
++            {
++                auto &e = v.m_flagPipeline[k];
++                ER139_F("flag.readyCycle", k, e.readyCycle);
++                ER139_F("flag.issueCycle", k, e.issueCycle);
++                ER139_F("flag.mac", k, e.mac);
++                ER139_F("flag.status", k, e.status);
++                ER139_F("flag.extraSticky", k, e.extraSticky);
++                ER139_F("flag.clip", k, e.clip);
++                ER139_F("flag.valid", k, e.valid);
++                ER139_F("flag.writesMac", k, e.writesMac);
++                ER139_F("flag.writesStatus", k, e.writesStatus);
++                ER139_F("flag.writesSticky", k, e.writesSticky);
++                ER139_F("flag.writesClip", k, e.writesClip);
++            }
++            auto scalar = [&](const char *rc, const char *val, const char *di, const char *ok, int k, auto &e)
++            {
++                ER139_F(rc, k, e.readyCycle);
++                ER139_F(val, k, e.value);
++                ER139_F(di, k, e.statusDi);
++                ER139_F(ok, k, e.valid);
++            };
++            scalar("fdiv.readyCycle", "fdiv.value", "fdiv.statusDi", "fdiv.valid", -1, v.m_fdiv);
++            for (int k = 0; k < static_cast<int>(v.m_efu.size()); ++k)
++                scalar("efu.readyCycle", "efu.value", "efu.statusDi", "efu.valid", k, v.m_efu[k]);
++            for (int k = 0; k < static_cast<int>(v.m_storePipeline.size()); ++k)
++            {
++                auto &e = v.m_storePipeline[k];
++                ER139_F("store.readyCycle", k, e.readyCycle);
++                ER139_F("store.address", k, e.address);
++                ER139_F("store.words", k, e.words);
++                ER139_F("store.laneMask", k, e.laneMask);
++                ER139_F("store.valid", k, e.valid);
++            }
++            for (int k = 0; k < static_cast<int>(v.m_vfWritePipeline.size()); ++k)
++            {
++                auto &e = v.m_vfWritePipeline[k];
++                ER139_F("vfWrite.readyCycle", k, e.readyCycle);
++                ER139_F("vfWrite.sequence", k, e.sequence);
++                ER139_F("vfWrite.value", k, e.value);
++                ER139_F("vfWrite.reg", k, e.reg);
++                ER139_F("vfWrite.laneMask", k, e.laneMask);
++                ER139_F("vfWrite.valid", k, e.valid);
++            }
++            for (int k = 0; k < static_cast<int>(v.m_viWritePipeline.size()); ++k)
++            {
++                auto &e = v.m_viWritePipeline[k];
++                ER139_F("viWrite.readyCycle", k, e.readyCycle);
++                ER139_F("viWrite.sequence", k, e.sequence);
++                ER139_F("viWrite.value", k, e.value);
++                ER139_F("viWrite.reg", k, e.reg);
++                ER139_F("viWrite.valid", k, e.valid);
++            }
++            for (int k = 0; k < static_cast<int>(v.m_accWritePipeline.size()); ++k)
++            {
++                auto &e = v.m_accWritePipeline[k];
++                ER139_F("accWrite.readyCycle", k, e.readyCycle);
++                ER139_F("accWrite.sequence", k, e.sequence);
++                ER139_F("accWrite.value", k, e.value);
++                ER139_F("accWrite.laneMask", k, e.laneMask);
++                ER139_F("accWrite.valid", k, e.valid);
++            }
++            auto &x = v.m_xgkick;
++            ER139_F("xgkick.sourceAddress", -1, x.sourceAddress);
++            ER139_F("xgkick.totalBytes", -1, x.totalBytes);
++            ER139_F("xgkick.copiedBytes", -1, x.copiedBytes);
++            ER139_F("xgkick.currentTagEnd", -1, x.currentTagEnd);
++            ER139_F("xgkick.cycleCredit", -1, x.cycleCredit);
++            ER139_F("xgkick.issueCycle", -1, x.issueCycle);
++            ER139_F("xgkick.active", -1, x.active);
++            ER139_F("xgkick.currentTagEop", -1, x.currentTagEop);
++            // Only the bytes this kick wrote (copiedBytes is visited first, so a load sets it before this size is read).
++            f("xgkick.packet", -1, static_cast<void *>(x.packet.data()),
++              static_cast<size_t>(std::min<uint32_t>(x.copiedBytes, static_cast<uint32_t>(x.packet.size()))));
++            ER139_F("nextCommitCycle", -1, v.m_nextCommitCycle);
++            ER139_F("vfReady", -1, v.m_vfReady);
++            ER139_F("viReady", -1, v.m_viReady);
++            ER139_F("accReady", -1, v.m_accReady);
++            ER139_F("vfLatestWrite", -1, v.m_vfLatestWrite);
++            ER139_F("viLatestWrite", -1, v.m_viLatestWrite);
++            ER139_F("accLatestWrite", -1, v.m_accLatestWrite);
++            ER139_F("cycle", -1, v.m_cycle);
++            ER139_F("nextWriteSequence", -1, v.m_nextWriteSequence);
++            ER139_F("efuResourceReady", -1, v.m_efuResourceReady);
++            ER139_F("workingClip", -1, v.m_workingClip);
++            ER139_F("currentUpperInstruction", -1, v.m_currentUpperInstruction);
++            ER139_F("viBranchBackupValue", -1, v.m_viBranchBackupValue);
++            ER139_F("viBranchBackupReg", -1, v.m_viBranchBackupReg);
++            ER139_F("viBranchBackupValid", -1, v.m_viBranchBackupValid);
++            ER139_F("stopRequested", -1, v.m_stopRequested);
++            ER139_F("pendingHaltD", -1, v.m_pendingHaltD);
++            ER139_F("pendingHaltT", -1, v.m_pendingHaltT);
++#undef ER139_F
++        }
++
++        // Appends the state blob (fields in visit order, raw little-endian bytes).
++        static void save(VU1Interpreter &v, std::vector<uint8_t> &out);
++        // Loads a blob written by save; false if it is short or has bytes left over.
++        static bool load(VU1Interpreter &v, const uint8_t *data, size_t size);
++        // Names the first field where blob b differs from blob a ("" if equal); a is loaded into scratch to lay it out.
++        static std::string firstDifference(const uint8_t *a, size_t aSize, const uint8_t *b, size_t bSize);
++        // Fields visited and their bytes without the packet (the format's layout fingerprint).
++        static void fingerprint(uint32_t &fields, uint32_t &fixedBytes);
++
++        static uint64_t cycle(const VU1Interpreter &v) { return v.m_cycle; }
++        static bool isVu1(const VU1Interpreter &v) { return v.m_unit == VU1Interpreter::Unit::VU1; }
++        // VU1Interpreter::run itself (the replay runs exactly the code the game runs).
++        static void run(VU1Interpreter &v, uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize, GS &gs,
++                        PS2Memory *memory, uint32_t maxCycles)
++        {
++            v.run(code, codeSize, data, dataSize, gs, memory, maxCycles);
++        }
++    };
++
++    // Data memory delta: u32 run count, then per run u16 first qword, u16 qwords, bytes. Against a reference image.
++    void putDelta(std::vector<uint8_t> &out, const uint8_t *ref, const uint8_t *cur, uint32_t size);
++    // Applies a delta to img (size bytes); advances p; false if malformed.
++    bool applyDelta(uint8_t *img, uint32_t size, const uint8_t *&p, const uint8_t *end);
++
++    // The program window of a micro address (Unofficial: the game's four programs sit at 0x0000 / 0x1000 / 0x2000 /
++    // 0x3000, design section 1).
++    inline uint32_t windowOf(uint32_t pc) { return (pc >> 12) & 3u; }
++
++    class Vu1Capture
++    {
++    public:
++        static Vu1Capture &instance();
++        // True when PS2X_VU1_CAPTURE is set (read once at start) or a replay sink is installed.
++        static bool on() { return s_on; }
++
++        void arm();
++
++        // Hooks (VU1 runs only; the game thread).
++        void beforeRun(VU1Interpreter &v, const uint8_t *code, uint32_t codeSize, const uint8_t *data, uint32_t dataSize,
++                       PS2Memory *memory, uint32_t maxCycles);
++        void afterRun(VU1Interpreter &v, const uint8_t *data, uint32_t dataSize);
++        // finishXgkick: true = the packet was taken by a replay sink and must not be submitted.
++        bool onPacket(const uint8_t *bytes, uint32_t size);
++        // VIF1 MPG, after the copy.
++        void onMpg(uint32_t vuAddr, const uint8_t *src, uint32_t bytes, const uint8_t *rdram, uint32_t rdramSize,
++                   uint64_t generation);
++
++        // Replay tool: packets go to *sink (and are not submitted); the live hooks stay idle.
++        void setReplaySink(std::vector<std::vector<uint8_t>> *sink);
++
++    private:
++        Vu1Capture();
++        void startCapture();
++        void finishCapture();
++        void putRecord(Rec kind, const std::vector<uint8_t> &payload);
++        void statsLine(uint64_t tick);
++        void noteCode(const uint8_t *code, uint32_t codeSize, uint64_t generation, bool force);
++
++        static bool s_on;
++
++        bool m_live = false;
++        std::vector<std::vector<uint8_t>> *m_sink = nullptr;
++        std::string m_folder;
++        uint32_t m_framesWanted = 1u;
++        uint64_t m_armAtTick = UINT64_MAX;
++        std::atomic<bool> m_armed{false};
++
++        // Frames: DISPFB1 changes seen at run starts.
++        bool m_haveDispfb = false;
++        uint64_t m_lastDispfb1 = 0u;
++        uint64_t m_frames = 0u;
++        bool m_frameStarted = false;
++
++        // Recording.
++        bool m_recording = false;
++        uint32_t m_captureIndex = 0u;
++        uint32_t m_framesDone = 0u;
++        uint64_t m_captureRuns = 0u;
++        std::FILE *m_file = nullptr;
++        std::string m_path;
++        std::vector<uint8_t> m_lastData; // data memory after the previous recorded run
++        bool m_haveLastData = false;
++        std::vector<uint8_t> m_inData;   // this run's data memory at entry
++        std::vector<uint8_t> m_runBuf;   // this run's record (input half)
++        std::vector<std::vector<uint8_t>> m_packets;
++        bool m_inRun = false;
++        uint64_t m_runCycleIn = 0u;
++        std::chrono::steady_clock::time_point m_t0{};
++
++        // Micro memory as last seen at a run start.
++        std::vector<uint8_t> m_code;
++        uint64_t m_codeGeneration = UINT64_MAX;
++        bool m_codeRecorded = false;
++
++        // Statistics window.
++        struct Bucket
++        {
++            uint64_t runs = 0, cycles = 0, ns = 0, packets = 0, packetBytes = 0;
++        };
++        Bucket m_stat[4][3]{};
++        uint64_t m_statStartTick = UINT64_MAX;
++        uint64_t m_statFrames = 0u;
++        uint64_t m_curWindow = 0u, m_curEntry = 0u;
++        uint64_t m_tickNow = 0u;
++        uint32_t m_mpgCount = 0u;
++        uint64_t m_totalRuns = 0u;
++    };
++}
+diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-23 03:55:47.531928200 -0500
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-26 15:08:51.203957600 -0500
+@@ -4,6 +4,7 @@
+ #include "runtime/ps2_memory.h"
+ #include "ps2_vu1_detail.h"
+ #include "runtime/er104_speed.h"
++#include "er139_vu1_capture.h" // ER-257 local (Ringsmith): VU1 run capture (off unless PS2X_VU1_CAPTURE is set)
+ 
+ #include <algorithm>
+ #include <cfenv>
+@@ -975,6 +976,12 @@
+     if (er104speed::checking() && m_xgkick.totalBytes > m_xgkick.copiedBytes)
+         er104speed::violation("XGKICK submits bytes this kick did not write");
+ 
++    // ER-257 local: the capture records the packet; the replay tool takes it instead of the GS.
++    if (er139::Vu1Capture::on() && er139::Vu1Capture::instance().onPacket(m_xgkick.packet.data(), m_xgkick.totalBytes))
++    {
++        m_xgkick.active = false;
++        return;
++    }
+     if (m_activeMemory)
+         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
+     else if (m_activeGs)
+@@ -1662,6 +1669,8 @@
+                              uint32_t startPC, uint32_t top, uint32_t itop,
+                              uint32_t maxCycles)
+ {
++    if (er139::Vu1Capture::on())
++        er139::t_entry = er139::Entry::Mscal; // ER-257 local
+     resetScheduler();
+     m_state.pc = startPC & microAddressMask();
+     m_state.ebit = false;
+@@ -1685,6 +1694,8 @@
+                             GS &gs, PS2Memory *memory,
+                             uint32_t top, uint32_t itop, uint32_t maxCycles)
+ {
++    if (er139::Vu1Capture::on())
++        er139::t_entry = er139::Entry::Mscnt; // ER-257 local
+     m_state.top = top;
+     m_state.itop = itop;
+     m_state.stoppedByD = false;
+@@ -1701,6 +1712,11 @@
+     m_activeGs = &gs;
+     m_activeMemory = memory;
+ 
++    // ER-257 local: VU1 run capture (entry state); off unless PS2X_VU1_CAPTURE is set.
++    const bool er139Hook = er139::Vu1Capture::on() && m_unit == Unit::VU1;
++    if (er139Hook)
++        er139::Vu1Capture::instance().beforeRun(*this, vuCode, codeSize, vuData, dataSize, memory, maxCycles);
++
+     const int previousRoundingMode = std::fegetround();
+     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+     const uint64_t budgetEnd = m_cycle + maxCycles;
+@@ -1907,4 +1923,6 @@
+     m_state.cycles = m_cycle;
+     if (useVuRounding && previousRoundingMode != -1)
+         std::fesetround(previousRoundingMode);
++    if (er139Hook)
++        er139::Vu1Capture::instance().afterRun(*this, vuData, dataSize); // ER-257 local: exit state
+ }
+diff -ruN --binary a/ps2xRuntime/tools/er139_vu1_replay.cpp b/ps2xRuntime/tools/er139_vu1_replay.cpp
+--- a/ps2xRuntime/tools/er139_vu1_replay.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-11-26 20:05:12.477302600 -0500
+@@ -0,0 +1,520 @@
++// ER-257 local (Ringsmith; ER-139's build card 1): offline replay of a VU1 run capture (er139_vu1_capture.h).
++//
++// er139_vu1_replay <file.er139vu> [--repeat N] [--quiet] [--max-report N]
++//
++// Feeds every captured run again through VU1Interpreter::run (the same ps2_runtime library the game links): each run
++// starts from its recorded entry state (VU1State and every scheduler member) and entry data memory, with the micro
++// memory in force at the time, and must end with the recorded exit state, exit data memory and PATH1 packets (bytes
++// and order). N passes over the whole capture (default 3); the first difference of each kind is reported. Prints
++// runs, VU cycles and replay ms per program window and entry kind, per frame figures, and packet totals.
++// Exit 0 = every run of every pass equal to the live run, 1 = a difference, 2 = file or usage error.
++
++#include "er139_vu1_capture.h"
++
++#include "runtime/er104_speed.h"
++#include "runtime/gs/er142_gs_capture.h"
++#include "runtime/gs/gs_frontend.h"
++#include "runtime/ps2_memory.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <map>
++#include <memory>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace
++{
++    struct Reader
++    {
++        const uint8_t *p, *end;
++        bool ok = true;
++        bool need(size_t n)
++        {
++            if (!ok || static_cast<size_t>(end - p) < n)
++                ok = false;
++            return ok;
++        }
++        uint8_t u8()
++        {
++            if (!need(1))
++                return 0;
++            return *p++;
++        }
++        uint32_t u32()
++        {
++            uint32_t v = 0;
++            if (need(4))
++            {
++                std::memcpy(&v, p, 4);
++                p += 4;
++            }
++            return v;
++        }
++        uint64_t u64()
++        {
++            uint64_t v = 0;
++            if (need(8))
++            {
++                std::memcpy(&v, p, 8);
++                p += 8;
++            }
++            return v;
++        }
++        const uint8_t *bytes(size_t n)
++        {
++            if (!need(n))
++                return nullptr;
++            const uint8_t *r = p;
++            p += n;
++            return r;
++        }
++    };
++
++    struct Packet
++    {
++        const uint8_t *data;
++        uint32_t size;
++    };
++
++    struct Run
++    {
++        uint64_t index;
++        uint8_t entry;
++        uint32_t maxCycles, codeSize, dataSize, frame;
++        uint64_t tick, generation, liveNs;
++        int codeVersion;
++        const uint8_t *inBlob;
++        uint32_t inBlobSize;
++        const uint8_t *inDelta, *inDeltaEnd;
++        const uint8_t *outBlob;
++        uint32_t outBlobSize;
++        const uint8_t *outDelta, *outDeltaEnd;
++        std::vector<Packet> packets;
++        uint32_t entryPc;
++    };
++
++    struct Mpg
++    {
++        uint32_t vuAddr, bytes, src;
++        uint64_t generation;
++        std::string sha;
++    };
++
++    struct Bucket
++    {
++        uint64_t runs = 0, cycles = 0, ns = 0, liveNs = 0, packets = 0, packetBytes = 0;
++        uint64_t minCycles = UINT64_MAX, maxCycles = 0;
++    };
++
++    const char *kEntryName[3] = {"other", "MSCAL", "MSCNT"};
++
++    std::string hexOf(const uint8_t *b, size_t n)
++    {
++        static const char *d = "0123456789abcdef";
++        std::string s;
++        for (size_t i = 0; i < n; ++i)
++        {
++            s += d[b[i] >> 4];
++            s += d[b[i] & 15];
++        }
++        return s;
++    }
++
++    int usage()
++    {
++        std::cerr << "usage: er139_vu1_replay <file.er139vu> [--repeat N] [--quiet] [--max-report N]\n";
++        return 2;
++    }
++}
++
++int main(int argc, char **argv)
++{
++    if (argc < 2)
++        return usage();
++    std::string path = argv[1];
++    int repeat = 3;
++    bool quiet = false;
++    int maxReport = 10;
++    for (int i = 2; i < argc; ++i)
++    {
++        const std::string a = argv[i];
++        if (a == "--repeat" && i + 1 < argc)
++            repeat = std::max(1, std::atoi(argv[++i]));
++        else if (a == "--quiet")
++            quiet = true;
++        else if (a == "--max-report" && i + 1 < argc)
++            maxReport = std::max(0, std::atoi(argv[++i]));
++        else
++            return usage();
++    }
++
++    std::ifstream in(path, std::ios::binary);
++    if (!in)
++    {
++        std::cerr << "cannot open " << path << "\n";
++        return 2;
++    }
++    std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++    Reader r{file.data(), file.data() + file.size()};
++
++    const uint8_t *magic = r.bytes(8);
++    if (!magic || std::memcmp(magic, er139::kMagic, 8) != 0)
++    {
++        std::cerr << "not an er139vu capture\n";
++        return 2;
++    }
++    const uint32_t version = r.u32();
++    const uint32_t fields = r.u32(), fixedBytes = r.u32(), stateSize = r.u32();
++    uint32_t myFields = 0, myFixed = 0;
++    er139::Vu1Access::fingerprint(myFields, myFixed);
++    if (version != er139::kVersion || fields != myFields || fixedBytes != myFixed || stateSize != sizeof(VU1State))
++    {
++        std::cerr << "capture layout differs from this build (version " << version << ", fields " << fields << "/"
++                  << myFields << ", bytes " << fixedBytes << "/" << myFixed << ", VU1State " << stateSize << "/"
++                  << sizeof(VU1State) << ")\n";
++        return 2;
++    }
++    const uint32_t metaLen = r.u32();
++    const uint8_t *meta = r.bytes(metaLen);
++    if (!r.ok)
++    {
++        std::cerr << "truncated header\n";
++        return 2;
++    }
++
++    // Offset of state.pc in a state blob.
++    size_t pcOffset = 0;
++    {
++        auto scratch = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
++        size_t pos = 0;
++        bool found = false;
++        er139::Vu1Access::visit(*scratch, [&](const char *name, int, void *, size_t n)
++                                {
++                                    if (!found && std::strcmp(name, "state.pc") == 0)
++                                    {
++                                        pcOffset = pos;
++                                        found = true;
++                                    }
++                                    pos += n;
++                                });
++    }
++
++    // Parse every record.
++    std::vector<std::vector<uint8_t>> codes;
++    std::vector<uint64_t> codeGens;
++    std::vector<Run> runs;
++    std::vector<Mpg> mpgs;
++    bool sawEnd = false;
++    uint64_t endRuns = 0;
++    uint32_t endFrames = 0;
++    while (r.ok && r.p < r.end)
++    {
++        const uint8_t kind = r.u8();
++        const uint32_t len = r.u32();
++        const uint8_t *payload = r.bytes(len);
++        if (!r.ok)
++            break;
++        Reader q{payload, payload + len};
++        if (kind == static_cast<uint8_t>(er139::Rec::Code))
++        {
++            codeGens.push_back(q.u64());
++            const uint32_t n = q.u32();
++            const uint8_t *b = q.bytes(n);
++            if (!q.ok)
++            {
++                std::cerr << "bad code record\n";
++                return 2;
++            }
++            codes.emplace_back(b, b + n);
++        }
++        else if (kind == static_cast<uint8_t>(er139::Rec::Run))
++        {
++            Run run{};
++            run.index = q.u64();
++            run.entry = q.u8();
++            run.maxCycles = q.u32();
++            run.codeSize = q.u32();
++            run.dataSize = q.u32();
++            run.tick = q.u64();
++            run.frame = q.u32();
++            run.generation = q.u64();
++            run.codeVersion = static_cast<int>(codes.size()) - 1;
++            run.inBlobSize = q.u32();
++            run.inBlob = q.bytes(run.inBlobSize);
++            run.inDelta = q.p;
++            {
++                std::vector<uint8_t> scratch(run.dataSize);
++                if (!er139::applyDelta(scratch.data(), run.dataSize, q.p, q.end))
++                    q.ok = false;
++            }
++            run.inDeltaEnd = q.p;
++            run.outBlobSize = q.u32();
++            run.outBlob = q.bytes(run.outBlobSize);
++            run.outDelta = q.p;
++            {
++                std::vector<uint8_t> scratch(run.dataSize);
++                if (q.ok && !er139::applyDelta(scratch.data(), run.dataSize, q.p, q.end))
++                    q.ok = false;
++            }
++            run.outDeltaEnd = q.p;
++            run.liveNs = q.u64();
++            const uint32_t np = q.u32();
++            for (uint32_t k = 0; k < np && q.ok; ++k)
++            {
++                const uint32_t n = q.u32();
++                const uint8_t *b = q.bytes(n);
++                run.packets.push_back({b, n});
++            }
++            if (!q.ok || !run.inBlob || run.inBlobSize < pcOffset + 4 || run.codeVersion < 0 || run.dataSize != PS2_VU1_DATA_SIZE || run.codeSize != PS2_VU1_CODE_SIZE ||
++                codes[run.codeVersion].size() != run.codeSize)
++            {
++                std::cerr << "bad run record " << runs.size() << "\n";
++                return 2;
++            }
++            uint32_t pc = 0;
++            std::memcpy(&pc, run.inBlob + pcOffset, 4);
++            run.entryPc = pc;
++            runs.push_back(std::move(run));
++        }
++        else if (kind == static_cast<uint8_t>(er139::Rec::Mpg))
++        {
++            Mpg m{};
++            m.vuAddr = q.u32();
++            m.bytes = q.u32();
++            m.src = q.u32();
++            m.generation = q.u64();
++            const uint8_t *sha = q.bytes(32);
++            if (sha)
++                m.sha = hexOf(sha, 32);
++            mpgs.push_back(m);
++        }
++        else if (kind == static_cast<uint8_t>(er139::Rec::End))
++        {
++            endRuns = q.u64();
++            endFrames = q.u32();
++            sawEnd = true;
++        }
++        else
++        {
++            std::cerr << "unknown record kind " << unsigned(kind) << "\n";
++            return 2;
++        }
++    }
++    if (!r.ok)
++    {
++        std::cerr << "truncated record\n";
++        return 2;
++    }
++
++    std::cout << "capture " << path << "\n" << std::string(reinterpret_cast<const char *>(meta), metaLen);
++    std::cout << "records: " << runs.size() << " runs, " << codes.size() << " micro memory image(s), " << mpgs.size()
++              << " MPG upload(s), end record " << (sawEnd ? "present" : "MISSING (capture cut short)");
++    if (sawEnd)
++        std::cout << " (" << endRuns << " runs, " << endFrames << " frames)";
++    std::cout << "\n";
++    for (size_t c = 0; c < codes.size(); ++c)
++    {
++        std::cout << "micro memory image " << c << " (generation " << codeGens[c] << "):";
++        for (uint32_t w = 0; w < 4; ++w)
++        {
++            uint8_t sha[32];
++            er142::sha256(codes[c].data() + w * 0x1000u, 0x1000u, sha);
++            std::cout << " 0x" << std::hex << w * 0x1000u << std::dec << " " << hexOf(sha, 8);
++        }
++        std::cout << "\n";
++    }
++    for (const Mpg &m : mpgs)
++        std::cout << "MPG VU1 0x" << std::hex << m.vuAddr << std::dec << " " << m.bytes << " bytes, SHA-256 " << m.sha
++                  << "\n";
++    if (runs.empty())
++    {
++        std::cout << "no runs\n";
++        return 2;
++    }
++
++    // Replay objects: a real PS2Memory (so the interpreter's decoded-code cache works as in the game) and a GS that
++    // is never touched (every PATH1 packet goes to the sink).
++    auto mem = std::make_unique<PS2Memory>();
++    if (!mem->initialize())
++    {
++        std::cerr << "PS2Memory::initialize failed\n";
++        return 2;
++    }
++    auto gs = std::make_unique<GS>();
++    auto vu = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
++    std::vector<std::vector<uint8_t>> sink;
++    er139::Vu1Capture::instance().setReplaySink(&sink);
++
++    std::vector<uint8_t> live(PS2_VU1_DATA_SIZE), input(PS2_VU1_DATA_SIZE), blob;
++    uint64_t diffRuns = 0, diffState = 0, diffData = 0, diffPackets = 0;
++    int reported = 0;
++    std::map<std::pair<uint32_t, uint32_t>, Bucket> buckets; // (window, entry)
++    std::map<uint32_t, uint64_t> entryPcs;                    // (window << 16 | pc) -> runs
++    std::vector<double> passMs;
++    const uint64_t violationsBefore = er104speed::g_violations;
++
++    for (int pass = 0; pass < repeat; ++pass)
++    {
++        int codeVersion = -1;
++        std::fill(live.begin(), live.end(), 0);
++        double passNs = 0;
++        for (size_t k = 0; k < runs.size(); ++k)
++        {
++            const Run &run = runs[k];
++            if (run.codeVersion != codeVersion)
++            {
++                std::memcpy(mem->getVU1Code(), codes[run.codeVersion].data(), run.codeSize);
++                mem->markVU1CodeModified();
++                codeVersion = run.codeVersion;
++            }
++            const uint8_t *dp = run.inDelta;
++            er139::applyDelta(live.data(), run.dataSize, dp, run.inDeltaEnd);
++            input = live;
++            std::memcpy(mem->getVU1Data(), input.data(), run.dataSize);
++            if (!er139::Vu1Access::load(*vu, run.inBlob, run.inBlobSize))
++            {
++                std::cerr << "run " << k << ": entry state does not load\n";
++                return 2;
++            }
++            sink.clear();
++            const uint64_t cyc0 = er139::Vu1Access::cycle(*vu);
++            const auto t0 = std::chrono::steady_clock::now();
++            er139::Vu1Access::run(*vu, mem->getVU1Code(), run.codeSize, mem->getVU1Data(), run.dataSize, *gs,
++                                  mem.get(), run.maxCycles);
++            const auto t1 = std::chrono::steady_clock::now();
++            const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
++            passNs += ns;
++            const uint64_t cycles = er139::Vu1Access::cycle(*vu) - cyc0;
++
++            // Expected exit data: entry data + the exit delta; this is also the next run's reference.
++            dp = run.outDelta;
++            er139::applyDelta(live.data(), run.dataSize, dp, run.outDeltaEnd);
++
++            bool bad = false;
++            blob.clear();
++            er139::Vu1Access::save(*vu, blob);
++            if (blob.size() != run.outBlobSize || std::memcmp(blob.data(), run.outBlob, blob.size()) != 0)
++            {
++                ++diffState;
++                bad = true;
++                if (reported < maxReport)
++                {
++                    ++reported;
++                    std::cout << "DIFF pass " << pass << " run " << k << " (entry pc 0x" << std::hex << run.entryPc
++                              << std::dec << "): exit state, "
++                              << er139::Vu1Access::firstDifference(run.outBlob, run.outBlobSize, blob.data(), blob.size())
++                              << "\n";
++                }
++            }
++            if (std::memcmp(mem->getVU1Data(), live.data(), run.dataSize) != 0)
++            {
++                ++diffData;
++                bad = true;
++                if (reported < maxReport)
++                {
++                    ++reported;
++                    uint32_t at = 0;
++                    while (at < run.dataSize && mem->getVU1Data()[at] == live[at])
++                        ++at;
++                    std::cout << "DIFF pass " << pass << " run " << k << ": data memory first differs at 0x" << std::hex
++                              << at << std::dec << "\n";
++                }
++            }
++            bool pktBad = sink.size() != run.packets.size();
++            for (size_t j = 0; !pktBad && j < sink.size(); ++j)
++                pktBad = sink[j].size() != run.packets[j].size ||
++                         std::memcmp(sink[j].data(), run.packets[j].data, sink[j].size()) != 0;
++            if (pktBad)
++            {
++                ++diffPackets;
++                bad = true;
++                if (reported < maxReport)
++                {
++                    ++reported;
++                    std::cout << "DIFF pass " << pass << " run " << k << ": PATH1 packets (" << sink.size()
++                              << " replayed, " << run.packets.size() << " live)\n";
++                }
++            }
++            if (bad)
++                ++diffRuns;
++
++            if (pass == 0)
++            {
++                const uint32_t w = er139::windowOf(run.entryPc);
++                Bucket &b = buckets[{w, run.entry < 3 ? run.entry : 0u}];
++                ++b.runs;
++                b.cycles += cycles;
++                b.minCycles = std::min(b.minCycles, cycles);
++                b.maxCycles = std::max(b.maxCycles, cycles);
++                b.liveNs += run.liveNs;
++                b.packets += run.packets.size();
++                for (const Packet &p : run.packets)
++                    b.packetBytes += p.size;
++                ++entryPcs[(w << 16) | run.entryPc];
++            }
++            buckets[{er139::windowOf(run.entryPc), run.entry < 3 ? run.entry : 0u}].ns += static_cast<uint64_t>(ns);
++        }
++        passMs.push_back(passNs / 1.0e6);
++        if (!quiet)
++            std::cout << "pass " << pass << ": " << runs.size() << " runs replayed in " << passNs / 1.0e6 << " ms\n";
++    }
++
++    // Report.
++    uint32_t frames = runs.back().frame + 1u;
++    if (sawEnd && endFrames > 0)
++        frames = endFrames;
++    uint64_t totalCycles = 0, totalLiveNs = 0, totalPackets = 0, totalPacketBytes = 0;
++    for (auto &kv : buckets)
++    {
++        totalCycles += kv.second.cycles;
++        totalLiveNs += kv.second.liveNs;
++        totalPackets += kv.second.packets;
++        totalPacketBytes += kv.second.packetBytes;
++    }
++    std::vector<double> sorted = passMs;
++    std::sort(sorted.begin(), sorted.end());
++    const double median = sorted[sorted.size() / 2];
++    std::cout << "\nper program window and entry (replay ms = mean over " << repeat << " passes):\n";
++    std::cout << "window  entry  runs  runs/frame  VU cycles  cycles/run (min-max)  replay ms  us/run  live ms  "
++                 "packets  packet KiB\n";
++    for (auto &kv : buckets)
++    {
++        const Bucket &b = kv.second;
++        char line[320];
++        std::snprintf(line, sizeof(line),
++                      "0x%04X  %-5s  %6llu  %9.1f  %10llu  %8.1f (%llu-%llu)  %9.3f  %6.2f  %7.3f  %7llu  %9.1f\n",
++                      kv.first.first * 0x1000u, kEntryName[kv.first.second],
++                      static_cast<unsigned long long>(b.runs), double(b.runs) / frames,
++                      static_cast<unsigned long long>(b.cycles), double(b.cycles) / b.runs,
++                      static_cast<unsigned long long>(b.minCycles), static_cast<unsigned long long>(b.maxCycles),
++                      b.ns / 1.0e6 / repeat, b.ns / 1.0e3 / repeat / b.runs, b.liveNs / 1.0e6,
++                      static_cast<unsigned long long>(b.packets), b.packetBytes / 1024.0);
++        std::cout << line;
++    }
++    std::cout << "entry pcs:";
++    for (auto &kv : entryPcs)
++        std::cout << " 0x" << std::hex << (kv.first & 0xFFFFu) << std::dec << " x" << kv.second;
++    std::cout << "\n";
++    char tot[400];
++    std::snprintf(tot, sizeof(tot),
++                  "totals: %zu runs over %u frame(s) = %.1f runs/frame, %.0f VU cycles/frame, %.1f packets/frame "
++                  "(%.1f KiB), replay %.3f ms/frame (median pass %.3f ms), live %.3f ms/frame\n",
++                  runs.size(), frames, double(runs.size()) / frames, double(totalCycles) / frames,
++                  double(totalPackets) / frames, totalPacketBytes / 1024.0 / frames, median / frames, median,
++                  totalLiveNs / 1.0e6 / frames);
++    std::cout << tot;
++    const uint64_t violations = er104speed::g_violations - violationsBefore;
++    std::cout << "PS2X_SPEEDUPS " << (er104speed::checking() ? "check" : (er104speed::on() ? "on" : "0"))
++              << ", violations " << violations << "\n";
++    std::cout << "result: " << repeat << " pass(es) x " << runs.size() << " runs, " << diffRuns
++              << " runs with differences (state " << diffState << ", data " << diffData << ", packets " << diffPackets
++              << ")\n";
++    return (diffRuns == 0 && violations == 0) ? 0 : 1;
++}

@@ -63,9 +63,11 @@ agree with the table.
 | 0x3000 | 146 | 0x00353900 | `308dc425...6e92` | 5 | 1 (0x3470) | 5 | 2 | DIV 4 | FCAND 5 |
 
 The sizes match the seven `MPG` uploads that ER-102 counted (spike 15.2: 167, 148, 148, 220, 167, 148, 146 to
-0x1000, 0x0000, 0x0000, 0x2000, 0x1000, 0x0000, 0x3000). That each upload carries these exact bytes is
-**Unconfirmed**: the source addresses were not logged (open question Q1). ER-102 run 3 started 3,789 runs at
-0x1000 and 273 at 0x2000. No run at 0x0000 or 0x3000 has been seen (Q2).
+0x1000, 0x0000, 0x0000, 0x2000, 0x1000, 0x0000, 0x3000). ER-102 run 3 started 3,789 runs at 0x1000 and 273 at
+0x2000. **Settled by ER-257 (spike 29):** each of the seven uploads carries exactly the bytes of one `.vudata` copy
+(the same SHA-256 as the table, in that order, all at boot), and no other write to micro memory happened in three
+runs (Q1). Programs 0x0000 and 0x3000 never ran in boot, title, save room, cave corridor or the NEWGAME cutscene
+(Q2).
 
 The instruction mix is matrix transforms (`MULA` / `MADDA` / `MADD` with broadcast), `CLIP` x 12 with `FCAND`,
 `MULq` after `DIV` (a perspective divide: reading **Unconfirmed**), `FTOI4` / `FTOI0`, `MAX` / `MINI` clamps and
@@ -404,8 +406,9 @@ Split by innermost `VU1Interpreter` function:
 so **about 8-9.5x** faster. Per program: 0x1000 dominates (gameplay and the cutscene), 0x2000 is about 7% of runs
 (ER-102 run 3), and 0x0000 / 0x3000 have not been seen. The factor is about the same for each, since all four
 have the same op mix. The vertex loop costs 27 / 37 / 24 / 18 VU cycles per pass for 0x1000 / 0x2000 / 0x0000 /
-0x3000. Runs per frame are unclear: ER-104 counted about 640 per frame, while its XGKICK rate (about 7,000 per
-second at 12-15 FPS, two per run) gives about 250. ER-139a's capture settles cycles and runs per frame (Q3).
+0x3000. Runs per frame (Q3, **settled by ER-257**, spike 29): 640 in the save room (ER-104's figure), 1,488 in
+the cave corridor, about 2,220 in the NEWGAME cutscene's heavy part; the "about 250" from the XGKICK rate does not
+hold (two XGKICKs per run were confirmed, so the corridor makes about 2,976 per frame).
 
 **The game thread afterwards.**
 
@@ -464,9 +467,9 @@ batch is not worth it here.
 
 | # | Question | What would settle it |
 |---|---|---|
-| Q1 | Do the seven `MPG` uploads carry exactly the four `.vudata` copies (and nothing else uploads VU1 code later in the game)? | ER-139a: log each `MPG`'s window bytes and source address in several scenes; the registration `memcmp` makes the design safe either way |
-| Q2 | Do programs 0x0000 and 0x3000 ever run, and where (a scene, a menu, the world map)? | Run counters in ER-139a's capture / check mode across LuciDin's runs |
-| Q3 | Runs per frame, passes per run, cycles per run per scene (the 640 vs about 250 runs per frame discrepancy) | ER-139a's capture |
+| Q1 | Do the seven `MPG` uploads carry exactly the four `.vudata` copies (and nothing else uploads VU1 code later in the game)? | **Answered by ER-257 (spike 29.3): yes.** In all three runs the seven uploads (all at boot, VBlank tick 0, before the first VU1 run) have the SHA-256 of the four `.vudata` copies (0x1000, 0x0000, 0x0000, 0x2000, 0x1000, 0x0000, 0x3000); the bytes sit once in RDRAM, at the `.vudata` load addresses; the VIF data was a DMA copy, not RDRAM itself. No later change of micro memory by any writer (VIF `MPG` or EE store) in boot, title, save room, corridor or the NEWGAME cutscene. Other scenes (world map, later areas) not covered; the registration `memcmp` keeps the design safe there |
+| Q2 | Do programs 0x0000 and 0x3000 ever run, and where (a scene, a menu, the world map)? | **Answered for the scenes run (ER-257, spike 29.3): never.** 23 ten-second statistics windows over three runs (boot, logos, FMV, title, CONTINUE, save room, cave corridor, NEWGAME cutscene) show only 0x1000 and 0x2000, entries 0x1000 / 0x1528 and 0x2000 / 0x26D0. Not covered: combat, menus, the world map, later areas (ER-259's check-mode run set) |
+| Q3 | Runs per frame, passes per run, cycles per run per scene (the 640 vs about 250 runs per frame discrepancy) | **Answered by ER-257 (spike 29.4):** runs / VU cycles / VU1 ms per frame: save room 640 / 292,038 / 34.7, cave corridor 1,488 / 692,771 / 82.9, NEWGAME cutscene 2,221 / 1,156,949 / 139.7 (live; the replay within 3%). Mean cycles per run 416-521 (0x1000 `MSCNT`, range 142-2,023), 592 (0x2000 `MSCNT`, 170-2,621); two packets per run. ER-104's 640 is the save room; "about 250" does not hold. Passes per run were not counted (an estimate from the cycle model, about 10-14 for the mean run, is **Unconfirmed**) |
 | Q4 | Does the second XGKICK ever wait (first packet longer than 4 / 9 / 6 / 6 qwords), and does any store land in an in-flight packet? | Counters in check mode; the design handles both exactly either way |
 | Q5 | Are the interpreter's VU1 results the hardware's? Out of scope for ER-139, which reproduces the interpreter (As-Shipped of this port). ps2autotests has VU1 micro-mode tests (`tests/vu/`: clip, EFU, branches, FDIV timing) | A separate accuracy card comparing the interpreter with those expected files (ER-169's method); any fix to the interpreter then needs the same change in the helpers |
 | Q6 | Should the interpreter later call the shared `ps2_vu1_exact.h` itself (one implementation instead of a proven transcription)? | **LuciDin's ruling** (it changes the reference path's code, behaviour-preserving); not needed for ER-139 |
