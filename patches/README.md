@@ -30,6 +30,7 @@ Each card's notes are in `tools/recomp/ER-*.md` and `docs/recomp_spike.md` (the 
 | 19 | `er253_gs_upload.patch` | speed-up (as-shipped path, proven; default on, with patch 18's switch: `PS2X_GS_RASTER=0` = the original upload loop, `check` = proof mode) | ER-253: host-to-local uploads (`UploadImage`) written by loops specialised per destination psm instead of one function-table write and one switch per pixel: the same writes (`PixelStorageTraits<psm>::Write`'s address expression and store, the same swizzle table) in the same order, the page number and table row taken once per run of pixels within one transfer row and one page column, the transfer state left as the per-pixel loop leaves it, one `Settle` of ER-143's deferred page copy per upload (spike 26, `tools/recomp/ER-253_gs_upload.md`) | after 18 | 88baa284 |
 | 20 | `er145_gs_present.patch` | speed-up (as-shipped path, proven; default on; `PS2X_GS_PRESENT=0` = the original latch, `check` = proof mode) | ER-145: the presenter's latch copies only the 8 KiB pages of local memory its conversion can read (each page under every frame it may read, and the page after), converts with inlined swizzled reads and without clearing the whole frame first, and reuses the frame buffer; the same frames (spike 27, `tools/recomp/ER-145_gs_present.md`). Also: the replay tool prints the presented-frame hashing time (`digest`), and two runtime build options, both OFF: `PS2X_RUNTIME_LTCG` (`/GL` + `/LTCG`; opt-in until ER-139 can compare VU1 under it) and `PS2X_RUNTIME_AVX2` (`/arch:AVX2`, EX study) | after 19 | 1cf2be57 |
 | 21 | `er139_vu1_capture.patch` | diagnostic (off by default) | ER-257 (ER-139's build card 1): VU1 run capture (`PS2X_VU1_CAPTURE=<folder>`: statistics per program and entry every 600 VBlank ticks, a log line per VIF1 `MPG` upload; F9 or `PS2X_VU1_CAPTURE_AT` arms a capture of `PS2X_VU1_CAPTURE_FRAMES` game frames) and the offline replay `er139_vu1_replay` (CMake target, not built by default; `tools/recomp/build_vu1_replay.bat`, with ER-145's LTCG / AVX2 options in a separate tree): every run replayed through `VU1Interpreter::run` from its recorded entry state must end with the recorded state, data memory and PATH1 packets (spike 29, `tools/recomp/ER-139_vu1_capture.md`) | after 20 | 91694ca8 |
+| 22 | `er139_vu1_recomp_rt.patch` | speed-up groundwork (as-shipped path; no result change) | ER-258 (ER-139's build card 2): the VU1 interpreter's exact arithmetic as shared inline helpers (`src/lib/vu/ps2_vu1_exact.h`, namespace `vu1x`) that the interpreter itself now calls (LuciDin's ruling on design Q6: one implementation); the differential tests `ps2xTest/src/ps2_vu1_exact_tests.cpp` against a frozen copy of the original bodies and through the interpreter, and the test runner `er139_vu1_tests` (CMake target, not built by default; `tools/recomp/build_vu1_tests.bat`). The recompiler runtime (`PS2X_VU1_RECOMP`) follows in the same card (spike 30) | after 21 | a1a4f7ee |
 
 Patch 13 (ER-036) changes the translator as well as the runtime: after applying it, rebuild `ps2_recomp` and
 regenerate the C++ (`tools/recomp/ER-036_opcode_fixes.md`). The fixes keep the as-shipped path where the runtime offers a choice; the run conveniences change only how a local
@@ -39,14 +40,14 @@ runs the original code and `PS2X_SPEEDUPS=check` re-checks that nothing changes 
 ## How to apply (checked by ER-110, Sun 22 Nov 2026)
 
 Two formats, because the cards wrote them two ways: files with `index` lines are `git diff` output with LF lines;
-the others (3, 5, 6, 7, ER-030's 11, ER-104's 12, ER-142's 14, ER-178's 15, ER-200's 16, ER-141's 17, ER-143's 18, ER-253's 19, ER-145's 20 and ER-257's 21) are `diff -u` output with CRLF lines (14 keeps each file's own line ends: `ps2_runtime.cpp` is LF), like the CRLF checkout they were made on. On a fresh
+the others (3, 5, 6, 7, ER-030's 11, ER-104's 12, ER-142's 14, ER-178's 15, ER-200's 16, ER-141's 17, ER-143's 18, ER-253's 19, ER-145's 20, ER-257's 21 and ER-258's 22) are `diff -u` output with CRLF lines (14 keeps each file's own line ends: `ps2_runtime.cpp` is LF), like the CRLF checkout they were made on. On a fresh
 CRLF checkout of e563698 (Git for Windows default `core.autocrlf=true`), in order:
 
 ```
 git -C C:\rs\recomp\PS2Recomp checkout e563698
 rem files with "index" lines (1, 2, 4, 8, 9, 10, 13):
 git apply --ignore-whitespace <patch>
-rem the plain diffs (3, 5, 6, 7, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21), MSYS2 GNU patch:
+rem the plain diffs (3, 5, 6, 7, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22), MSYS2 GNU patch:
 patch -p1 --binary < <patch>
 ```
 
