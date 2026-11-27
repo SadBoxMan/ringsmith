@@ -31,7 +31,8 @@ listings are game data and stay in `C:\rs\recomp\work_er139\out\`. Code citation
   - Anything unusual bails out: the generated code fills the interpreter's queues with the pending state and lets
     the interpreter finish the run. That covers an unknown program or entry point, a pipeline not empty at
     `MSCNT`, the 65,536-cycle budget, and a malformed `XGKICK` packet.
-  - `PS2X_VU1_RECOMP` switches it: unset or `1` = on, `0` = the original interpreter, `check` = the interpreter
+  - `PS2X_VU1_RECOMP` switches it: `1` = on, unset or `0` = the original interpreter (ER-258: unset stays off until
+    LuciDin's yes, Q8), `check` = the interpreter
     drives the guest while the generated code runs on a shadow copy and is compared after every run. The generated
     C++ stays outside git (LuciDin, Thu 26 Nov 2026, about 14:00 Eastern: "Outside git").
 - **Proof.**
@@ -131,11 +132,11 @@ program can be added by running the generator over the dump. Until then it stays
 The target is **the interpreter's results bit for bit**, not the hardware's. VU0 / VU1 float edges on hardware
 are still unanswered (`docs/recomp_opcodes.md` 7.6), and the interpreter is the As-Shipped reference of this
 port. So the generated code calls the interpreter's own computations, never host floats with a guessed
-equivalence. The interpreter itself stays unchanged. The helpers are transcribed into a new header
-(`src/lib/vu/ps2_vu1_exact.h`, Unofficial name) as inline free functions, with explicit operands instead of
-`m_state` and `m_currentUpperInstruction`. Equality is proven by a differential test (5.2) and by check mode.
-Folding the interpreter onto the same header would put the reference itself under change. That needs LuciDin's
-ruling (Q6).
+equivalence. The helpers are transcribed into a new header (`src/lib/vu/ps2_vu1_exact.h`, Unofficial name) as
+inline free functions, with explicit operands instead of `m_state` and `m_currentUpperInstruction`. **Built by
+ER-258 (spike 30), and the interpreter itself now calls them** (LuciDin's ruling on Q6, Fri 27 Nov 2026: one
+implementation). Equality with the original code is proven by a differential test against a frozen copy of the
+original bodies (27.6 million cases, 0 differences) and by ER-257's replays (29,185 runs, 0 differences).
 
 | Helper (interpreter source) | What the generated code uses it for |
 |---|---|
@@ -333,7 +334,8 @@ B1258:                                                          // vertex loop, 
   runtime library stays game-independent. They get `/Ob2` per source (the runner uses `/Ob1`) and register their
   programs from one generated `vu1_register.cpp`. Without generated files nothing is registered and every run is
   interpreted.
-- **Switch**: `PS2X_VU1_RECOMP` (unset / `1` on, `0` original, `check`). Optional
+- **Switch**: `PS2X_VU1_RECOMP` (`1` on, unset / `0` original, `check`; built by ER-258, spike 30, with unset = off
+  until Q8 is answered). Optional
   `PS2X_VU1_RECOMP_PROGRAMS=<mask>` limits which programs run generated code. The default is the programs that
   check mode has covered (5.4); programs never seen run (0x0000, 0x3000 so far) stay interpreted until a check run
   covers them.
@@ -440,7 +442,7 @@ batch is not worth it here.
 | Card | Model | Files | Done when |
 |---|---|---|---|
 | **ER-139a: VU1 run capture and offline replay** (the ER-142 pattern for VU1) | Opus, medium (clear scope; Ultracode off) | new local patch `er139_vu1_capture.patch`: a capture hook in `VU1Interpreter::run` (entry / exit) and a packet tap in `finishXgkick`, a new `vu/er139_vu1_capture.cpp` / `.h`, CMake target `er139_vu1_replay` (not built by default); `tools/recomp/build_vu1_replay.bat`, `tools/recomp/ER-139_vu1_capture.md`, a spike section, `patches/README.md` row; captures to `E:\Claude\Project Ringsmith\captures\vu1\` | Three scenes captured (save room, corridor, NEWGAME cutscene; LuciDin drives; run table); every captured run replays through the interpreter to its recorded outputs (0 differences); runs, cycles and ms per run per program and entry printed; the `MPG` window bytes logged (Q1); the replay built with LTCG and with AVX2 gives 0 differences (the interpreter half of ER-145's question) |
-| **ER-139b: runtime side and exact helpers** | Opus, high (Ultracode off) | new patch `er139_vu1_recomp_rt.patch`: `src/lib/vu/ps2_vu1_exact.h` (the helpers of section 3), `include/runtime/ps2_vu1_recomp.h` (context, registry, switch), `ps2_vu1_core.cpp` (dispatch in `run`, the `runLoop` move, the decode accessor, bail-out materialisation, check mode with the shadow), `ps2xTest/src/ps2_vu1_exact_tests.cpp`; the replay tool learns to run generated programs | Differential tests: 0 differences (counts written down); with nothing registered, ER-139a's captures replay identically under `PS2X_VU1_RECOMP` = 0 / 1 / check; a hand-written test program with a forced bail-out at a block start and before an XGKICK finishes in the interpreter with 0 differences; a micro-benchmark of the specialised helpers against the interpreter's per op (measures section 7's phase-1 factor before the generator is written: a go / no-go point to report) |
+| **ER-139b: runtime side and exact helpers** (**done: ER-258, Fri 27 Nov 2026, spike 30; phase-1 benchmark 5.0x, go**) | Opus, high (Ultracode off) | new patch `er139_vu1_recomp_rt.patch`: `src/lib/vu/ps2_vu1_exact.h` (the helpers of section 3), `include/runtime/ps2_vu1_recomp.h` (context, registry, switch), `ps2_vu1_core.cpp` (dispatch in `run`, the `runLoop` move, the decode accessor, bail-out materialisation, check mode with the shadow), `ps2xTest/src/ps2_vu1_exact_tests.cpp`; the replay tool learns to run generated programs | Differential tests: 0 differences (counts written down); with nothing registered, ER-139a's captures replay identically under `PS2X_VU1_RECOMP` = 0 / 1 / check; a hand-written test program with a forced bail-out at a block start and before an XGKICK finishes in the interpreter with 0 differences; a micro-benchmark of the specialised helpers against the interpreter's per op (measures section 7's phase-1 factor before the generator is written: a go / no-go point to report) |
 | **ER-139c: the generator and the four programs** | Opus, high (Ultracode off; xhigh only if a timing difference resists a round) | `tools/recomp/vu1recomp/` (decode, static scheduler grown from `er139_vu_sched.py`, validation, C++ emitter, report), `tools/recomp/ER-139_vu1_recomp.md`, CMake glob for `src/runner_vu1/` (in patch b or a small patch c), spike section 6 regeneration step, `build_game.bat` step | The four programs generated (or refused with a reason); ER-139a's captures replay through the generated code with 0 differences; live check mode over 6.2's run set: 0 mismatches with nonzero counts per enabled program and entry; busy ms per frame measured in the three spots and the cutscene; LuciDin's yes for default on; then the LTCG replay and ruling (`build_game.bat`) |
 | ER-139d (optional, after c, only if c's gain is short) | Opus, high; Fable if the proof strategy resists (Thursday / Friday) | `ps2_vu1_exact.h` fast paths, the generator's emitter, tests | Cheaper flag computation (operand-exponent guards so U / O cannot occur, Z / S from the exact residual) and SIMD lanes, each proven equal to the phase-1 helper by exhaustive tests on reduced domains plus random tests; check mode 0 mismatches; ms measured |
 
@@ -451,6 +453,8 @@ batch is not worth it here.
    block boundary during development to find the first bad pair.
 2. **The gain is smaller than estimated.** The exact arithmetic is 42% of today's time, and the generated code
    keeps it. ER-139b's micro-benchmark measures it before the generator is built, and ER-139d is the fallback.
+   **Measured by ER-258 (spike 30.3): 5.0x on a synthetic block with the vertex loop's op mix** (the kernel leaves
+   out the cycle bookkeeping, the XGKICK copy and pending-value copies, so ER-259's factor will be lower).
 3. **The compiler changes FP bits** (constant folding under round-toward-zero, LTCG, AVX2): `fenv_access`, no
    all-literal operations, replays under each configuration.
 4. **Untested rare paths**: the budget stop, XGKICK errors, `MSCNT` after an abnormal stop, stores into an
@@ -472,7 +476,7 @@ batch is not worth it here.
 | Q3 | Runs per frame, passes per run, cycles per run per scene (the 640 vs about 250 runs per frame discrepancy) | **Answered by ER-257 (spike 29.4):** runs / VU cycles / VU1 ms per frame: save room 640 / 292,038 / 34.7, cave corridor 1,488 / 692,771 / 82.9, NEWGAME cutscene 2,221 / 1,156,949 / 139.7 (live; the replay within 3%). Mean cycles per run 416-521 (0x1000 `MSCNT`, range 142-2,023), 592 (0x2000 `MSCNT`, 170-2,621); two packets per run. ER-104's 640 is the save room; "about 250" does not hold. Passes per run were not counted (an estimate from the cycle model, about 10-14 for the mean run, is **Unconfirmed**) |
 | Q4 | Does the second XGKICK ever wait (first packet longer than 4 / 9 / 6 / 6 qwords), and does any store land in an in-flight packet? | Counters in check mode; the design handles both exactly either way |
 | Q5 | Are the interpreter's VU1 results the hardware's? Out of scope for ER-139, which reproduces the interpreter (As-Shipped of this port). ps2autotests has VU1 micro-mode tests (`tests/vu/`: clip, EFU, branches, FDIV timing) | A separate accuracy card comparing the interpreter with those expected files (ER-169's method); any fix to the interpreter then needs the same change in the helpers |
-| Q6 | Should the interpreter later call the shared `ps2_vu1_exact.h` itself (one implementation instead of a proven transcription)? | **LuciDin's ruling** (it changes the reference path's code, behaviour-preserving); not needed for ER-139 |
+| Q6 | Should the interpreter later call the shared `ps2_vu1_exact.h` itself (one implementation instead of a proven transcription)? | **Ruled by LuciDin (Fri 27 Nov 2026, about 14:40 Eastern): yes, shared.** Done by ER-258 (spike 30): 0 differences against a frozen copy of the original bodies and in ER-257's replays; the interpreter's replay is about 20% faster |
 | Q7 | LTCG default on? | ER-139a / c replay under LTCG with 0 differences, then **LuciDin's ruling** with ER-254's 12% GS cost on the logo |
 | Q8 | Default on for the generated VU1 code? | Check mode 0 mismatches over 6.2's run set, then **LuciDin's yes** |
 | Q9 | Can anything outside a run observe VU1's MAC / status / clip (and so could dead-flag work ever be skipped)? | Reading so far: nothing outside `vu/` reads them (grep), and the programs never read MAC / status. But skipping them would change the end state, so the design keeps them exact. Only a deep judgement call, with LuciDin's ruling, could relax it. **Not proposed**; it could go to a Thursday / Friday Fable session if phase 2 is still short of the budget |

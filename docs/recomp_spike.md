@@ -2542,3 +2542,94 @@ LTCG makes the VU1 interpreter about 10-12% faster with identical results. Wheth
 - Passes per run (Unconfirmed estimate above); what each program draws (design section 1's readings stay
   Unconfirmed).
 - The LTCG / AVX2 game exes were not run live (only the replay tool was built with those options).
+
+## 30. ER-258: VU1 recompiler runtime and shared exact helpers (ER-139's build card 2) (Fri 27 Nov 2026)
+
+Written by ER-258 (Opus 5.5, high), Fri 27 Nov 2026, 14:37-15:30 Eastern. ER-139's design (section 28,
+`docs/vu1_recomp_design.md`) asked for the runtime side of the VU1 recompiler and the exact helpers before the
+generator (its card "ER-139b"). Change: the twenty-second local patch `er139_vu1_recomp_rt.patch` (as-shipped
+path, no result change; `PS2X_VU1_RECOMP` unset = the interpreter only); how it works and the API for ER-259:
+`tools/recomp/ER-139_vu1_recomp_rt.md`. **Short answer: the interpreter's exact arithmetic now lives in one shared
+header that the interpreter itself calls (LuciDin's ruling on design Q6); every helper equals a frozen copy of the
+original code (27.6 million cases, 0 differences) and the interpreter still replays ER-257's 29,185 runs exactly
+(and about 20% faster); the runtime (registry, dispatch, bail-out, check mode) passes every test with a
+hand-translated program; the phase-1 benchmark gives 5.0x on the vertex loop's op mix: go for ER-259.**
+
+### 30.1 What was built
+
+- `src/lib/vu/ps2_vu1_exact.h` (`vu1x`, Unofficial): FMAC values and exact results (one template per form and
+  operand source, specialised at compile time; a run-time dispatcher for the interpreter), lane / MAC / status flags,
+  product-sum sticky bits, the commit merges, CLIP, MAX / MINI / ABS / ITOF / FTOI, FDIV and the 13 EFU values,
+  integer ALU, LSU addresses, branch targets, R, GIF tag sizes.
+- **The interpreter calls them** (ruling: LuciDin, Fri 27 Nov 2026, about 14:40 Eastern, "Yes, shared"): the FMAC
+  chain of six members became one `execFmac`; the other ops call the value helpers; only the operands an op reads
+  are normalised (the original normalised all twelve lanes plus Q and I for every upper op; unread ones never
+  mattered). No data member changed: ER-257's capture format and `er139::kVersion` stay.
+- `include/runtime/ps2_vu1_recomp.h` + `src/lib/vu/ps2_vu1_recomp.cpp` (`vu1rc`, Unofficial): program registry
+  (window bytes, entry pcs, a per-pair decode summary checked against the interpreter's `decodeInstructionPair` at
+  registration), dispatch inside `VU1Interpreter::run` (its loop moved unchanged into `runLoop`), the bail-out
+  materialisation API, `PS2X_VU1_RECOMP` = 0 / 1 / check (unset = 0 until LuciDin's yes, design Q8; the design text
+  had "unset = on"), `PS2X_VU1_RECOMP_PROGRAMS`, `PS2X_VU1_RECOMP_DUMP`, the `src/runner_vu1/` CMake glob.
+- Tests: `ps2xTest/src/ps2_vu1_exact_tests.cpp`, `ps2_vu1_recomp_tests.cpp`, `ps2_vu1_bench.cpp`, run by the new
+  target `er139_vu1_tests` (`tools/recomp/build_vu1_tests.bat`: the game's own runtime flags).
+
+### 30.2 Proofs
+
+| Proof | Result |
+|---|---|
+| T1: every helper against a frozen copy of the original bodies (edge values: zeros, denormals, smallest normals, max floats, infinities, NaNs, products that under- / overflow, cancelling operands; all codes, dest masks and bc lanes) | FMAC plain 2,160,000 and ACC group 2,160,000 cases, other upper ops and the kind table 1,320,124, scalar / lower 22,000,016: **0 differences** |
+| T2: the real interpreter, one op per three-pair program, against the reference | every upper op 144,000 programs, the lower ops 84,000: **0 differences**, both on the untouched interpreter (stage 1, which validates the reference) and after the interpreter moved onto the helpers |
+| Upstream's VU1 tests (`ps2_vu1_tests.cpp`, 40 tests) | 39 pass; "MSCAL can start a VU1 XGKICK program and update GS VRAM" fails **before and after** this patch (pre-existing, not chased; a guess: ER-141's GS thread, **Unconfirmed**) |
+| ER-257's 4 good captures (29,185 runs, 3 passes) through `er139_vu1_replay` | **0 differences with `PS2X_VU1_RECOMP` = 0, 1 and check**; check mode compared 87,555 runs: 0 mismatches, 0 bookkeeping-only |
+| Runtime tests with a hand-translated program (a synthetic program, ours) | it ends the run itself; bails out at a block start, before an XGKICK, at the cycle budget (4 and 2 cycles): **800 runs each, every interpreter field (bookkeeping included), data memory and packets equal to the pure interpreter** |
+| Check mode | a correct program: 0 mismatches; a program with one wrong bit: 1 mismatch named (`state.vf`); nothing registered: 400 runs, 0 |
+| Registration decode check | a summary with one wrong latency is refused (`pair 0x0008 decodes differently (upper.latency)`), the right one accepted |
+| Fall-backs | a changed window and an MSCNT resume after a budget stop are interpreted, each logged once with its reason |
+| ER-145's GS replay matrix (26 settings x 10 captures x 3, `er142_gs_replay` linked against the patched runtime) | **every summary line identical** to ER-257's references apart from the timings (run before the last one-line change of `ps2_vu1_recomp.cpp`, which no GS path calls) |
+| The game exe | builds and links (`build_game.bat`); **not run** (no live run was needed) |
+
+### 30.3 Speed
+
+Replay median pass, ms (save room / corridor capture 2 / corridor capture 3 / cutscene; quiet machine; as-shipped
+build):
+
+| Build | Save room | Corridor 2 | Corridor 3 | Cutscene |
+|---|---|---|---|---|
+| ER-257's interpreter (spike 29.4) | 168.5 | 414.0 | - | 680.0 |
+| ER-258, `PS2X_VU1_RECOMP=0` | 136.8 | 330.4 | 327.2 | 548.0 |
+| ER-258, `PS2X_VU1_RECOMP=1` (nothing registered) | 138.2 | 331.7 | 329.2 | 550.8 |
+| ER-258, `PS2X_VU1_RECOMP=check` | 312.9 | 745.3 | 739.4 | 1,397.3 |
+
+The interpreter on the shared helpers is about 19-20% faster than ER-257's (it skips normalising operands no op
+reads). Switch 1 with nothing registered costs under 1%; check mode about 2.3x (two interpreters per run).
+
+**Phase-1 benchmark (go / no-go).** A synthetic 27-pair block with exactly the op-class and lane mix of program
+0x1000's vertex loop (counted from ER-139's local listing: 18 FMAC ops, 2 MAX, 2 MINI, 3 CLIP, FTOI4, FTOI0; lower
+4 NOP, DIV, MTIR, FCAND, 3 SQ, 4 LQ, ISW, 5 IOR, IADD, IAND, 3 IADDIU, ISUBIU and the loop branch), registers chosen
+so it never stalls, run 60 times unrolled (1,622 pairs). The interpreter runs it as a VU1 program; a straight-line
+kernel runs it calling the shared helpers with every op, source and lane mask fixed at compile time (phase 1's code
+shape). The kernel's end state equals the interpreter's (registers, ACC, VI, Q, MAC, status, clip, data).
+Best of 5 x 1,200 runs: **interpreter 132.1 ns per pair, kernel 26.4 ns per pair: 5.0x** (design section 7
+estimated 4.3-5.9x). **Go for ER-259.** Not in the kernel, so the real factor will be lower (**Unconfirmed**): the
+cycle counter and budget check per block, pending values copied at their commit points, the XGKICK copy and the GS
+frontend's share under it (about 5% of VU1 time, design section 7), stalls and the epilogue. The real programs
+cost the interpreter about 95 ns per VU cycle in the replays (the XGKICK tail cycles are cheaper than pairs), so
+the corridor's VU1 time would go from about 66 ms per frame (replay) to about 13-17 ms if the factor holds at 4-5x
+(**Unconfirmed**).
+
+### 30.4 Files
+
+- Recomp: `patches/er139_vu1_recomp_rt.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 22,
+  `tools/recomp/ER-139_vu1_recomp_rt.md`, `tools/recomp/build_vu1_tests.bat`, this section, the design doc.
+- Scratch (outside git): `C:\rs\recomp\work_er258\` (pre / a / b trees, scripts, logs, bin).
+
+### 30.5 Not verified / Unconfirmed / Unofficial
+
+- No translated game program exists yet: the dispatch, bail-out and check mode are proven with a synthetic
+  hand-translated program; the replays only prove the fall-back path (everything interpreted).
+- The phase-1 factor is a micro-benchmark on a synthetic block with the vertex loop's mix, not ER-259's code
+  (**Unconfirmed** until ER-259 measures it).
+- The game exe with the patch was built, not run; upstream's `ps2x_tests` (where the new tests are also registered)
+  was not built; the LTCG / AVX2 variants were not rebuilt with this patch.
+- The pre-existing upstream test failure ("MSCAL ... GS VRAM") was not investigated.
+- Names `vu1x`, `vu1rc`, `FmacForm`, `FmacSrc`, `execFmac`, `runLoop`, `Ctx`, "bookkeeping" are **Unofficial**.
