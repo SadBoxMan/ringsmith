@@ -27,7 +27,7 @@ runtime, proven before any of them exists:
 
 | Variable | Values |
 |---|---|
-| `PS2X_VU1_RECOMP` | unset or `0`: the original interpreter only (the dispatcher is never asked; the default until LuciDin's yes, design Q8). `1`: translated programs where registered, the interpreter for everything else (each missed pc logged once with its reason). `check`: the interpreter drives the guest; a shadow interpreter object replays every VU1 run from the same entry state with translated programs on, its PATH1 packets captured and never submitted, and the two are compared field by field (every interpreter field ER-257's capture records), plus the 16 KiB of VU1 data and the packets; a summary line at exit |
+| `PS2X_VU1_RECOMP` | (ER-259, patch 23: unset now means `1`, LuciDin's yes for default on, Sat 28 Nov 2026.) unset or `0`: the original interpreter only (the dispatcher is never asked; the default until LuciDin's yes, design Q8). `1`: translated programs where registered, the interpreter for everything else (each missed pc logged once with its reason). `check`: the interpreter drives the guest; a shadow interpreter object replays every VU1 run from the same entry state with translated programs on, its PATH1 packets captured and never submitted, and the two are compared field by field (every interpreter field ER-257's capture records), plus the 16 KiB of VU1 data and the packets; a summary line at exit |
 | `PS2X_VU1_RECOMP_PROGRAMS` | bit mask of the program windows used (bit k = VU address 0x1000 * k); default all |
 | `PS2X_VU1_RECOMP_DUMP` | a folder: at the first miss of each code generation the 16 KiB micro memory is written there (game data, outside git), an optional generator input |
 

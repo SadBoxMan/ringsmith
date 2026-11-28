@@ -54,10 +54,10 @@ interpreter change.
   8`; they build as their own object library (`ps2_runner_vu1`: `/Ob2`, no unity build, no precompiled header,
   `/fp:precise` as the runtime; ER-145's LTCG / AVX2 options mirrored).
 
-## The switch (ER-258, unchanged)
+## The switch
 
-`PS2X_VU1_RECOMP` unset or `0` = the interpreter only (**the default until LuciDin's yes**, design Q8), `1` = the
-translated programs, `check` = the interpreter drives the game and a shadow runs the translated code and compares
+`PS2X_VU1_RECOMP` unset or `1` = the translated programs (**default on since LuciDin's yes, Sat 28 Nov 2026, about
+04:20 Eastern**, design Q8; patch 22 had unset = off), `0` = the original interpreter only, `check` = the interpreter drives the game and a shadow runs the translated code and compares
 every field, the 16 KiB of data memory and the PATH1 packets. With 1 or check, a line per program at exit:
 `[er259] vu1gen 0x1000: runs, ended, XGKICKs, second-XGKICK waits (cycles), bail-outs budget / packet / overlap / wait
 / cap / debug, internal` (internal must stay 0).
@@ -74,8 +74,8 @@ every field, the 16 KiB of data memory and the PATH1 packets. With 1 or check, a
 
 | File | Change |
 |---|---|
-| `include/runtime/ps2_vu1_recomp.h`, `src/lib/vu/ps2_vu1_recomp.cpp` | `Ctx::Book` / `book()`, `putVf` / `putVi` / `putAcc` / `putFlags` / `putQ` / `putP` (slot-exact queue entries), `xgkickCycles`, `xgkickScan` |
+| `include/runtime/ps2_vu1_recomp.h`, `src/lib/vu/ps2_vu1_recomp.cpp` | the switch's default: unset = on; `Ctx::Book` / `book()`, `putVf` / `putVi` / `putAcc` / `putFlags` / `putQ` / `putP` (slot-exact queue entries), `xgkickCycles`, `xgkickScan` |
 | `CMakeLists.txt` | the `ps2_runner_vu1` object library for `src/runner_vu1/*.cpp` (replaces ER-258's plain `target_sources`), `/GL` / `/arch:AVX2` with the LTCG / AVX2 options |
 | `tools/er139_vu1_replay.cpp` | `--budget N` |
 
-No interpreter file changes: with `PS2X_VU1_RECOMP` unset the game runs exactly as with patch 22.
+No interpreter file changes: with `PS2X_VU1_RECOMP=0` the game runs exactly as with patch 22.

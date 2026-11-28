@@ -40,8 +40,20 @@ diff -ruN --binary a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
  # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
 diff -ruN --binary a/ps2xRuntime/include/runtime/ps2_vu1_recomp.h b/ps2xRuntime/include/runtime/ps2_vu1_recomp.h
 --- a/ps2xRuntime/include/runtime/ps2_vu1_recomp.h	2026-11-27 15:13:38.147341300 -0500
-+++ b/ps2xRuntime/include/runtime/ps2_vu1_recomp.h	2026-11-27 16:45:33.528153700 -0500
-@@ -106,6 +106,38 @@
++++ b/ps2xRuntime/include/runtime/ps2_vu1_recomp.h	2026-11-28 04:20:26.879130000 -0500
+@@ -9,8 +9,9 @@
+ // pending). Anything else runs in the interpreter, logged once per (window, pc, reason).
+ //
+ // The switch PS2X_VU1_RECOMP (read once at start):
+-//   unset or 0  the original interpreter only (the dispatcher is never asked; the default until LuciDin's yes, design Q8)
+-//   1           translated programs where registered, the interpreter for everything else
++//   0           the original interpreter only (the dispatcher is never asked)
++//   unset or 1  translated programs where registered, the interpreter for everything else (ER-259: unset = on since
++//               LuciDin's yes for default on, design Q8, Sat 28 Nov 2026)
+ //   check       the interpreter drives the guest; a shadow interpreter object replays every VU1 run from the same entry
+ //               state with translated programs on (VU1 data and PATH1 packets captured, never submitted), and the
+ //               two are compared: every interpreter field, the 16 KiB of VU1 data, packet count / sizes / bytes.
+@@ -106,6 +107,38 @@
  
          // The interpreter's flushPipelines (commits everything left in cycle order, finishes the XGKICK).
          void flush();
@@ -82,7 +94,7 @@ diff -ruN --binary a/ps2xRuntime/include/runtime/ps2_vu1_recomp.h b/ps2xRuntime/
      using ProgramFn = Exit (*)(Ctx &ctx, uint32_t entryPc);
 diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-11-27 15:23:05.120040100 -0500
-+++ b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-11-27 16:46:23.577177300 -0500
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-11-28 04:20:37.333117400 -0500
 @@ -6,6 +6,7 @@
  #include "runtime/ps2_vu1.h"
  #include "er139_vu1_capture.h"
@@ -91,7 +103,21 @@ diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp b/ps2xRuntime/src
  
  #include <algorithm>
  #include <cctype>
-@@ -248,6 +249,119 @@
+@@ -24,7 +25,12 @@
+         Mode readMode()
+         {
+             const char *v = std::getenv("PS2X_VU1_RECOMP");
+-            if (!v || !*v || std::strcmp(v, "0") == 0)
++            // ER-259 local: unset = the translated programs (LuciDin's yes for default on, design Q8, Sat 28 Nov 2026);
++            // 0 = the original interpreter only. Without generated files nothing is registered and every run is
++            // interpreted anyway.
++            if (!v || !*v)
++                return Mode::On;
++            if (std::strcmp(v, "0") == 0)
+                 return Mode::Off;
+             if (std::strcmp(v, "1") == 0)
+                 return Mode::On;
+@@ -248,6 +254,119 @@
          static bool xgkickActive(const V &v) { return v.m_xgkick.active; }
          static void flush(V &v) { v.flushPipelines(); }
  
@@ -211,7 +237,7 @@ diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp b/ps2xRuntime/src
          static void summarise(const V::InstructionUsage &u, UsageSummary &o)
          {
              o = {};
-@@ -333,6 +447,16 @@
+@@ -333,6 +452,16 @@
      void Ctx::xgkickCycle() { Access::xgkickCycle(*vu); }
      bool Ctx::xgkickActive() const { return Access::xgkickActive(*vu); }
      void Ctx::flush() { Access::flush(*vu); }

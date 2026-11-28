@@ -2633,3 +2633,116 @@ the corridor's VU1 time would go from about 66 ms per frame (replay) to about 13
   was not built; the LTCG / AVX2 variants were not rebuilt with this patch.
 - The pre-existing upstream test failure ("MSCAL ... GS VRAM") was not investigated.
 - Names `vu1x`, `vu1rc`, `FmacForm`, `FmacSrc`, `execFmac`, `runLoop`, `Ctx`, "bookkeeping" are **Unofficial**.
+
+## 31. ER-259: the VU1 generator and the game's two VU1 programs (ER-139's build card 3) (Fri 27 - Sat 28 Nov 2026)
+
+Written by ER-259 (Opus 5.5, high), Fri 27 Nov 2026 16:16 Eastern to Sat 28 Nov 2026 04:30 Eastern. ER-139's design
+(section 28, `docs/vu1_recomp_design.md`) asked for the generator and the translated programs last (its card
+"ER-139c"). Change: the generator `tools/recomp/vu1recomp/` and the twenty-third local patch
+`er139_vu1_recomp_gen.patch`; how it works: `tools/recomp/ER-139_vu1_recomp.md`. **Short answer: the game's two VU1
+programs (0x1000, 0x2000) now run as generated C++ that equals the interpreter in every field at every pair boundary
+(bookkeeping included); 0 differences in every replay and every live compare; live VU1 3.3-3.5x faster: the save room
+goes from 27 to 56-60 FPS, the cave corridor from 12 to 30, the beach from 8-10 to 20. LuciDin said yes to default on
+(Sat 28 Nov 2026, about 04:20 Eastern): `PS2X_VU1_RECOMP` unset now runs the generated code, `0` the interpreter.**
+
+### 31.1 What was built
+
+- The generator (Python, standard library): the interpreter's pair decode transcribed (`decode.py`, checked pair by
+  pair against the interpreter at registration), a static walk of `runLoop` keyed by (block, scheduler state) and the
+  C++ emitter (`gen.py`). Program 0x1000: 9 block specialisations (its vertex loop's flag-queue slots rotate every
+  second pass, so three copies of the loop), 0x2000: 7. The generated files (`vu1gen_1000.cpp`, `vu1gen_2000.cpp`,
+  `vu1_register.cpp`; about 8,600 lines) are game-derived and stay outside git in
+  `game_build\ps2xRuntime\src\runner_vu1`; `tools/recomp/build_game.bat` regenerates them before every game build
+  (unchanged files are not rewritten).
+- **Decided first (no ruling needed): the bookkeeping stays exact.** Ready cycles, latest-write marks, the write
+  sequence, ER-104's commit hint, the EFU resource, the working clip, the last upper word and the old-VI backup are
+  written once per stretch of pairs; queue entries use the interpreter's own slot layout, so a bail-out fills the very
+  same slots. Check mode and the replays compare every field, none relaxed.
+- XGKICK runs through the interpreter's own `progressXgkick`, caught up before each store that commits while a packet
+  is in flight; a pre-scan of the packet's GIF tags gives its size (the second XGKICK's wait is computed) and refuses
+  a packet the interpreter would stop on.
+- Patch 23: the runtime calls the generated code needs (`Ctx::book()`, slot-exact `put*`, `xgkickCycles`,
+  `xgkickScan`), the `ps2_runner_vu1` object library (`/Ob2`, no unity build, no precompiled header, `#pragma
+  fenv_access (on)` per file, LTCG / AVX2 options mirrored), `er139_vu1_replay --budget N`, and (after LuciDin's yes)
+  the switch's default: unset = on. No interpreter file changed.
+
+### 31.2 Offline proofs
+
+| Proof | Result |
+|---|---|
+| ER-257's 4 captures (29,185 runs, 3 passes) through `er139_vu1_replay` | **0 differences with `PS2X_VU1_RECOMP` = 0, 1 and check**; mode 1: every run translated and ended in the generated code (0 bail-outs, 0 second-XGKICK waits); check: 87,555 runs compared, 0 mismatches, 0 bookkeeping-only |
+| Forced bail-outs (`--debug-bail` build, one random pair boundary per run, 8 seeds x 29,185 runs) | **0 differences** (about 116,000 bail-outs, every boundary of both programs hit many times); a first round found that bail-outs in a branch or E-bit delay slot did not set `branchPending` / `ebit` (fixed; no real bail-out path sat there); also in check mode: 0 mismatches |
+| Budget stops (`--budget` 2, 3, 37, 38, 39, 101, 250, 333, 450, 601, 900; check mode) | **0 mismatches, 0 bookkeeping-only**; a first round found ER-104's commit hint wrong when the bail-out lands on the budget end (runLoop exits before a commit pass): the stub now writes the exact hint |
+| Registration decode check | both programs accepted (every pair's decode equal to the interpreter's) |
+| ER-145's GS replay matrix (26 settings x 10 captures x 3) | **every summary line identical** to ER-258's apart from the timings |
+
+Replay median pass, ms (quiet machine, as-shipped build; interpreter = `PS2X_VU1_RECOMP=0`):
+
+| Capture | Interpreter | Generated | Factor | us per run, 0x1000 MSCNT / 0x2000 MSCNT |
+|---|---|---|---|---|
+| Save room | 138.0 | 36.1 | 3.8x | 39.5 -> 11.0 / 54.6 -> 11.0 |
+| Cave corridor (capture 2) | 333.6 | 92.5 | 3.6x | 43.4 -> 12.2 / 55.3 -> 11.1 |
+| Cave corridor (capture 3) | 330.3 | 89.7 | 3.7x | |
+| NEWGAME cutscene | 552.7 | 154.2 | 3.6x | 49.7 -> 13.8 / - |
+
+The design estimated 4.3-5.9x and ER-258's kernel 5.0x; the cycle bookkeeping, the XGKICK copy and the GS frontend
+under it keep the real factor at 3.6-3.8x (4.9x on 0x2000's runs). Check mode costs about 1.6x the interpreter.
+
+### 31.3 Live runs (Fri 27 - Sat 28 Nov 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`; LuciDin's yes; LuciDin drove; run tables per handoff item 7)
+
+| Run | Start | Switch | Route | Result |
+|---|---|---|---|---|
+| 1 | Fri 18:30 | check | boot, NEWGAME | the cutscene froze (LuciDin closed it at 145 s); no mismatch line; not chased (relaunched as LuciDin asked) |
+| 1b | Fri 18:33 | check | boot, logos, FMV, title, NEWGAME, both cutscene parts, into gameplay | **13,434,880 runs compared, 0 mismatches, 0 bookkeeping-only**, every run translated; stopped by the script at 1,500 s |
+| 2 | Sat 01:16 | check | CONTINUE, save room, cave corridor, beach, a second cave entrance (area load) | **2,621,440 runs compared, 0 mismatches**; combat skipped (too slow in check mode), camera turn / pause menu not done |
+| 3 | Sat 04:05 | 0 | the opening FMV froze (ER-136, known): killed by PID, relaunched | - |
+| 3b | Sat 04:09 | 0 (interpreter) + VU1 statistics | save room, corridor, beach (standing) | baseline below |
+| 4 | Sat 04:14 | 1 + statistics + F9 captures | save room, corridor, beach, combat (3 captures of 10 frames) | speed below; the 3 combat captures (38,065 runs) replay through the interpreter with **0 differences** (check: 0 mismatches) |
+| 5 | Sat 04:20 | unset (the new default) + statistics + F9 captures | beach: camera turn, pause menu open (3 captures) | beach at the generated code's speed (27.5-30.3 ms), so unset = on works; the 3 captures (57,060 runs) replay through the interpreter with **0 differences** |
+
+The live counters `[er259] vu1gen ...` are printed at exit only, and closing the game window does not run the exit
+handlers (also true of ER-258's summary line); the periodic check summaries and the captures carry the results.
+
+Speed, live (ER-257's statistics lines: frames and VU1 host ms per 10 s window; frames are DISPFB1 changes):
+
+| Scene | Interpreter (run 3b) | Generated (run 4) | VU1 factor |
+|---|---|---|---|
+| Save room | 26.8-27.8 FPS, VU1 27.5 ms / frame | **56.4-60.0 FPS**, 7.8 ms / frame | 3.5x |
+| Cave corridor | 12.0 FPS, 65.0-72.8 ms | **30.0 FPS**, 19.1-19.5 ms | 3.4x |
+| Beach | 8.2-10.0 FPS, 89.4-102.2 ms | **20.0 FPS**, 30.6-30.8 ms | 3.3x |
+
+The save room reaches 60 FPS (design section 7's prediction for phase 1). The corridor and beach now step at 30 and
+20 FPS: VU1 is no longer the whole frame there (the GS thread, 18.9 / 27.1 ms in spike 25.4, and the rest of the game
+thread now matter; not profiled here). The interpreter in run 3b is faster than ER-257's (27.5 vs 34.7 ms in the save
+room): ER-258's shared helpers.
+
+### 31.4 Q4, Q2 and the scenes
+
+- Q4 (does the second XGKICK wait, does a store hit a packet in flight): **neither happened** in the 29,185 replayed
+  runs (0 waits, 0 overlap bail-outs); the live runs did not print the counters (above). Unconfirmed for other scenes.
+- Q2: only 0x1000 and 0x2000 ran in every scene covered, combat and the pause menu included; 0x0000 / 0x3000 stay
+  interpreted (not translated).
+- **Found on the way, not from this card:** the beach draws garbled polygons in every port run (interpreter and
+  generated code alike, so As-Shipped port behaviour); LuciDin: it draws clean on PCSX2 and on the console. A GS-side
+  follow-up.
+
+### 31.5 Files
+
+- Recomp: `tools/recomp/vu1recomp/` (`__main__.py`, `decode.py`, `gen.py`), `tools/recomp/ER-139_vu1_recomp.md`,
+  `tools/recomp/build_game.bat` (regeneration step), `patches/er139_vu1_recomp_gen.patch` (+ `C:\rs\recomp\patches\`),
+  `patches/README.md` row 23, this section, the design doc, a line in `tools/recomp/ER-139_vu1_recomp_rt.md`.
+- Outside git: the generated code (`game_build\ps2xRuntime\src\runner_vu1\`), scratch `C:\rs\recomp\work_er259\`
+  (pre / a / b trees, generated release and debug sets, scripts, logs, bin), run script
+  `C:\rs\recomp\scripts\er259_run.ps1`, logs `C:\rs\recomp\er259_r*`, shots `C:\rs\recomp\shots\er259_r*`, captures
+  `E:\Claude\Project Ringsmith\captures\vu1\er259\` (6 captures, about 1.2 GB).
+
+### 31.6 Not verified / Unconfirmed / Unofficial
+
+- Scenes outside the runs (world map, later areas, other menus); 0x0000 / 0x3000 untranslated.
+- The camera turn, the pause menu and combat were compared through F9 captures replayed offline (the same data, not
+  check mode live).
+- The LTCG / AVX2 builds of the generated code were not built (the object library mirrors the options); LTCG stays
+  LuciDin's ruling with ER-254.
+- Game-thread busy ms per frame was not measured (no temporary counters); FPS and VU1 ms come from the statistics.
+- The beach garbling's cause; the run 1 cutscene freeze (not chased, LuciDin relaunched).
+- Names `vu1gen`, `segment`, `stub`, `Book`, `put*` are **Unofficial**.
