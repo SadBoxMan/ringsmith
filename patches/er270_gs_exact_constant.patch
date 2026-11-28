@@ -1,0 +1,122 @@
+diff -ruN a/ps2xRuntime/src/lib/gs/er143_gs_raster.inl b/ps2xRuntime/src/lib/gs/er143_gs_raster.inl
+--- a/ps2xRuntime/src/lib/gs/er143_gs_raster.inl	2026-11-28 14:43:23.354359900 -0500
++++ b/ps2xRuntime/src/lib/gs/er143_gs_raster.inl	2026-11-28 14:43:44.900210500 -0500
+@@ -598,6 +598,18 @@
+     const bool iip = state.prim.iip;
+     const bool fst = state.prim.fst;
+ 
++    // ER-270 local: a value equal at all three vertices is used as it is, as the GS DDA does (a zero gradient keeps
++    // the start value). The float weights do not sum to exactly 1, so the interpolated value could land just under
++    // it and be truncated one lower (a constant alpha of 128 became 127 and passed an ATST LESS 0xFF test).
++    // PS2X_GS_EXACT_CONSTANT=0 gives the original interpolation.
++    const bool er270Exact = er270ExactConstantEnabled();
++    const bool er270R = er270Exact && v0.r == v1.r && v1.r == v2.r;
++    const bool er270G = er270Exact && v0.g == v1.g && v1.g == v2.g;
++    const bool er270B = er270Exact && v0.b == v1.b && v1.b == v2.b;
++    const bool er270A = er270Exact && v0.a == v1.a && v1.a == v2.a;
++    const bool er270F = er270Exact && v0.fog == v1.fog && v1.fog == v2.fog;
++    const bool er270Z = er270Exact && v0.z == v1.z && v1.z == v2.z;
++
+     for (int y = minY; y <= maxY; ++y)
+     {
+         float py = static_cast<float>(y) + 0.5f;
+@@ -617,15 +629,15 @@
+             if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
+                 continue;
+ 
+-            double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
++            double z = er270Z ? v0.z : v0.z * w0 + v1.z * w1 + v2.z * w2;
+ 
+             uint8_t r, g, b, a;
+             if (iip)
+             {
+-                r = clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
+-                g = clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
+-                b = clampU8(static_cast<int>(v0.b * w0 + v1.b * w1 + v2.b * w2));
+-                a = clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2));
++                r = er270R ? v0.r : clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
++                g = er270G ? v0.g : clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
++                b = er270B ? v0.b : clampU8(static_cast<int>(v0.b * w0 + v1.b * w1 + v2.b * w2));
++                a = er270A ? v0.a : clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2));
+             }
+             else
+             {
+@@ -671,7 +683,7 @@
+                 a = color.a;
+             }
+ 
+-            const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
++            const uint8_t fog = er270F ? v0.fog : clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
+             Er143Pixel(R, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
+         }
+     }
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-28 14:43:23.348120000 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-28 14:44:22.076692000 -0500
+@@ -26,6 +26,17 @@
+         return (std::fabs(q) > 1.0e-8f) ? q : 1.0f;
+     }
+ 
++    // ER-270 local: PS2X_GS_EXACT_CONSTANT=0 gives the original triangle interpolation (a value equal at all three
++    // vertices interpolated in float and truncated, so it could come out one lower).
++    bool er270ExactConstantEnabled()
++    {
++        static const bool on = [] {
++            const char *v = std::getenv("PS2X_GS_EXACT_CONSTANT");
++            return !(v && v[0] == '0' && v[1] == '\0');
++        }();
++        return on;
++    }
++
+     u16 Rgba8888ToRgba5551(u32 c)
+     {
+         uint32_t r = ((c >> 0) & 0xFF) >> 3;
+@@ -1455,6 +1466,18 @@
+     const float invAbsDenom = 1.0f / std::fabs(denom);
+     constexpr float kEdgeEpsilon = 1.0e-4f;
+ 
++    // ER-270 local: a value equal at all three vertices is used as it is, as the GS DDA does (a zero gradient keeps
++    // the start value). The float weights do not sum to exactly 1, so the interpolated value could land just under
++    // it and be truncated one lower (a constant alpha of 128 became 127 and passed an ATST LESS 0xFF test).
++    // PS2X_GS_EXACT_CONSTANT=0 gives the original interpolation.
++    const bool er270Exact = er270ExactConstantEnabled();
++    const bool er270R = er270Exact && v0.r == v1.r && v1.r == v2.r;
++    const bool er270G = er270Exact && v0.g == v1.g && v1.g == v2.g;
++    const bool er270B = er270Exact && v0.b == v1.b && v1.b == v2.b;
++    const bool er270A = er270Exact && v0.a == v1.a && v1.a == v2.a;
++    const bool er270F = er270Exact && v0.fog == v1.fog && v1.fog == v2.fog;
++    const bool er270Z = er270Exact && v0.z == v1.z && v1.z == v2.z;
++
+     for (int y = minY; y <= maxY; ++y)
+     {
+         float py = static_cast<float>(y) + 0.5f;
+@@ -1469,15 +1492,15 @@
+             if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
+                 continue;
+ 
+-            double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
++            double z = er270Z ? v0.z : v0.z * w0 + v1.z * w1 + v2.z * w2;
+ 
+             uint8_t r, g, b, a;
+             if (state.prim.iip)
+             {
+-                r = clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
+-                g = clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
+-                b = clampU8(static_cast<int>(v0.b * w0 + v1.b * w1 + v2.b * w2));
+-                a = clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2));
++                r = er270R ? v0.r : clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
++                g = er270G ? v0.g : clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
++                b = er270B ? v0.b : clampU8(static_cast<int>(v0.b * w0 + v1.b * w1 + v2.b * w2));
++                a = er270A ? v0.a : clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2));
+             }
+             else
+             {
+@@ -1531,7 +1554,7 @@
+                 a = color.a;
+             }
+ 
+-            const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
++            const uint8_t fog = er270F ? v0.fog : clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
+             WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
+         }
+     }

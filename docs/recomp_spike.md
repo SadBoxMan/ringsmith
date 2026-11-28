@@ -2862,3 +2862,100 @@ between them; rank 4 is a small card after rank 1 (the copy and the compute shar
 - Combat, menus, the world map and other areas were not profiled; the presenter (main thread) was not sampled.
 - The final as-shipped build was rebuilt but not run live (its sources match the pre-diag checksums).
 - Function names in 32.2 are address names; their roles were not read.
+
+## 33. ER-270: the garbled distant scenery at the beach (Sat 28 Nov 2026)
+
+Written by ER-270 (Opus 5.5, medium), work Sat 28 Nov 2026, 14:26 to about 15:00 Eastern (STEP 0 at 04:33). Question:
+why every port run draws "garbled polygons" at the beach (ER-259 31.4; interpreter and generated VU1 alike) while
+PCSX2 and the console draw it clean. LuciDin's description (asked first): the sky / distant scenery, spiky and
+stretched, from card 2 walking out of the save room; shown the capture crop, he confirmed it is the dotted box over the
+distant cliff. **Short answer: a GS backend bug. Both CPU rasterisers interpolate vertex colour and alpha with float
+barycentric weights and truncate; a constant vertex alpha of 128 came out as 127 at about half of the pixels. The
+distant scenery (a PSMT8 panorama) is cut out by an alpha test that passes when alpha < 0xFF; its background texels
+have alpha 0xFF, so with 127 (MODULATE: 255 x 127 >> 7 = 253) the background passed in a dot pattern. Fixed by the
+twenty-fourth local patch `patches/er270_gs_exact_constant.patch` (a value equal at all three vertices is used as it
+is, as the GS does), default on, `PS2X_GS_EXACT_CONSTANT=0` = the original code. LuciDin, run 2: "the dotted box is
+gone".** Change: `tools/recomp/ER-270_gs_exact_constant.md`.
+
+### 33.1 How it was found (runs: LuciDin drove; card 2 = `p.ps2`, muted, secondary monitor, console hidden, pad on; run tables per handoff item 7)
+
+| Run | Start | Build | What | Result |
+|---|---|---|---|---|
+| 1 | 14:26:46 | as shipped (ER-272's rebuild) | GS + VU1 capture, F9 x3 at the beach | 3 GS captures (`captures\gs\er270\gs_20261128_1427*` / `1428*`) and 3 VU1 captures (`captures\vu1\er270\`); all GS replays equal to live |
+| 2 | 14:48 | with patch 24 (default on) | GS capture, F9 x3 at the same spot | 3 captures (`gs_20261128_1450*`); end VRAM equal to live in all 3; LuciDin: the dotted box is gone |
+
+Steps (scratch tools in the session folder, not kept; outputs in `C:\rs\recomp\work_er270\`):
+
+1. `er142_gs_replay --dump-frame` shows the frame *presented* during the capture, which is the previous frame (a
+   capture with every textured vertex disabled gives the same image); the frame being drawn was read from
+   `--dump-vram` (FRAME_1 FBP 0x46, FBW 10, PSMCT32, 640 x 224) with the CT32 swizzle.
+2. The draws covering the dotted box were listed from the op stream: the far-cliff strip, TEX0_1 TBP0 8128, TBW 4,
+   PSMT8, 256 x 128, CBP 15180 (CT32, CSM1, CLD 4), TEX1 MMAG / MMIN linear, TEST_1 0x70FF5 (ATE, ATST LESS, AREF 0xFF,
+   AFAIL KEEP, ZTST GREATER), MODULATE, vertex RGBA (23, 26, 39, 128) at every vertex, PATH1 (VU1). Setting ADC on just
+   that texture's 64 vertices removes the whole box (the sky shows instead).
+3. Local memory was ruled out: the frame streams the sky (512 x 256 CT32 at 6720) through the blocks of the terrain's
+   PSMT8 textures (6720-8768) and restores them with two CT32 uploads (record 2972 at the end of a frame, record 5 at
+   the start of the next); a capture cut after record 11 and replayed shows the panorama clean in local memory when it
+   is drawn (decoded with the backend's own P8 tables). The texture page cache held a HUD page at the capture start
+   (not stale), and the original rasteriser (`PS2X_GS_RASTER=0`) gives the same VRAM.
+4. The texture's CLUT: indices 0-2 alpha 0xFF (index 1 = the light green background, 2 = the dark green), the rest
+   0x80. An emulation of the draw in Python (the backend's barycentrics, bilinear filter) gives a clean island
+   silhouette with the background cut; the port's pixels that wrongly passed carry **alpha 253** in the frame buffer
+   (233 of them in the strip's top rows, against 128 for the clear colour) = 255 x 127 >> 7: the vertex alpha was 127.
+5. Cause in the code: `gs_cpu_backend.cpp` `DrawTriangle` and `er143_gs_raster.inl` compute
+   `clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2))` with `w2 = 1 - w0 - w1` in float; the same for R, G,
+   B and fog, and Z in double from the float weights.
+
+What the GS does (evidence, read from code, not assumed): PCSX2's software renderer (GitHub, master, read Sat 28 Nov
+2026 after checking robots.txt: `GSVertexSW.h`, `GSRasterizer.cpp` `DrawTriangle`, `GSSetupPrimCodeGenerator.all.cpp`,
+`GSDrawScanline.cpp` `CSetupPrim`) builds every gradient from vertex differences (`v1 - v0`, `v2 - v0`, `v2 - v1`), so
+three equal colours give a gradient of exactly 0 and the vertex value at every pixel; there is no special case. Its
+later fixed-point steps (scale constants and the final 8-bit conversion) were not read. Together with LuciDin's PCSX2
+and console observation (clean), the 127 is a port bug.
+
+### 33.2 Proofs (replays with the patched `er142_gs_replay`; check = `PS2X_GS_RASTER=check`, fast against original)
+
+| Captures | Old path (`PS2X_GS_EXACT_CONSTANT=0`) | New (default), `PS2X_GS_RASTER` = 1 / 0 / check |
+|---|---|---|
+| ER-142's 5 (`gs\gs_20261123_*`), ER-141's 2 (`gs\er141\`), ER-270 run 1's 3 | end VRAM = live in 9 of 10; capture 2 (a menu) already differed before this card (the pre-ER-270 tool too) and equals live with `PS2X_SPRITE_FLIP=0` (ER-200's fix, expected) | VRAM changes in all 10 (expected: they draw Gouraud triangles with constant values); the three rasteriser modes give the same hash; check 0 mismatches; latches 0 mismatches |
+| ER-200's 3 format-1 captures (`base_agetec`, `base_fmv`, `base_fromlogo`) | = live | unchanged (= live): logo and movie, no such triangles |
+| ER-200's `fix_agetec`, `fix_fmv` | format 2: the tool refuses them (known, ER-255) | not replayed |
+
+Presented-frame hashes do not change in any capture (each capture presents the frame drawn before it starts).
+Where the new output differs from the old (frame buffer, 640 x 224):
+
+| Capture | Pixels changed | Small changes (RGB delta 0-4, alpha +1 or +2) | Large changes |
+|---|---|---|---|
+| ER-270 run 1, capture 3 (the far cliff) | 93,953 | 90,184 | 3,769: RGB > 4 and alpha 253 -> 128, exactly the pixels that now fail the alpha test (the far-cliff background) |
+| ER-270 run 1, capture 1 | 87,184 | 85,297 | 1,887, the same kind |
+| ER-142 capture 4 (Waterfall Cavern) | 120,473 | all (RGB 0-3, alpha +1) | none |
+| ER-142 capture 0 (in-game menu over 3D) | 123,783 | all | none |
+
+The small changes are what 128 instead of 127 does to a MODULATE colour (texel x vertex >> 7) and to the written
+alpha; every large change is an alpha-test pass that became a fail. No other kind of difference occurs.
+
+Run 2's captures (made with the fix): end VRAM equal to live in all 3; capture `gs_20261128_145024_2` reports **1
+latch mismatch**, the same with every switch (`PS2X_GS_PRESENT` 0 / check, `PS2X_GS_RASTER=0`,
+`PS2X_GS_EXACT_CONSTANT=0`); the ER-145 presenter check reports 0. A latch reads the buffer drawn before the capture,
+which this fix does not draw, so it is not from this change; its cause is not traced (follow-up).
+
+### 33.3 Files
+
+- Recomp: `patches/er270_gs_exact_constant.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 24,
+  `tools/recomp/ER-270_gs_exact_constant.md`, this section.
+- Outside git: `C:\rs\recomp\work_er270\` (a / b trees, apply test, `before\` = the as-shipped exe and replay tool,
+  frame and texture decodes, the replay matrix), run script `C:\rs\recomp\scripts\er270_run.ps1`, logs
+  `C:\rs\recomp\er270_*`, shots `C:\rs\recomp\shots\er270_r*`, captures `E:\Claude\Project Ringsmith\captures\gs\er270\`
+  (6) and `...\vu1\er270\` (3).
+
+### 33.4 Not verified / Unconfirmed / left open
+
+- Values that differ between vertices are still interpolated in float and truncated; the GS's own fixed-point DDA may
+  differ from that by one at some pixels (PCSX2's scale constants and final conversion not read). A faithful DDA is a
+  possible follow-up; nothing visible is known from it.
+- No PCSX2 GS dump of the same frame was made (no PCSX2 launch); the "clean on PCSX2 / console" side is LuciDin's
+  observation.
+- The VU1 captures of run 1 were not needed (the vertices were right) and were not analysed.
+- Other scenes were not checked live with the fix (the replays cover cavern, menus, logo, movie, beach).
+- The 1 latch mismatch in run 2's third capture (above). `ps2x_tests` not run.
+- "Panorama", "island", "background" are **Unofficial** descriptions of what the texture shows.
