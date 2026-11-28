@@ -2749,7 +2749,7 @@ room): ER-258's shared helpers.
 
 ## 32. ER-272: where the frame goes after the VU1 recompiler (Sat 28 Nov 2026)
 
-Written by ER-272 (Opus 5.5, medium), Sat 28 Nov 2026, 04:33 to about 05:40 Eastern. Question: with the VU1
+Written by ER-272 (Opus 5.5, medium), Sat 28 Nov 2026, 04:33 to 05:23 Eastern. Question: with the VU1
 recompiler on by default (spike 31), what bounds the corridor (30 FPS), the beach (20 FPS) and the NEWGAME cutscene,
 and which speed lever comes next? **Short answer: the game thread is still the bound in every standing gameplay
 spot, and three quarters of it is the translated VU1 code (over half of that in the exact FMAC / flag helpers); the
