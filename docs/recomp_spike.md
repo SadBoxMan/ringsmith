@@ -2746,3 +2746,119 @@ room): ER-258's shared helpers.
 - Game-thread busy ms per frame was not measured (no temporary counters); FPS and VU1 ms come from the statistics.
 - The beach garbling's cause; the run 1 cutscene freeze (not chased, LuciDin relaunched).
 - Names `vu1gen`, `segment`, `stub`, `Book`, `put*` are **Unofficial**.
+
+## 32. ER-272: where the frame goes after the VU1 recompiler (Sat 28 Nov 2026)
+
+Written by ER-272 (Opus 5.5, medium), Sat 28 Nov 2026, 04:33 to about 05:40 Eastern. Question: with the VU1
+recompiler on by default (spike 31), what bounds the corridor (30 FPS), the beach (20 FPS) and the NEWGAME cutscene,
+and which speed lever comes next? **Short answer: the game thread is still the bound in every standing gameplay
+spot, and three quarters of it is the translated VU1 code (over half of that in the exact FMAC / flag helpers); the
+GS thread (93-98% rasteriser) is the second gate, and it is already the bound in the cutscene's heavier part and in
+one beach view. 60 FPS in the corridor needs both sides cut (game thread 25.4 -> 16.7 ms, GS thread 20.2 -> 16.7 ms).
+Next: ER-260 (VU1 fast paths), then a parallel GS (ER-252, or ER-144 if its design is near), with LTCG (ER-254) as
+the cheap step between.**
+
+### 32.1 Method
+
+- **Build.** The as-shipped default (`game_build` with the patch set of Recomp 9f75abf: VU1 recompiler on, GS thread
+  on, ER-143 rasteriser, ER-145 presenter), plus temporary counters (`C:\rs\recomp\work_er272\scripts\er272_stats.h`,
+  inserted and removed by `er272_diag.py`; outside git, removed before the final build: the four touched sources
+  match their pre-diag MD5s and the rebuilt exe holds no `ER272D` string).
+- **Counters** (ER-143's, re-made; once a second, `PS2X_ER272_STATS=1`): frames (DISPFB1 changes at VBlanks),
+  game-thread busy ms per frame = (wall - time in `EeScheduler::waitForEvent`) / frames, the StoreImage drain
+  (ER-141's readback sync point); new: the GS ring's space and lag waits, and VU1 host time per run split into the
+  translated part (`vu1rc::detail::beforeLoop`) and the interpreter loop after it (fallback or bail-out); ER-141's
+  own GS-thread busy counter (it counts the short spin before each sleep, so it overstates a little).
+- **Sampler** (ER-104's `er104_sampler`, 250 Hz, GameThread and GsThread, 5 s windows) in separate runs of the same
+  route, because a stack walk suspends the thread (FPS from sampled runs are not valid; shares are). Samples are put
+  in subsystems by `er272_split.py` (outside git, beside the counters): waits first, by any frame on the stack
+  (`waitForEvent`, the StoreImage drain, `Worker::waitConsumed`), then by the innermost frame that names a
+  subsystem; C runtime calls (`fabs`, `dsign`, `expf`, `memmove`) count for their nearest named caller.
+- **Combining** (`er272_table.py`): counter medians from the unsampled runs, split further by the sampled run's
+  shares in the same spot. The VU1 counter includes the XGKICK path (packet copy, GIF arbiter, GS frontend, ring
+  write: PATH1 runs inside the VU1 run), split off by the sampler's share. The rest of the game thread
+  (busy - VU1 - waits) is split by the sampler's shares of VIF1 / DMA, EE (recompiled code, EE memory access,
+  scheduler, HLE), IOP and other. The GS thread's busy ms is split by its non-sleep sample shares.
+- **Runs** (Sat 28 Nov 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`;
+  LuciDin's yes for each; LuciDin drove; run tables per handoff item 7):
+
+| Run | Start | Kind | Route | Result |
+|---|---|---|---|---|
+| 1 | 04:55 | counters | CONTINUE, save room, cave corridor, beach (standing 30 s each) | 175 one-second lines; closed by LuciDin at about 180 s |
+| 2 | about 04:58 | counters + sampler | the same route | 68,079 samples over 145 s (save room windows 4-8, corridor 10-16, beach 19-27) |
+| 3 | 05:03 | counters | NEWGAME, opening story, in-game cutscene (all parts, no input) | 420 s, killed by PID; LuciDin: the last 20 FPS stretch is still the cutscene |
+| 4 | 05:11 | counters + sampler | the same | 67,096 samples (first part windows 31-36, heavier 38-54, later 61-69) |
+
+### 32.2 The split per frame (ms per game frame, medians; FPS from the unsampled runs)
+
+| Spot | FPS | Game thread busy | VU1 compute (translated) | VU1 XGKICK / GIF / ring write | VU1 interpreter fallback | VIF1 / DMA | EE (code, memory, scheduler, HLE) | IOP | Wait: StoreImage drain | Wait: ring full / lag | Other | GS thread busy | GS rasteriser | GS uploads / CLUT / cache | GS presenter latch | GS other |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Save room, standing | 59.9 | **12.9** | 7.0 | 0.7 | 0.01 | 0.7 | 1.1 | 0.8 | 2.5 | 0.0 | 0.1 | **12.4** | 12.2 | 0.0 | 0.1 | 0.1 |
+| Cave corridor, standing | 30.0 | **25.4** | 17.4 | 1.9 | 0.02 | 1.4 | 2.0 | 0.8 | 1.8 | 0.0 | 0.2 | **20.2** | 19.6 | 0.1 | 0.3 | 0.2 |
+| Beach, standing (run 1's first view) | 20.0 | **36.5** | 27.1 | 3.4 | 0.02 | 2.1 | 1.7 | 0.3 | 1.6 | 0.0 | 0.3 | **24.1** | 22.6 | 0.2 | 0.6 | 0.6 |
+| Beach, a later view (run 1, t = 159-169 s) | 19.2 | **43.4** | 23.9 | 3.0 | 0.01 | 2.0 | 1.6 | 0.3 | 12.3 | 0.0 | 0.3 | **36.6** | 34.4 | 0.4 | 0.9 | 1.0 |
+| NEWGAME cutscene, first part | 19.0 | **46.5** | 29.4 | 4.6 | 0.02 | 2.6 | 3.8 | 1.1 | 4.3 | 0.0 | 0.6 | **35.2** | 31.9 | 0.2 | 0.3 | 2.8 |
+| NEWGAME cutscene, heavier part | 16.0 | **53.6** | 24.1 | 3.2 | 0.01 | 2.3 | 5.5 | 1.7 | 16.0 | 0.0 | 0.6 | **52.1** | 49.3 | 0.2 | 0.3 | 2.3 |
+| NEWGAME cutscene, later part | 20.0 | **37.9** | 24.2 | 3.1 | 0.01 | 2.3 | 4.8 | 1.3 | 1.6 | 0.0 | 0.5 | **30.9** | 28.8 | 0.3 | 0.2 | 1.5 |
+
+(The opening story runs at 60 FPS with no VU1 work and about 4 ms of GS thread per frame.)
+
+Reading it:
+
+- **The game paces itself to VBlank** (60 / 30 / 20 FPS steps), so a frame costs about max(game thread, GS thread)
+  rounded up to the next 16.7 ms step. Where the GS thread is the larger side (the cutscene's heavier part, the
+  later beach view), the game thread shows it as a long **StoreImage drain** (12-16 ms): it waits at the
+  once-per-frame readback for the GS thread to catch up. Ring-full and lag waits were 0 everywhere.
+- **VU1 is 73-82% of the game thread's work** where the game thread is the bound. The interpreter fallback is
+  negligible (0.01-0.02 ms: 0x1000 / 0x2000 are translated, as ER-259 found).
+- **Inside the translated VU1 code** (sampler, gameplay): about 37-43% the generated body, 41-46% the exact
+  arithmetic helpers (`vu1x::fmac<N,M>`, `normalizeOperand`, `ftoi`, with calls into the C runtime's `fabs` and
+  `dsign` that are not inlined: about 4% of the game thread in the corridor), 12.5-14% flags and status
+  (`fmacMacStatus`, `statusAfterFmac`). These two helper groups are what ER-260's fast flag paths and SIMD lanes
+  target.
+- **The GS thread is the rasteriser** (93-98% of its work): `Er143DrawTriangle<19>` alone is 19% of the GS thread's
+  samples in gameplay and 41% in the cutscene, then `Er143DrawTriangle<0>`, `combineTexture`,
+  `Er143DrawSprite<255>`; `expf` is called inside the triangle path (0.7-1.3%). Uploads, CLUT, the texture page
+  cache and the presenter latch together are under 1.5 ms per frame.
+- **EE side** (recompiled code, memory access, scheduler, HLE) is 1.1-5.5 ms; no single function is large: the
+  largest in gameplay is `func_001082A0` (1.7% of game-thread samples); in the cutscene `func_00104D48` (3.0%),
+  `func_00104478` (1.4%), `func_001082A0` (1.3%), `func_0010B188` (1.1%) (address names; roles not read). IOP is
+  0.3-1.7 ms, VIF1 0.7-2.6 ms.
+
+### 32.3 The next levers, ranked (estimates are Unconfirmed until measured)
+
+What each spot needs for its next VBlank step: the corridor at 60 FPS needs the game thread -8.7 ms **and** the GS
+thread -3.5 ms; the beach at 30 FPS needs the game thread -3.2 ms (first view) and the GS thread -3.3 ms (later
+view), and 60 FPS about -20 ms on both; the cutscene's heavier part at 20 FPS needs the GS thread under 50 ms, and at
+30 FPS both threads under 33 ms (the game thread's own work there, without the drain, is about 37 ms).
+
+| Rank | Lever | Side | What it attacks (ms per frame: corridor / beach / cutscene heavier) | Estimate (Unconfirmed) | Effect on the steps |
+|---|---|---|---|---|---|
+| 1 | **ER-260: VU1 fast flag paths + SIMD lanes**, exact, proven by check mode and the replays | game thread | VU1 compute 17.4 / 27.1 / 24.1; the helpers (arithmetic 41-46%, flags 13%) are its target | helpers 2-3x faster -> VU1 compute 1.5-2x faster: -6 to -9 / -9 to -14 / -8 to -12 ms | the beach's first view to 30 FPS; the corridor's game thread to about 16-19 ms (60 then also needs the GS side); the cutscene's later part to 30 if the GS side fits |
+| 2 | **Parallel GS**: ER-252 (band-parallel CPU rasteriser, exact) or ER-144 (exact compute-shader GS, decided 25 Nov) | GS thread | rasteriser 19.6 / 22.6-34.4 / 49.3 | ER-252 with 4 bands: 2-3x on the rasteriser (barriers lower it; ER-252 counts them first): -10 to -13 / -11 to -23 / -25 to -33 ms. ER-144: the rasteriser leaves the CPU (the largest gain; very large work; design not started) | the cutscene's heavier part and the later beach view stop being GS-bound; with rank 1 the corridor comes to the 60 FPS budget on both sides (about 16-19 and 7-10 ms: still marginal on the game thread) |
+| 3 | **LTCG for the runtime** (ER-254; LuciDin's ruling) | both | cross-file inlining of the helpers (the `fabs` / `dsign` calls, `normalizeOperand`) | 5-12% of the game thread (ER-257: the VU1 interpreter replay 10-12% faster); unknown on the generated code and on the GS thread (ER-145: the logo replay 12% slower) | about -1.5 to -3 ms in the corridor; may tip the beach's first view to 30 FPS alone |
+| 4 | **XGKICK / ring write path** (new): the PATH1 packet copy, the GIF arbiter's packet vectors (heap allocations and frees seen under `GifArbiter::drain` and the VU1 path) and the ring write | game thread | 1.9 / 3.4 / 3.2 (4.6 in the cutscene's first part) | -1 to -2 ms (fewer copies and allocations; the same bytes in the same order) | small; helps the corridor reach 16.7 ms together with rank 1 |
+| 5 | EE-side hot spots (`func_00104D48`, `func_001082A0`, `func_00104478`, `func_0010B188`) and the IOP | game thread | EE 2.0 / 1.7 / 5.5, IOP 0.8 / 0.3 / 1.7 | under 1-2 ms each; no single function is worth a card now | none alone |
+| - | The StoreImage drain | - | 1.6-2.5 ms in steady scenes, 12-16 ms when GS-bound | a real sync point (the game reads 128 bytes back each frame): it shrinks with rank 2, not on its own | - |
+
+Order: rank 1 first (it is the bound in four of the seven spots, and the corridor's larger gap); the ER-144 design
+can run beside it (a design holds no build slot), and its timeline decides ER-252 against ER-144 for rank 2 (ER-252
+is smaller and could land first, but ER-144 makes it moot); rank 3 is a cheap ruling plus a replay check and can go
+between them; rank 4 is a small card after rank 1 (the copy and the compute share the same run).
+
+### 32.4 Files
+
+- Outside git (temporary or game-derived): `C:\rs\recomp\work_er272\` (`scripts\er272_stats.h`, `er272_diag.py`,
+  `er272_run.ps1`, `er272_parse.py`, `er272_split.py`, `er272_table.py`; `logs\r1_*` to `r4_*` with the sample
+  files, the per-second tables `r1_table.txt` / `r3_table.txt` and `split_table.md`; `shots\`).
+- `game_build` is as shipped (counters removed, rebuilt; no `ER272D` string in the exe).
+
+### 32.5 Not verified / Unconfirmed
+
+- Every lever estimate in 32.3 is **Unconfirmed** (no lever was tried); ER-252's barrier rate is not measured.
+- Spot boundaries in the sampled runs were read from the FPS timeline (5 s windows), not marked live; the beach's
+  later view (run 1, t = 159-169 s) has no sampled counterpart of its own (its split uses run 2's beach windows).
+- The GS-thread busy counter includes its short spin before each sleep (overstates a little, ER-141).
+- Combat, menus, the world map and other areas were not profiled; the presenter (main thread) was not sampled.
+- The final as-shipped build was rebuilt but not run live (its sources match the pre-diag checksums).
+- Function names in 32.2 are address names; their roles were not read.
