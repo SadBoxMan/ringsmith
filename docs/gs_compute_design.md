@@ -2,8 +2,9 @@
 
 Written by ER-144 (Opus 5.5, xhigh), Sat 28 Nov 2026, from 14:42 Eastern. **Design only: nothing is built, no runtime
 file changed, no game or PCSX2 run.** The build cards that follow are in section 10. Code citations are to
-`C:\rs\recomp\game_build\ps2xRuntime` as read on Sat 28 Nov 2026 (PS2Recomp plus the 23 local patches of Recomp
-`bbdd70a`, plus ER-270's uncommitted edits that were in the tree while this card read it, section 1.4). The numbers
+`C:\rs\recomp\game_build\ps2xRuntime` as read on Sat 28 Nov 2026: PS2Recomp plus the local patches, including
+ER-270's patch 24, which was in the tree while this card read it and was committed during the card (Recomp
+`275483f`, section 1.4). The numbers
 about what the game draws come from a read-only census of the 13 readable GS captures on
 `E:\Claude\Project Ringsmith\captures\gs` (scripts and outputs in `C:\rs\recomp\work_er144`, outside git, section 12).
 The GPU facts come from `vulkaninfo` on this machine. Labels this document invents (SF / HF path, pass, page tracker,
@@ -103,13 +104,14 @@ er143_gs_raster.inl:837).
 
 ### 1.4 The reference is still moving
 
-While this card read the tree, `game_build` held ER-270's uncommitted change: `er270ExactConstantEnabled()`
-(`PS2X_GS_EXACT_CONSTANT`), which uses a vertex value as it is when all three vertices agree (r, g, b, a, fog, z),
-in both triangle paths (gs_cpu_backend.cpp:1469-1479, er143_gs_raster.inl:601-611). ER-219 / ER-220 may change
-sprites and the presenter later. **Lockstep rule (proposed):** every card that changes what Software computes
-changes the shared kernel in the same card, or Hardware refuses to start for that setting. Each mode carries a
-raster-semantics version constant, and a mismatch logs a line and falls back to Software. ER-141's check mode
-catches a missed change on the first frame that differs.
+While this card worked, ER-270 changed the reference: twenty-fourth local patch `er270_gs_exact_constant.patch`
+(Recomp `275483f`, spike 33; default on, `PS2X_GS_EXACT_CONSTANT=0` = the original). `er270ExactConstantEnabled()`
+uses a vertex value as it is when all three vertices agree (r, g, b, a, fog, z), in both triangle paths
+(gs_cpu_backend.cpp:1469-1479, er143_gs_raster.inl:601-611). Hardware implements both settings. ER-219 / ER-220
+may change sprites and the presenter later. **Lockstep rule (proposed):** every card that changes what Software
+computes changes the shared kernel in the same card, or Hardware refuses to start for that setting. Each mode
+carries a raster-semantics version constant, and a mismatch logs a line and falls back to Software. ER-141's check
+mode catches a missed change on the first frame that differs.
 
 ## 2. Graphics API and host (item 1)
 
@@ -385,7 +387,7 @@ HF arithmetic.
 | 6 | Pixel centre px = x + 0.5, py = y + 0.5; row factors e0y(py - fy2), e1y(py - fy2) (:613-618) | same, per pixel and row | yes |
 | 7 | Weights w0 = ((e0x dx + row0) winding) invAbsDenom, w1 the same, w2 = 1 - w0 - w1 (:620-627) | same operations, same order | yes |
 | 8 | Coverage: skip if w0 or w1 or w2 < -1e-4 (:629; a top-left rule does not exist here) | same compare | yes |
-| 9 | ER-270 exact constant (in progress): equal vertex values used as they are (:601-611) | same flags, computed on the host | when ER-270 lands |
+| 9 | ER-270 exact constant (patch 24, default on): equal vertex values used as they are (:601-611) | same flags, computed on the host; both settings of the switch | yes (default) |
 | 10 | z = v0.z w0 + v1.z w1 + v2.z w2 in double (float weights widened), written as (u32)(z + 0.5) (:632, :687) | binary64 operations, explicit conversion (section 4.4) | yes |
 | 11 | IIP colour: (int)(r0 w0 + r1 w1 + r2 w2) then clampU8; flat: vertex 2's colour (:635-648) | same | yes |
 | 12 | Fog: (int)(f0 w0 + ...) clampU8 (:686) | same | yes |
@@ -686,7 +688,7 @@ core of section 4.
 
 ## 10. Build plan (item 9)
 
-All cards are Opus, high (Ultracode off), one recomp card at a time, after ER-270 and ER-260 release the build slot.
+All cards are Opus, high (Ultracode off), one recomp card at a time, after ER-260 releases the build slot.
 Every card adds or revises a local patch with `patches/README.md`, writes a `docs/recomp_spike.md` section, and
 keeps `PS2X_GS_RENDERER=software` as the default with the Software code untouched. Card letters are this document's
 labels: the dispatcher assigns ER numbers.
@@ -713,8 +715,8 @@ build cards themselves stay serial (one recomp card at a time).
    promotions such as `v0.r * w0` and `v0.u * w0`). A single wrong operation order makes rare one-bit
    differences. Mitigation: SF by construction, the shared kernel proven on the CPU first, the disassembly
    inventory, fuzzing with both rounding modes, the replay matrix, check mode.
-2. **The reference keeps changing** (ER-270 now; ER-219 / ER-220 later). Mitigation: the lockstep rule and version
-   stamp (1.4); check mode catches anything missed.
+2. **The reference keeps changing** (ER-270's patch 24 during this card; ER-219 / ER-220 later). Mitigation: the
+   lockstep rule and version stamp (1.4); check mode catches anything missed.
 3. **A missed page dependency** (aliasing through FBW or the 4 MiB wrap, CT24 with T8H / T4HL / T4HH sharing
    words, copies). Mitigation: conservative page sets, the ordered path, check mode per pass.
 4. **Texture page cache state** (4.5). Mitigation: the exact model, the instrumented count, the CPU1 state compared
