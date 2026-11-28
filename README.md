@@ -48,6 +48,7 @@ Details and every measurement: `docs/recomp_spike.md`.
 | `docs/recomp_spike.md` | the port's main record: the spike, every boot fix, runs, what is not verified |
 | `docs/recomp_opcodes.md` | the EE opcode audit (ER-020) |
 | `docs/vu1_recomp_design.md` | the design for recompiling the game's VU1 microprograms (ER-139) |
+| `docs/gs_compute_design.md` | the design for the Hardware rendering mode: an exact compute-shader GS renderer (ER-144) |
 | `docs/controls.md` | controllers: the game's pad code, the pad mapping and options (ER-178) |
 | `LICENSE` | GPL-3.0 |
 
