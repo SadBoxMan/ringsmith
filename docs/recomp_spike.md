@@ -3076,3 +3076,210 @@ GS thread (22.4 ms) both fit the 33.3 ms step, so it runs at 30. Next for 60 eve
   menu); other areas, the world map and menus were not run with the fast paths.
 - The Agetec-logo stop in run 2 (before any VU1 run, so not from this patch) was not investigated.
 - The 40 FPS reading (above). Names `vu1f`, `runT`, `kFast`, "fast-path site" are **Unofficial**.
+
+## 35. ER-276: the exact GS kernel on the CPU, proven equal to Software (ER-144's build card a) (Sat 28 - Sun 29 Nov 2026)
+
+Written by ER-276 (Opus 5.5, high), Sat 28 Nov 2026 19:27 - 20:35 and Sun 29 Nov 2026 from 17:23 Eastern (the session
+sat idle in between). Question (design `docs/gs_compute_design.md` 6.1 steps 1-2 and open question Q2): the
+groundwork of the exact compute-shader GS renderer on the CPU, before any GPU code: what MSVC really compiles in
+Software's draw paths, a soft-float library equal to the host SSE in every MXCSR mode, the shared kernel and a
+diagnostic backend equal to Software over every capture and a fuzzer, the real stale page-cache reads and pass breaks,
+and captures of the scenes the census lacked. **Short answer: all done, 0 differences anywhere.** The twenty-sixth
+local patch `er276_gs_kernel.patch` (diagnostic, off by default, `PS2X_GS_KERNEL=1` / `count`) adds
+`src/lib/gs/gpu/gs_softfloat.h`, `gs_exact_kernel.h` and the diagnostic backend; Software is unchanged and stays the
+default. Soft float: 355,187,236,352 cases against the CPU, 0 differences. Kernel: the replay matrix over all 29
+readable captures (754 replays) gives Software's end VRAM and presented frames in every setting, ER-141's check mode
+0 mismatches; the fuzzer 0 differences in 9,575,025 random primitives, 851,314 CLUT loads and 213,661 TEXFLUSHes. **Q2 answered: real stale reads exist, 64 of them, in one sprite of the new
+title-screen capture, and all 64 are the reads before that sprite's first miss (the design's "stale lead"); 0 in the
+other 28 captures, 0 stale CLUT reads, 0 ordered-path triggers.** Change: `tools/recomp/ER-276_gs_kernel.md`.
+
+### 35.1 What MSVC compiles (the disassembly inventory)
+
+A fan-out helper disassembled the as-shipped `gs_cpu_backend.cpp.obj` (MSVC 14.41, `/O2 /Ob2`, `/fp:precise`, SSE2)
+and `er142_gs_replay.exe`; the whole inventory is `tools/recomp/ER-276_float_inventory.md` (raw listings in
+`C:\rs\recomp\work_er276\inv\`). It settles design 4.4's Unconfirmed rows and Q3:
+
+| Question | Answer (from the instructions) |
+|---|---|
+| FMA, x87, `rcpss`, `roundss` in the object | none |
+| `(int)float`, `(uint16_t)float` | `cvttss2si r32` (307 + 50 sites); the uint16 cast keeps the low 16 bits, so NaN or >= 2^31 gives 0 |
+| `(u32)double` (z) | one `cvttsd2si r64`, low 32 bits: negative values wrap (-1.0 gives 0xFFFFFFFF), NaN / beyond +-2^63 give 0 |
+| Divisions | every source division is a real `divss`, except `/ 16.0f`, which becomes `* 0.0625f` (exact) |
+| Order of sums | z, colours and fog as `(v1 x w1 + v0 x w0) + v2 x w2`; u, v, s, t, q in source order; `w2 = (1 - w0) - w1`. Operands are swapped in places (bit-exact except NaN payloads), never regrouped |
+| `std::min({...})` / `std::max({...})` | calls to the STL's `__std_min_f` / `__std_max_f`: scalar `minss elem, cur` / `maxss elem, cur` chains (a NaN in the first element propagates, in the others is ignored) |
+| `std::floor` / `std::ceil` | calls to the CRT's `floorf` / `ceilf`; ucrtbase 10.0.26100.7623 runs `roundss` (imm 9 / 0xA) on this CPU |
+| Compares | `comiss` everywhere (NaN never takes the "less" branch: a NaN weight is not skipped); `spriteW < 1.0f` is `maxss 1.0, w` |
+| ER-272's `expf` | none is called: the exe imports only `floorf`, `ceilf`, `lroundf`; their SSE4.1 bodies in ucrtbase follow the export `expf` with no export between, so a profiler naming code by the nearest export says `expf` (reading, Unconfirmed: ER-272's profile itself not reread). It is the per-pixel `floorf` of the bilinear sample |
+| One constant fold | Er143DrawSprite's STQ sample folds `1 / fabsQ(1.0f)` and multiplies `texW x s`; the original DrawSprite computes `(1.0f x s) x texW` at run time. Equal except under FTZ with a denormal s (never in the game: FTZ = 0 in every capture); the kernel follows whichever path Software takes for that primitive |
+
+### 35.2 Soft float (`gs_softfloat.h`) against the CPU
+
+`tools/recomp/er276_softfloat_tests.cpp`: each soft-float operation against the host's own SSE instruction through
+intrinsics (and the CRT's floorf / ceilf), in all 16 MXCSR modes (RC x FTZ x DAZ, exception masks set):
+
+| Test | Cases per mode | Result |
+|---|---|---|
+| add32, sub32, mul32, div32, minss, maxss, comigt, comige: all pairs of a 4,096-value edge domain (every sign, 32 exponents incl. 0 / 1 / 254 / 255, 64 mantissas incl. 0 / 1 / all-ones / halfway patterns: denormals, Inf, quiet and signalling NaNs) + 50 M random pairs (uniform bits; close exponents; the denormal area; short mantissas; near-cancellation; tiny x huge) | 66.8 M each | 0 differences |
+| add64, sub64, mul64, ucomisd equality: all pairs of a 3,168-value edge domain + 30 M random pairs (incl. doubles made from floats, as `z x (double)w`) | 40.0 M each | 0 differences |
+| cvttss2si, cvtsi2ss, cvtss2sd, floorf, ceilf: **every binary32 bit pattern / every int32** | 2^32 each | 0 differences |
+| cvttsd2si r64: edge domain + 30 M random (incl. `z + 0.5` shapes) | 30 M | 0 differences |
+| **Total** | **355,187,236,352** | **0 differences** |
+
+Rules confirmed by these tests: DAZ applies to every operand (compares and min / max included, which return the
+zeroed operand); FTZ flushes every result that is tiny after rounding, exact ones included; NaN: the first operand's
+NaN quieted, else the second's; invalid operations give 0xFFC00000.
+
+### 35.3 The shared kernel and the diagnostic backend
+
+`gs_exact_kernel.h` writes Software's draw paths once in a C++ / GLSL common subset (integer types and functional
+casts, no pointers, references only as `inout`, memory through hooks), every float and double operation through soft
+float in the compiled order of 35.1: triangles / strips / fans with ER-270's exact constants (both settings), sprites
+with ER-200's flip (both settings), lines, points, every frame / Z / texture psm (the original paths' generic ones
+too), CLUT lookup and loads with the CLD decision, nearest and bilinear sampling (ER-104's rounding), every wrap
+mode, texture functions, fog, tests, blending, FBA, FBMSK, 16-bit packing, addressing with the RMW rules. The
+diagnostic backend (`gpu/er276_kernel_backend.inl`) runs it inside `GSCpuBackend` on that backend's own memory, CLUT
+and texture page cache, so every existing proof tool compares it with Software unchanged. `PS2X_GS_KERNEL=1
+PS2X_GS_THREAD=check` makes ER-141's check mode compare the kernel against a Software shadow at every presented frame
+and readback (the frontend now sets the shadow to Software explicitly).
+
+**Replay matrix** (`er142_gs_replay`, `C:\rs\recomp\work_er276\scripts\matrix.sh`): 29 readable captures (ER-142's
+5, ER-141's 2, ER-200's 3 format-1, ER-270's 6, ER-276's 13; ER-200's two format-2 ones stay unreadable, ER-255), each
+with Software and with the kernel, `PS2X_GS_THREAD` 0 / 1 / check x `PS2X_SPRITE_FLIP` 1 / 0 x
+`PS2X_GS_EXACT_CONSTANT` 1 / 0, plus `PS2X_GS_RASTER=0` (the original rasteriser): 754 replays.
+
+| Result | Count |
+|---|---|
+| Software / kernel pairs with the same end-VRAM SHA-256 and presented-frames digest | **377 of 377** |
+| Check-mode replays (kernel against the Software shadow) with a mismatch | **0 of 232** (every presented frame, VRAM + state compare and returned value) |
+| Settings where thread modes 0 / 1 / check disagree | 0 |
+| Latch mismatches against the live run | the same on both sides: ER-274's known latch in `gs_20261128_145024_2` (every setting), and new capture `gs_20261129_173512_0` with patch 24 switched off (it was captured with patch 24 on) |
+
+Final binary (after the GLSL-keyword renames and the stale-read detail): the 29 captures with the kernel, GS thread 1 and check: 58 of 58 equal to Software, check mode 0 mismatches. **Software unchanged**: the replay tool built before ER-276 (`work_er276\inv\er142_gs_replay.exe`) and the patched build with `PS2X_GS_KERNEL` unset give the same end VRAM and presented frames on all 29 captures.
+
+**Fuzzer** (`er276_gs_fuzz`, `scripts/fuzz_campaign.sh`): Software and the kernel on two copies of the same random
+4 MiB, the same random primitives (all types; frame CT32 / CT24 / CT16 / CT16S and the original path's Z32 / Z16 /
+T8 / T4HL / invalid; Z formats incl. an invalid one; every texture psm incl. Z and invalid; random TEST / ALPHA /
+FBA / PABE / FBMSK / fog / TEXA / CLAMP incl. region modes; random q / s / t incl. any bit pattern, z incl. negative,
+huge and NaN; equal colours and z for ER-270's path), CLUT loads with every CLD and TEXFLUSHes, each primitive under
+a random MXCSR (half the game's five values, half any of the 16 modes); local memory and the state blob compared
+after every call.
+
+| Campaign | Runs | Steps each | Primitives | CLUT loads | TEXFLUSH | Differences |
+|---|---|---|---|---|---|---|
+| `PS2X_GS_EXACT_CONSTANT` 1 / 0 x `PS2X_SPRITE_FLIP` 1 / 0 x ER-143 on / off, seeds 11 / 12, all MXCSR modes | 16 | 500,000 | 7,199,408 | 640,264 | 160,328 | 0 |
+| large primitives (`--big`: scissor up to 400 x 300), seeds 21-24 | 4 | 40,000 | 143,817 | 12,872 | 3,311 | 0 |
+| the game's MXCSR values only (`--mx game`), seeds 31 / 32 | 2 | 300,000 | 540,071 | 48,028 | 11,901 | 0 |
+| **first campaign total** | **22** | | **7,883,296** | **701,164** | **175,540** | **0** |
+| final binary (after the renames): the same combinations with seed 41 x 200,000, `--big` 51 / 52, `--mx game` 61 | 11 | | 1,691,729 | 150,150 | 38,121 | 0 |
+
+
+Negative control: a one-operation change planted in the kernel (`>=` to `>` in the bilinear rounding) was caught by
+the fuzzer at step 26 (25 bytes, 0x98 against 0x96); reverted.
+
+Cost on the CPU (single thread, replay draw time without latches, noisy: fuzzers ran alongside): corridor 20 -> 405
+ms, beach 29 -> 694 ms, NEWGAME cutscene 37 -> 718 ms, FromSoftware logo 219 -> 1,200 ms: the integer soft-float path
+is 5-24x Software's float code per pixel on one core (input to ER-144c's GPU estimate; design 4.2 assumed 4-5
+thousand integer instructions per pixel).
+
+### 35.4 Stale page-cache reads, passes and the ordered path (Q2, exact counts)
+
+`PS2X_GS_KERNEL=count`, GS thread off, default settings, one replay per capture (`scripts/count_all.sh`,
+`C:\rs\recomp\work_er276\counts.txt`). Pages are the exact 8 KiB pages every texel / CLUT / frame / Z access touches
+(not the census's estimates); transfers use the pages of their TRXREG rectangle; a pass follows design 5.1's rules.
+
+| Capture | Scene | Primitives (touching memory) | Texel reads | Stale reads | CLUT loads / stale entry reads | Ordered-path triggers | Passes SF / HF | Breaks: target / transfer / sync (SF) |
+|---|---|---|---|---|---|---|---|---|
+| `gs_20261124_162033_0` | ER-141 0, corridor | 9,675 (2,161) | 1,157,869 | 0 | 157 / 0 | 0 | 8 / 8 | 2 / 0 / 6 |
+| `gs_20261124_162129_1` | ER-141 1, beach | 23,130 (7,221) | 1,619,445 | 0 | 64 / 0 | 0 | 8 / 11 | 1 / 2 / 5 |
+| `base_agetec` | ER-200 Agetec movie | 40 (40) | 22,937,600 | 0 | 0 / 0 | 0 | 34 / 34 | 0 / 0 / 34 |
+| `base_fmv` | ER-200 FMV | 40 (40) | 22,937,600 | 0 | 0 / 0 | 0 | 40 / 40 | 0 / 0 / 40 |
+| `base_fromlogo` | ER-200 FromSoftware logo | 400 (360) | 5,734,400 | 0 | 0 / 0 | 0 | 317 / 317 | 0 / 265 / 52 |
+| `gs_20261128_142734_0` | ER-270 1, beach | 14,639 (6,592) | 1,947,677 | 0 | 64 / 0 | 0 | 8 / 11 | 1 / 2 / 5 |
+| `gs_20261128_142743_1` | ER-270 1, beach | 22,254 (5,687) | 1,919,245 | 0 | 64 / 0 | 0 | 7 / 10 | 1 / 1 / 5 |
+| `gs_20261128_142806_2` | ER-270 1, beach (far cliff) | 6,873 (2,697) | 2,255,577 | 0 | 47 / 0 | 0 | 6 / 8 | 0 / 1 / 5 |
+| `gs_20261128_145011_0` | ER-270 2, beach | 11,187 (5,738) | 2,299,257 | 0 | 47 / 0 | 0 | 5 / 7 | 1 / 2 / 2 |
+| `gs_20261128_145019_1` | ER-270 2, beach | 16,874 (5,705) | 1,929,481 | 0 | 64 / 0 | 0 | 7 / 10 | 1 / 1 / 5 |
+| `gs_20261128_145024_2` | ER-270 2, beach | 14,548 (26) | 595,761 | 0 | 64 / 0 | 0 | 4 / 4 | 1 / 0 / 3 |
+| `gs_20261128_203143_0` | ER-276, title | 12 (11) | 176,128 | 64 | 4 / 0 | 0 | 11 / 11 | 2 / 8 / 1 |
+| `gs_20261128_203155_1` | ER-276, story text | 1 (1) | 573,440 | 0 | 0 / 0 | 0 | 1 / 1 | 0 / 0 / 1 |
+| `gs_20261128_203231_2` | ER-276, story picture to cutscene | 31,126 (18,107) | 2,237,832 | 0 | 97 / 0 | 0 | 7 / 9 | 3 / 1 / 3 |
+| `gs_20261128_203243_3` | ER-276, cutscene (ship) | 33,297 (19,036) | 2,229,872 | 0 | 97 / 0 | 0 | 7 / 9 | 3 / 1 / 3 |
+| `gs_20261129_173200_0` | ER-276, story picture (boat) | 1 (1) | 573,440 | 0 | 0 / 0 | 0 | 1 / 1 | 0 / 0 / 1 |
+| `gs_20261129_173315_1` | ER-276, cutscene (Cain in the boat) | 25,544 (10,650) | 4,398,028 | 0 | 89 / 0 | 0 | 5 / 8 | 0 / 2 / 3 |
+| `gs_20261129_173512_0` | ER-276, cutscene start | 30,348 (18,117) | 2,237,904 | 0 | 97 / 0 | 0 | 6 / 9 | 0 / 2 / 4 |
+| `gs_20261129_173522_1` | ER-276, cutscene (ship) | 33,305 (19,187) | 2,230,168 | 0 | 97 / 0 | 0 | 6 / 8 | 0 / 1 / 5 |
+| `gs_20261129_173536_2` | ER-276, cutscene (boat) | 23,219 (4,246) | 4,167,069 | 0 | 73 / 0 | 0 | 5 / 6 | 0 / 1 / 4 |
+| `gs_20261129_173731_0` | ER-276, memory-card load | 58 (58) | 645,632 | 0 | 112 / 0 | 0 | 41 / 41 | 0 / 40 / 1 |
+| `gs_20261129_173742_1` | ER-276, save room | 1,648 (482) | 867,401 | 0 | 58 / 0 | 0 | 3 / 4 | 1 / 0 / 2 |
+| `gs_20261129_173806_2` | ER-276, beach | 15,357 (6,891) | 1,904,185 | 0 | 64 / 0 | 0 | 5 / 8 | 1 / 2 / 2 |
+| `gs_20261129_173814_3` | ER-276, pause Options | 199 (199) | 802,512 | 0 | 394 / 0 | 0 | 163 / 163 | 0 / 162 / 1 |
+| `gs_20261123_171518_0` | ER-142 0, in-game menu | 1,728 (608) | 986,331 | 0 | 58 / 0 | 0 | 6 / 7 | 1 / 0 / 5 |
+| `gs_20261123_171536_1` | ER-142 1, in-game menu | 4,220 (2,118) | 1,379,667 | 0 | 59 / 0 | 0 | 9 / 9 | 3 / 0 / 6 |
+| `gs_20261123_171551_2` | ER-142 2, menu | 238 (238) | 825,496 | 0 | 464 / 0 | 0 | 124 / 124 | 0 / 121 / 3 |
+| `gs_20261123_171601_3` | ER-142 3, in-game menu | 3,462 (1,842) | 1,260,403 | 0 | 59 / 0 | 0 | 4 / 4 | 0 / 0 / 4 |
+| `gs_20261123_171619_4` | ER-142 4, corridor | 10,119 (2,294) | 1,218,355 | 0 | 179 / 0 | 0 | 19 / 19 | 0 / 10 / 9 |
+| **All 29** | | 333,542 | 94,047,775 | **64** | 2,572 / **0** | **0** | | RAW 0, WAR 0, CLUT 0 everywhere |
+
+- **Stale reads: 64, all in the title screen** (`er276/gs_20261128_203143_0`, draw 3: a CT32 sprite at TBP 6720,
+  TBW 16, nearest): the cache holds page 210 when it starts, its first miss is read 64, and the stale reads are
+  reads 0-63, the 64 texels of its first row on page 210. **No stale read follows a first miss in any capture**, which
+  is exactly design 4.5's model; 0 stale CLUT entry reads in 2,572 CLUT loads. So the stale lead is needed (the title
+  pays for it), not only a safeguard.
+- **Ordered-path triggers: 0** (no feedback, frame / Z alias, x >= FBW x 64, 4 MiB wrap, line, point or odd format).
+- **Passes** match the census where it had the scene (menu 2: 124; corridor 19 against the census's 20; beach 4-8) and are
+  lower in the logo (317 vs 357; the census's page sets were conservative). Under HF rules the rounding-mode changes
+  add 0-3 passes per gameplay frame. Breaks are by target change, transfers and syncs only: **RAW, WAR and CLUT
+  breaks are 0 everywhere.**
+
+### 35.5 New captures (LuciDin drove; run tables per handoff item 7)
+
+Runs Sat 28 Nov 2026 20:27 (1, invalid: the table never reached LuciDin, my error) and 20:30 (1b); Sun 29 Nov 2026
+17:23 (1c), 17:30 (1d), 17:34 (1e), 17:36 (2); console hidden, muted, window on the secondary monitor, pad on,
+card 2 = `p.ps2`, `C:\rs\recomp\scripts\er276_run.ps1`. Captures in `E:\Claude\Project Ringsmith\captures\gs\er276\`:
+
+| Capture | Scene (from the screenshots) | Ops | Prims |
+|---|---|---|---|
+| `gs_20261128_203143_0` | title screen (NEWGAME / CONTINUE) | 29 | 12 sprites |
+| `gs_20261128_203155_1` | opening story, text page | 3 | 1 |
+| `gs_20261128_203231_2` | opening story, picture (knights) fading to the cutscene | 4,675 | 31,126 |
+| `gs_20261128_203243_3` | NEWGAME in-game cutscene, first second (ship at sea) | 4,754 | 33,297 |
+| `gs_20261129_173200_0` | opening story, picture (the boat leaving port) | 3 | 1 |
+| `gs_20261129_173315_1` | in-game cutscene, Cain in the boat (about 1 min in) | 3,449 | 25,544 |
+| `gs_20261129_173512_0` | in-game cutscene start (fade-in) | 4,648 | 30,348 |
+| `gs_20261129_173522_1` | in-game cutscene, ship at sea | 4,758 | 33,305 |
+| `gs_20261129_173536_2` | in-game cutscene, Cain in the boat | 3,386 | 23,219 |
+| `gs_20261129_173731_0` | memory-card load screen (slot list) | 168 | 58 |
+| `gs_20261129_173742_1` | save room, standing | 1,322 | 1,648 |
+| `gs_20261129_173806_2` | beach, looking along the cliffs | 3,886 | 15,357 |
+| `gs_20261129_173814_3` | pause menu, Options | 629 | 199 |
+
+All 13 replay to their live end VRAM and presented frames with the default settings. Not captured: the cutscene's
+later minutes (ER-272's "heavier" and "later" parts: the runs reached its first minute; whether the ship / boat
+shots are the heavier part is Unconfirmed). Run 1c stopped at the Agetec logo on the attract loop's second pass
+(ER-288's shape; told the dispatcher, not chased).
+
+### 35.6 Files
+
+- Recomp: `patches/er276_gs_kernel.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 26,
+  `tools/recomp/ER-276_gs_kernel.md`, `tools/recomp/ER-276_float_inventory.md`, `tools/recomp/er276_softfloat_tests.cpp`,
+  `tools/recomp/build_er276_tests.bat`, `tools/recomp/build_er276_fuzz.bat`, this section.
+- Patch 26's files: `ps2xRuntime/src/lib/gs/gpu/gs_softfloat.h`, `gs_exact_kernel.h`, `er276_kernel_backend.inl` (new),
+  `include/runtime/gs/gs_cpu_backend.h`, `src/lib/gs/gs_cpu_backend.cpp`, `src/lib/gs/er145_gs_present.inl`,
+  `src/lib/gs/gs_frontend.cpp`, `tools/er142_gs_replay.cpp`, `tools/er276_gs_fuzz.cpp` (new), `CMakeLists.txt`.
+- Outside git: `C:\rs\recomp\work_er276\` (`pre\`, `a\` / `b\`, `inv\`, `bin\`, `scripts\`, matrix / fuzz / count
+  logs, run sheets), run script `C:\rs\recomp\scripts\er276_run.ps1`, logs `C:\rs\recomp\er276_*`, shots
+  `C:\rs\recomp\shots\er276_*`, captures `E:\Claude\Project Ringsmith\captures\gs\er276\` (13).
+
+### 35.7 Not verified / Unconfirmed / Unofficial
+
+- The GLSL side of the common subset was not compiled (no glslang on this machine; ER-144b fetches it). The headers
+  follow the subset's rules (GLSL keywords and built-in names avoided), but GLSL compilation is Unconfirmed.
+- NaN payloads: the kernel follows the compiled operand order where the inventory gives it; the fuzzer feeds NaN
+  operands, but two-NaN cases in commuted operations are rare in its stream.
+- Transfers' page sets are the TRXREG rectangle's pages (an upload that wraps past its rectangle would touch others:
+  not modelled). Clears count as primitives of their frame target.
+- The cutscene's later minutes are not captured (35.5); the beach view's identity with ER-272's later view is
+  Unconfirmed.
+- The ucrtbase non-SSE4.1 floorf / ceilf path was not tested (this CPU has SSE4.1).
+- Unofficial labels: SF, HF, shared kernel, stale lead, pass, ordered path (the design's); `Er276Mode`, `gsk_*`,
+  `sf32_*`, "Count mode".

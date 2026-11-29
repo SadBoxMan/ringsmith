@@ -1,0 +1,2690 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-29 18:05:01.434338400 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-29 18:05:01.602991700 -0500
+@@ -596,6 +596,14 @@
+     target_link_options(er142_gs_replay PRIVATE "/FORCE:MULTIPLE")
+ endif()
+ 
++# ER-276 local (Ringsmith): random-primitive fuzzer, Software against ER-144's shared exact kernel (the same
++# ps2_runtime). Not built by default: cmake --build <dir> --target er276_gs_fuzz
++add_executable(er276_gs_fuzz EXCLUDE_FROM_ALL tools/er276_gs_fuzz.cpp)
++target_link_libraries(er276_gs_fuzz PRIVATE ps2_runtime)
++if(MSVC)
++    target_link_options(er276_gs_fuzz PRIVATE "/FORCE:MULTIPLE")
++endif()
++
+ # ER-257 local (Ringsmith): VU1 run replay (ER-139's capture; links the same ps2_runtime as the game). Not built by
+ # default: cmake --build <dir> --target er139_vu1_replay
+ add_executable(er139_vu1_replay EXCLUDE_FROM_ALL tools/er139_vu1_replay.cpp)
+diff -ruN a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-29 18:05:01.454630100 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-29 18:05:01.637052600 -0500
+@@ -5,6 +5,7 @@
+ 
+ #include <array>
+ #include <mutex>
++#include <string> // ER-276 local
+ #include <vector>
+ 
+ class GSCpuBackend final : public GSRasterBackend
+@@ -68,6 +69,23 @@
+     PresentationFrame Er145PresentFromSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request,
+                                                std::vector<uint8_t> &recycle);
+ 
++    // ER-276 local (Ringsmith): a diagnostic draw path through ER-144's shared exact kernel (gpu/gs_exact_kernel.h,
++    // soft float) on this backend's own state (gpu/er276_kernel_backend.inl). PS2X_GS_KERNEL: unset or 0 = off
++    // (Software), 1 = primitives and CLUT loads through the kernel, count = the kernel plus the instrumented counters
++    // (stale page-cache reads, pass breaks, ordered-path triggers; Er276Report). The ER-141 check-mode shadow stays off.
++    enum class Er276Mode : int
++    {
++        Off = 0,
++        Kernel = 1,
++        Count = 2,
++    };
++    static Er276Mode Er276ModeFromEnv();
++    static const char *Er276ModeName(Er276Mode mode);
++    void Er276SetMode(Er276Mode mode) { m_er276Mode = mode; }
++    Er276Mode Er276GetMode() const { return m_er276Mode; }
++    static std::string Er276Report(bool reset); // the Count mode's counters (process-wide), optionally reset
++    struct Er276Env;                            // the kernel's memory hooks on this backend
++
+ private:
+     static bool ClearFramebufferWrites(const GSContext &context);
+     void ResetUnlocked();
+@@ -131,6 +149,11 @@
+     const uint32_t *Er143DecodedClut(const GSDrawState &state);
+ 
+     bool m_er143Fast = true;
++    // ER-276 local
++    void Er276Draw(const GSPrimitiveBatch &batch);
++    void Er276LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
++    void Er276Event(int kind, const GSTransferCommand *command, const GSContext *context) const;
++    Er276Mode m_er276Mode = Er276Mode::Off;
+     uint32_t m_er143ClutGeneration = 0u;
+     uint32_t m_er143ClutBuiltGeneration = 0xFFFFFFFFu;
+     uint64_t m_er143ClutBuiltKey = 0u;
+diff -ruN a/ps2xRuntime/src/lib/gs/er145_gs_present.inl b/ps2xRuntime/src/lib/gs/er145_gs_present.inl
+--- a/ps2xRuntime/src/lib/gs/er145_gs_present.inl	2026-11-29 18:05:01.502240800 -0500
++++ b/ps2xRuntime/src/lib/gs/er145_gs_present.inl	2026-11-29 18:05:01.673603500 -0500
+@@ -169,6 +169,8 @@
+ 
+ void GSCpuBackend::Er145SnapshotPages(std::vector<uint8_t> &out, const Er145PageMask &mask, bool poison) const
+ {
++    if (m_er276Mode == Er276Mode::Count)
++        Er276Event(8, nullptr, nullptr); // ER-276 local: a presenter latch is a readback
+     std::lock_guard<std::mutex> lock(m_mutex);
+     if (!m_vram || m_vramSize == 0u)
+     {
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl b/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl
+--- a/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl	2026-11-29 18:05:01.789673900 -0500
+@@ -0,0 +1,613 @@
++// ER-276 local (Ringsmith): the diagnostic CPU backend of ER-144's exact compute renderer (docs/gs_compute_design.md
++// 6.1 step 2). Included at the end of gs_cpu_backend.cpp, so it shares that file's helpers and GSCpuBackend's state.
++//
++// PS2X_GS_KERNEL: unset or 0 = off (Software draws, nothing here runs); 1 = every primitive and CLUT load runs through
++// the shared kernel (gs_exact_kernel.h, all float / double arithmetic in gs_softfloat.h under the primitive's MXCSR)
++// on GSCpuBackend's own local memory, CLUT and texture page cache, so captures, check mode and the replay compare it
++// with Software directly; count = 1 plus the instrumented counters of design 4.5 / 5.1 (open question Q2): real stale
++// page-cache reads, the exact pages each primitive reads and writes, pass breaks by reason (soft-float and
++// hardware-float rules), ordered-path triggers. Transfers, clears, readbacks and the presenter stay Software's code.
++
++#include "gpu/gs_softfloat.h"
++
++#include <bitset>
++#include <sstream>
++#include <xmmintrin.h>
++
++GSCpuBackend::Er276Mode GSCpuBackend::Er276ModeFromEnv()
++{
++    static const Er276Mode mode = []
++    {
++        const char *v = std::getenv("PS2X_GS_KERNEL");
++        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0)
++            return Er276Mode::Off;
++        if (std::strcmp(v, "count") == 0)
++            return Er276Mode::Count;
++        return Er276Mode::Kernel;
++    }();
++    return mode;
++}
++
++const char *GSCpuBackend::Er276ModeName(Er276Mode mode)
++{
++    switch (mode)
++    {
++    case Er276Mode::Kernel:
++        return "kernel (diagnostic: the shared exact kernel, soft float)";
++    case Er276Mode::Count:
++        return "count (the shared exact kernel with the instrumented counters)";
++    default:
++        return "off (Software)";
++    }
++}
++
++namespace
++{
++    using Er276Pages = std::bitset<512>; // one bit per 8 KiB page of local memory
++
++    struct Er276Sim
++    {
++        bool hf = false; // hardware-float rules: one rounding mode per pass
++        bool open = false;
++        uint64_t key0 = 0, key1 = 0;
++        uint32_t rc = 0;
++        Er276Pages R, W;
++        uint64_t passes = 0, bTarget = 0, bRaw = 0, bWar = 0, bTransfer = 0, bClut = 0, bSync = 0, bRc = 0;
++
++        void start(uint64_t k0, uint64_t k1, uint32_t r)
++        {
++            open = true;
++            ++passes;
++            R.reset();
++            W.reset();
++            key0 = k0;
++            key1 = k1;
++            rc = r;
++        }
++        void prim(uint64_t k0, uint64_t k1, uint32_t r, const Er276Pages &pr, const Er276Pages &pw)
++        {
++            if (!open)
++                start(k0, k1, r);
++            else if (k0 != key0 || k1 != key1)
++            {
++                ++bTarget;
++                start(k0, k1, r);
++            }
++            else if (hf && r != rc)
++            {
++                ++bRc;
++                start(k0, k1, r);
++            }
++            else if ((pr & W).any())
++            {
++                ++bRaw;
++                start(k0, k1, r);
++            }
++            else if ((pw & R).any())
++            {
++                ++bWar;
++                start(k0, k1, r);
++            }
++            R |= pr;
++            W |= pw;
++        }
++        void transfer(const Er276Pages &pages)
++        {
++            if (open && (pages & (R | W)).any())
++            {
++                ++bTransfer;
++                open = false;
++            }
++        }
++        void clut(const Er276Pages &pages)
++        {
++            if (!open)
++                return;
++            if ((pages & W).any())
++            {
++                ++bClut;
++                open = false;
++                return;
++            }
++            R |= pages;
++        }
++        void sync()
++        {
++            if (open)
++            {
++                ++bSync;
++                open = false;
++            }
++        }
++    };
++
++    struct Er276Stats
++    {
++        std::mutex m;
++        uint64_t prims = 0, primsTouching = 0, primsTextured = 0, texReads = 0, staleTexReads = 0, primsWithStale = 0;
++        uint64_t clutLoads = 0, clutSkipped = 0, clutReads = 0, staleClutReads = 0, clutsWithStale = 0;
++        uint64_t ordAny = 0, ordFeedback = 0, ordAlias = 0, ordSelfAlias = 0, ordWrap = 0, ordTypeFmt = 0;
++        uint64_t uploads = 0, copies = 0, l2h = 0, clears = 0, texflush = 0, syncSnapshot = 0, syncConsume = 0,
++                 syncReset = 0, syncRead = 0, latches = 0;
++        uint64_t primsByType[8] = {};
++        Er276Sim sf, hf;
++        // per-primitive / per-load scratch
++        Er276Pages pT, pF, pZ, pW;
++        bool selfAlias = false, wrap = false;
++        uint64_t curStale = 0;
++        bool inClut = false;
++        // detail of stale reads (design 4.5's model: only reads before the first miss of a primitive can be stale)
++        uint64_t readIdx = 0, firstMiss = ~0ull, staleMin = ~0ull, staleMax = 0;
++        uint32_t startPage = 0, stalePage = 0;
++        uint64_t primSerial = 0, staleOutsideLead = 0;
++        std::vector<std::string> staleDetail;
++
++        Er276Stats() { hf.hf = true; }
++        void clear() // counters and pass state to zero (the mutex stays)
++        {
++            prims = primsTouching = primsTextured = texReads = staleTexReads = primsWithStale = 0;
++            clutLoads = clutSkipped = clutReads = staleClutReads = clutsWithStale = 0;
++            ordAny = ordFeedback = ordAlias = ordSelfAlias = ordWrap = ordTypeFmt = 0;
++            uploads = copies = l2h = clears = texflush = syncSnapshot = syncConsume = syncReset = syncRead = latches = 0;
++            for (uint64_t &c : primsByType)
++                c = 0;
++            primSerial = staleOutsideLead = 0;
++            staleDetail.clear();
++            sf = Er276Sim{};
++            hf = Er276Sim{};
++            hf.hf = true;
++        }
++        void beginPrim()
++        {
++            pT.reset();
++            pF.reset();
++            pZ.reset();
++            pW.reset();
++            selfAlias = false;
++            wrap = false;
++            curStale = 0;
++            readIdx = 0;
++            firstMiss = ~0ull;
++            staleMin = ~0ull;
++            staleMax = 0;
++        }
++    };
++
++    Er276Stats &er276Stats()
++    {
++        static Er276Stats s;
++        return s;
++    }
++
++    bool er276ValidPsm(uint32_t psm)
++    {
++        switch (psm)
++        {
++        case GS_PSM_CT32: case GS_PSM_CT24: case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_T8: case GS_PSM_T4:
++        case GS_PSM_T8H: case GS_PSM_T4HL: case GS_PSM_T4HH: case GS_PSM_Z32: case GS_PSM_Z24: case GS_PSM_Z16:
++        case GS_PSM_Z16S:
++            return true;
++        default:
++            return false;
++        }
++    }
++}
++
++// The kernel's memory hooks, on GSCpuBackend's state. The texture page cache is used eagerly (Resolve, the original
++// semantics; the ER-143 deferred copy is settled first, which gives the same bytes).
++struct GSCpuBackend::Er276Env
++{
++    GSCpuBackend &B;
++    Er276Stats *st; // the counters (Count mode) or nullptr
++
++    uint32_t gsk_pageTable(uint32_t t, uint32_t block, uint32_t y, uint32_t x) const
++    {
++        using namespace GSMem;
++        switch (t)
++        {
++        case 1: return PageTable<C16>()[block][y][x];
++        case 2: return PageTable<C16S>()[block][y][x];
++        case 3: return PageTable<P8>()[block][y][x];
++        case 4: return PageTable<P4>()[block][y][x];
++        case 5: return PageTable<Z32>()[block][y][x];
++        case 6: return PageTable<Z16>()[block][y][x];
++        case 7: return PageTable<Z16S>()[block][y][x];
++        default: return PageTable<C32>()[block][y][x];
++        }
++    }
++    uint32_t gsk_load(uint32_t a, uint32_t n) const
++    {
++        uint32_t v = 0u;
++        std::memcpy(&v, B.m_vram + a, n);
++        return v;
++    }
++    void gsk_store(uint32_t a, uint32_t n, uint32_t v) { std::memcpy(B.m_vram + a, &v, n); }
++    uint32_t gsk_texLoad(uint32_t a, uint32_t n)
++    {
++        if (st && B.m_texturePageCache.PageBase() != (a & ~(GSMem::TexturePageCache::kPageSize - 1u)) && st->firstMiss == ~0ull)
++            st->firstMiss = st->readIdx;
++        const uint8_t *p = B.m_texturePageCache.Resolve(B.m_vram, a);
++        uint32_t v = 0u;
++        std::memcpy(&v, p, n);
++        if (st)
++        {
++            const bool stale = std::memcmp(p, B.m_vram + a, n) != 0;
++            st->pT.set(a >> 13);
++            if (st->inClut)
++            {
++                ++st->clutReads;
++                st->staleClutReads += stale ? 1u : 0u;
++            }
++            else
++            {
++                ++st->texReads;
++                st->staleTexReads += stale ? 1u : 0u;
++            }
++            st->curStale += stale ? 1u : 0u;
++            if (stale)
++            {
++                st->staleMin = std::min(st->staleMin, st->readIdx);
++                st->staleMax = std::max(st->staleMax, st->readIdx);
++                st->stalePage = a >> 13;
++                if (st->readIdx >= st->firstMiss)
++                    ++st->staleOutsideLead;
++            }
++            ++st->readIdx;
++        }
++        return v;
++    }
++    uint32_t gsk_clut(uint32_t i) const { return B.m_clut[i & 511u]; }
++    void gsk_clutStore(uint32_t i, uint32_t v) { B.m_clut[i & 511u] = static_cast<uint16_t>(v); }
++    void gsk_noteAccess(uint32_t kind, uint32_t unmasked, int32_t x, uint32_t fbw)
++    {
++        if (!st)
++            return;
++        const uint32_t page = (unmasked & 0x3FFFFFu) >> 13;
++        if (unmasked >= 0x400000u)
++            st->wrap = true;
++        if (x >= static_cast<int32_t>(fbw * 64u))
++            st->selfAlias = true;
++        if (kind <= 1u)
++            st->pF.set(page);
++        else
++            st->pZ.set(page);
++        if (kind == 1u || kind == 3u)
++            st->pW.set(page);
++    }
++
++#define GSKK_FN
++#include "gpu/gs_exact_kernel.h"
++#undef GSKK_FN
++};
++
++namespace
++{
++    void er276RectPages(GSCpuBackend::Er276Env &env, uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x0, uint32_t y0,
++                        uint32_t w, uint32_t h, Er276Pages &out)
++    {
++        if (!er276ValidPsm(psm))
++            return;
++        for (uint32_t y = y0; y < y0 + h; ++y)
++            for (uint32_t x = x0; x < x0 + w; ++x)
++                out.set(env.gsk_maskAddr(psm, env.gsk_bits(psm, bp, bw, x, y)) >> 13);
++    }
++}
++
++void GSCpuBackend::Er276Draw(const GSPrimitiveBatch &batch)
++{
++    const GSDrawState &state = batch.state;
++    const auto &ctx = state.context;
++    Er276Stats *st = m_er276Mode == Er276Mode::Count ? &er276Stats() : nullptr;
++    m_texturePageCache.Settle(m_vram); // the eager cache from here on (same bytes as the deferred copy)
++
++    Er276Env E{*this, st};
++    Er276Env::GskState S{};
++    S.mx = _mm_getcsr();
++    S.primType = static_cast<uint32_t>(state.prim.type);
++    S.iip = state.prim.iip ? 1u : 0u;
++    S.tme = state.prim.tme ? 1u : 0u;
++    S.fge = state.prim.fge ? 1u : 0u;
++    S.abe = state.prim.abe ? 1u : 0u;
++    S.fst = state.prim.fst ? 1u : 0u;
++    S.scX0 = ctx.scissor.x0;
++    S.scX1 = ctx.scissor.x1;
++    S.scY0 = ctx.scissor.y0;
++    S.scY1 = ctx.scissor.y1;
++    S.ofx = ctx.xyoffset.ofx >> 4;
++    S.ofy = ctx.xyoffset.ofy >> 4;
++    S.fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
++    S.fbw = std::max<u32>(ctx.frame.fbw, 1u);
++    S.fpsm = ctx.frame.psm;
++    S.fbmsk = ctx.frame.fbmsk;
++    S.zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
++    S.zpsm = ctx.zbuf.psm;
++    S.zmask = ctx.zbuf.zmask ? 1u : 0u;
++    S.test = static_cast<uint32_t>(ctx.test & 0x7FFFFu);
++    S.asel = static_cast<uint32_t>(ctx.alpha & 3u);
++    S.bsel = static_cast<uint32_t>((ctx.alpha >> 2) & 3u);
++    S.csel = static_cast<uint32_t>((ctx.alpha >> 4) & 3u);
++    S.dsel = static_cast<uint32_t>((ctx.alpha >> 6) & 3u);
++    S.fix = static_cast<uint32_t>((ctx.alpha >> 32) & 0xFFu);
++    S.fbaBit = ((ctx.fba & 1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24) ? 1u : 0u;
++    S.pabe = state.pabe ? 1u : 0u;
++    S.fogR = state.fogR;
++    S.fogG = state.fogG;
++    S.fogB = state.fogB;
++    S.tbp0 = ctx.tex0.tbp0;
++    S.tbw = ctx.tex0.tbw;
++    S.tpsm = ctx.tex0.psm;
++    S.tcc = ctx.tex0.tcc;
++    S.tfx = ctx.tex0.tfx;
++    S.cpsm = ctx.tex0.cpsm;
++    S.csm = ctx.tex0.csm;
++    S.csa = ctx.tex0.csa;
++    S.ta0 = state.texa.ta0;
++    S.aem = state.texa.aem ? 1u : 0u;
++    S.ta1 = state.texa.ta1;
++    S.texW = state.textureWidth;
++    S.texH = state.textureHeight;
++    S.wrapU = static_cast<uint32_t>(ctx.clamp & 3u);
++    S.wrapV = static_cast<uint32_t>((ctx.clamp >> 2) & 3u);
++    S.minU = static_cast<uint32_t>((ctx.clamp >> 4) & 0x3FFu);
++    S.maxU = static_cast<uint32_t>((ctx.clamp >> 14) & 0x3FFu);
++    S.minV = static_cast<uint32_t>((ctx.clamp >> 24) & 0x3FFu);
++    S.maxV = static_cast<uint32_t>((ctx.clamp >> 34) & 0x3FFu);
++    S.linear = state.linearFilter ? 1u : 0u;
++    S.er270 = er270ExactConstantEnabled() ? 1u : 0u;
++    S.er200Flip = er200SpriteFlipEnabled() ? 1u : 0u;
++
++    // Er143Draw's rule: does the ER-143 rasteriser draw this primitive in Software? (it decides one constant fold)
++    const bool sprite = state.prim.type == GS_PRIM_SPRITE;
++    const bool triangle = state.prim.type == GS_PRIM_TRIANGLE || state.prim.type == GS_PRIM_TRISTRIP ||
++                          state.prim.type == GS_PRIM_TRIFAN;
++    const uint32_t fpsm = ctx.frame.psm;
++    const bool frameOk = fpsm == GS_PSM_CT32 || fpsm == GS_PSM_CT24 || fpsm == GS_PSM_CT16 || fpsm == GS_PSM_CT16S;
++    const bool depthTestEnabled = ((ctx.test >> 16) & 1u) != 0u;
++    const uint32_t ztestMethod = depthTestEnabled ? static_cast<uint32_t>((ctx.test >> 17) & 3u) : 1u;
++    const bool zUsed = ztestMethod >= 2u || (depthTestEnabled && !ctx.zbuf.zmask);
++    const uint32_t zpsm = ctx.zbuf.psm;
++    const bool zOk = !zUsed || zpsm == GS_PSM_Z32 || zpsm == GS_PSM_Z24 || zpsm == GS_PSM_Z16 || zpsm == GS_PSM_Z16S;
++    bool texOk = true;
++    if (state.prim.tme)
++    {
++        switch (ctx.tex0.psm)
++        {
++        case GS_PSM_CT32: case GS_PSM_CT24: case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_T8: case GS_PSM_T4:
++        case GS_PSM_T8H: case GS_PSM_T4HL: case GS_PSM_T4HH:
++            break;
++        default:
++            texOk = false;
++        }
++    }
++    S.er143 = (m_er143Fast && (sprite || triangle) && frameOk && zOk && texOk) ? 1u : 0u;
++
++    Er276Env::GskVtx V[3];
++    for (int i = 0; i < 3; ++i)
++    {
++        const GSVertex &v = batch.vertices[static_cast<size_t>(i)];
++        std::memcpy(&V[i].x, &v.x, 4);
++        std::memcpy(&V[i].y, &v.y, 4);
++        std::memcpy(&V[i].z, &v.z, 8);
++        V[i].r = v.r;
++        V[i].g = v.g;
++        V[i].b = v.b;
++        V[i].a = v.a;
++        V[i].fog = v.fog;
++        std::memcpy(&V[i].q, &v.q, 4);
++        std::memcpy(&V[i].s, &v.s, 4);
++        std::memcpy(&V[i].t, &v.t, 4);
++        V[i].u = v.u;
++        V[i].v = v.v;
++    }
++
++    if (st)
++    {
++        st->beginPrim();
++        st->startPage = m_texturePageCache.PageBase();
++    }
++
++    switch (state.prim.type)
++    {
++    case GS_PRIM_SPRITE:
++        E.gsk_drawSprite(S, V[0], V[1]);
++        break;
++    case GS_PRIM_TRIANGLE:
++    case GS_PRIM_TRISTRIP:
++    case GS_PRIM_TRIFAN:
++        E.gsk_drawTriangle(S, V[0], V[1], V[2]);
++        break;
++    case GS_PRIM_LINE:
++    case GS_PRIM_LINESTRIP:
++        E.gsk_drawLine(S, V[0], V[1]);
++        break;
++    case GS_PRIM_POINT:
++        E.gsk_drawPoint(S, V[0]);
++        break;
++    default:
++        break;
++    }
++
++    if (st)
++    {
++        std::lock_guard<std::mutex> lk(st->m);
++        ++st->primSerial;
++        ++st->prims;
++        ++st->primsByType[static_cast<uint32_t>(state.prim.type) & 7u];
++        const bool touching = (st->pT | st->pF | st->pZ).any();
++        if (!touching)
++            return;
++        ++st->primsTouching;
++        if (st->pT.any())
++            ++st->primsTextured;
++        if (st->curStale != 0u)
++        {
++            ++st->primsWithStale;
++            std::ostringstream d;
++            d << "[er276] stale: draw #" << st->primSerial << " type " << static_cast<uint32_t>(state.prim.type) << " tex psm 0x"
++              << std::hex << static_cast<uint32_t>(ctx.tex0.psm) << std::dec << " TBP " << ctx.tex0.tbp0 << " TBW "
++              << static_cast<uint32_t>(ctx.tex0.tbw) << " filter " << (state.linearFilter ? "bilinear" : "nearest")
++              << ": cached page at start " << (st->startPage == UINT32_MAX ? -1 : static_cast<int64_t>(st->startPage >> 13))
++              << ", reads " << st->readIdx << ", first miss at read " << (st->firstMiss == ~0ull ? -1 : static_cast<int64_t>(st->firstMiss))
++              << ", stale reads " << st->curStale << " at read indices " << st->staleMin << ".." << st->staleMax
++              << " (page " << st->stalePage << ")\n";
++            if (st->staleDetail.size() < 32)
++                st->staleDetail.push_back(d.str());
++        }
++        const bool feedback = (st->pT & (st->pF | st->pZ)).any();
++        const bool alias = (st->pF & st->pZ).any();
++        const bool typeFmt = !(sprite || triangle) || !frameOk || (zUsed && !zOk);
++        st->ordFeedback += feedback ? 1u : 0u;
++        st->ordAlias += alias ? 1u : 0u;
++        st->ordSelfAlias += st->selfAlias ? 1u : 0u;
++        st->ordWrap += st->wrap ? 1u : 0u;
++        st->ordTypeFmt += typeFmt ? 1u : 0u;
++        st->ordAny += (feedback || alias || st->selfAlias || st->wrap || typeFmt) ? 1u : 0u;
++        const uint64_t k0 = static_cast<uint64_t>(S.fbp) | (static_cast<uint64_t>(S.fbw) << 24) | (static_cast<uint64_t>(fpsm) << 40);
++        const uint64_t k1 = zUsed ? (static_cast<uint64_t>(S.zbp) | (static_cast<uint64_t>(zpsm) << 24)) : ~0ull;
++        const uint32_t rc = sf_rc(S.mx);
++        st->sf.prim(k0, k1, rc, st->pT, st->pW);
++        st->hf.prim(k0, k1, rc, st->pT, st->pW);
++    }
++}
++
++void GSCpuBackend::Er276LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
++{
++    Er276Stats *st = m_er276Mode == Er276Mode::Count ? &er276Stats() : nullptr;
++    m_texturePageCache.Settle(m_vram);
++    Er276Env E{*this, st};
++    uint32_t cbp0 = m_clutCbp[0];
++    uint32_t cbp1 = m_clutCbp[1];
++    const bool load = E.gsk_clutDecide(tex0.psm, tex0.cld, tex0.cbp, cbp0, cbp1);
++    m_clutCbp[0] = cbp0;
++    m_clutCbp[1] = cbp1;
++    if (!load)
++    {
++        if (st)
++        {
++            std::lock_guard<std::mutex> lk(st->m);
++            ++st->clutSkipped;
++        }
++        return;
++    }
++    ++m_er143ClutGeneration; // ER-143's decoded CLUT is rebuilt (LoadClutUnlocked does the same)
++    if (st)
++    {
++        st->beginPrim();
++        st->startPage = m_texturePageCache.PageBase();
++        st->inClut = true;
++    }
++    E.gsk_clutLoad(tex0.psm, tex0.cpsm, tex0.csm, tex0.csa, tex0.cbp, texclut.cbw, texclut.cou, texclut.cov);
++    if (st)
++    {
++        std::lock_guard<std::mutex> lk(st->m);
++        st->inClut = false;
++        ++st->clutLoads;
++        if (st->curStale != 0u)
++        {
++            ++st->clutsWithStale;
++            std::ostringstream d;
++            d << "[er276] stale: CLUT load (CBP " << tex0.cbp << ", cpsm 0x" << std::hex << static_cast<uint32_t>(tex0.cpsm) << std::dec
++              << "): reads " << st->readIdx << ", first miss at read " << (st->firstMiss == ~0ull ? -1 : static_cast<int64_t>(st->firstMiss))
++              << ", stale reads " << st->curStale << " at " << st->staleMin << ".." << st->staleMax << "\n";
++            if (st->staleDetail.size() < 32)
++                st->staleDetail.push_back(d.str());
++        }
++        st->sf.clut(st->pT);
++        st->hf.clut(st->pT);
++    }
++}
++
++// Events of the Count mode from Software's own code paths (transfers, clears, readbacks).
++void GSCpuBackend::Er276Event(int kind, const GSTransferCommand *cmd, const GSContext *context) const
++{
++    Er276Stats &st = er276Stats();
++    std::lock_guard<std::mutex> lk(st.m);
++    Er276Env pub{*const_cast<GSCpuBackend *>(this), nullptr};
++    switch (kind)
++    {
++    case 1: // BeginTransfer
++    {
++        Er276Pages pages;
++        const uint32_t w = cmd->trxreg.rrw;
++        const uint32_t h = cmd->trxreg.rrh;
++        if (cmd->direction == 0u)
++        {
++            ++st.uploads;
++            er276RectPages(pub, cmd->bitbltbuf.dpsm, cmd->bitbltbuf.dbp, cmd->bitbltbuf.dbw, cmd->trxpos.dsax, cmd->trxpos.dsay, w, h, pages);
++            st.sf.transfer(pages);
++            st.hf.transfer(pages);
++        }
++        else if (cmd->direction == 2u)
++        {
++            ++st.copies;
++            er276RectPages(pub, cmd->bitbltbuf.spsm, cmd->bitbltbuf.sbp, cmd->bitbltbuf.sbw, cmd->trxpos.ssax, cmd->trxpos.ssay, w, h, pages);
++            er276RectPages(pub, cmd->bitbltbuf.dpsm, cmd->bitbltbuf.dbp, cmd->bitbltbuf.dbw, cmd->trxpos.dsax, cmd->trxpos.dsay, w, h, pages);
++            st.sf.transfer(pages);
++            st.hf.transfer(pages);
++        }
++        else if (cmd->direction == 1u)
++        {
++            ++st.l2h;
++            st.sf.sync();
++            st.hf.sync();
++        }
++        break;
++    }
++    case 2: // TextureFlush
++        ++st.texflush;
++        break;
++    case 3: // ClearFramebuffer (a sprite-like write of the scissor rectangle in stream order)
++    {
++        ++st.clears;
++        Er276Pages pages, none;
++        const uint32_t x0 = context->scissor.x0;
++        const uint32_t x1 = std::max<uint32_t>(x0, context->scissor.x1);
++        const uint32_t y0 = context->scissor.y0;
++        const uint32_t y1 = std::max<uint32_t>(y0, context->scissor.y1);
++        er276RectPages(pub, context->frame.psm, GSInternal::framePageBaseToBlock(context->frame.fbp),
++                       std::max<u32>(context->frame.fbw, 1u), x0, y0, x1 - x0 + 1u, y1 - y0 + 1u, pages);
++        const uint64_t k0 = static_cast<uint64_t>(GSInternal::framePageBaseToBlock(context->frame.fbp)) |
++                            (static_cast<uint64_t>(std::max<u32>(context->frame.fbw, 1u)) << 24) |
++                            (static_cast<uint64_t>(context->frame.psm) << 40);
++        st.sf.prim(k0, ~0ull, st.sf.rc, none, pages);
++        st.hf.prim(k0, ~0ull, st.hf.rc, none, pages);
++        break;
++    }
++    case 4: ++st.syncSnapshot; st.sf.sync(); st.hf.sync(); break;
++    case 5: ++st.syncConsume; st.sf.sync(); st.hf.sync(); break;
++    case 6: ++st.syncReset; st.sf.sync(); st.hf.sync(); break;
++    case 7: ++st.syncRead; st.sf.sync(); st.hf.sync(); break;
++    case 8: ++st.latches; st.sf.sync(); st.hf.sync(); break;
++    default: break;
++    }
++}
++
++std::string GSCpuBackend::Er276Report(bool reset)
++{
++    Er276Stats &st = er276Stats();
++    std::lock_guard<std::mutex> lk(st.m);
++    std::ostringstream o;
++    o << "[er276] prims " << st.prims << " (touching memory " << st.primsTouching << ", textured " << st.primsTextured
++      << "; by type pt/ln/ls/tri/strip/fan/spr " << st.primsByType[0] << "/" << st.primsByType[1] << "/"
++      << st.primsByType[2] << "/" << st.primsByType[3] << "/" << st.primsByType[4] << "/" << st.primsByType[5] << "/"
++      << st.primsByType[6] << ")\n";
++    o << "[er276] texel reads " << st.texReads << ", stale " << st.staleTexReads << " (prims with a stale read "
++      << st.primsWithStale << "); CLUT loads " << st.clutLoads << " (skipped by CLD " << st.clutSkipped << "), entry reads "
++      << st.clutReads << ", stale " << st.staleClutReads << " (loads with a stale read " << st.clutsWithStale << ")\n";
++    o << "[er276] stale reads after a primitive's first miss (outside the design's stale lead): " << st.staleOutsideLead << "\n";
++    for (const std::string &d : st.staleDetail)
++        o << d;
++    o << "[er276] ordered-path triggers: any " << st.ordAny << ", feedback " << st.ordFeedback << ", frame/Z alias "
++      << st.ordAlias << ", x >= FBW*64 " << st.ordSelfAlias << ", 4 MiB wrap " << st.ordWrap << ", type/format "
++      << st.ordTypeFmt << "\n";
++    o << "[er276] events: uploads " << st.uploads << ", local-to-local " << st.copies << ", local-to-host " << st.l2h
++      << ", clears " << st.clears << ", TEXFLUSH " << st.texflush << ", snapshots " << st.syncSnapshot << ", latches "
++      << st.latches << ", consume " << st.syncConsume << ", resets " << st.syncReset << ", ReadVram " << st.syncRead << "\n";
++    for (const Er276Sim *s : {&st.sf, &st.hf})
++        o << "[er276] passes (" << (s->hf ? "HF rules" : "SF rules") << ") " << s->passes << "; breaks: target "
++          << s->bTarget << ", RAW " << s->bRaw << ", WAR " << s->bWar << ", transfer " << s->bTransfer << ", CLUT "
++          << s->bClut << ", sync " << s->bSync << ", rounding mode " << s->bRc << "\n";
++    if (reset)
++        st.clear();
++    return o.str();
++}
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h b/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h	2026-11-29 18:05:01.757384900 -0500
+@@ -0,0 +1,883 @@
++// ER-276 local (Ringsmith): the shared exact GS kernel (ER-144's design, docs/gs_compute_design.md 4.2-4.4, "shared
++// kernel"). One source in a C++ / GLSL common subset (see gs_softfloat.h for the rules) that draws a primitive exactly
++// as the Software renderer (GSCpuBackend: ER-143's Er143DrawTriangle / Er143DrawSprite / Er143Pixel / Er143Sample when
++// they cover the primitive, else the original DrawTriangle / DrawSprite / DrawLine / point path / WritePixel /
++// SampleTexture), with every float and double operation done by gs_softfloat.h under the primitive's MXCSR, in the
++// order MSVC compiles the reference (ER-276's disassembly inventory: C:\rs\recomp\work_er276\inv\inventory.md).
++//
++// The includer provides, before including this file:
++//   GSKK_FN                                    function prefix (empty when included inside a C++ struct or in GLSL)
++//   uint32_t gsk_pageTable(uint32_t table, uint32_t block, uint32_t y, uint32_t x)   GSMem page-table entry
++//   uint32_t gsk_load(uint32_t byteAddr, uint32_t bytes)        local memory, little-endian, 1 / 2 / 4 bytes
++//   void     gsk_store(uint32_t byteAddr, uint32_t bytes, uint32_t value)
++//   uint32_t gsk_texLoad(uint32_t byteAddr, uint32_t bytes)     a read through the texture page cache
++//   uint32_t gsk_clut(uint32_t index)                           the 512 x u16 CLUT buffer
++//   void     gsk_clutStore(uint32_t index, uint32_t value)
++//   void     gsk_noteAccess(uint32_t kind, uint32_t unmaskedByteAddr, int32_t x, uint32_t fbw)   instrumentation
++//            (kind: 0 frame read, 1 frame write, 2 Z read, 3 Z write; may be empty)
++// Table ids: 0 C32 (also C24, P8H, P4HL, P4HH), 1 C16, 2 C16S, 3 P8, 4 P4, 5 Z32 (also Z24), 6 Z16, 7 Z16S.
++
++#ifndef GS_EXACT_KERNEL_H
++#define GS_EXACT_KERNEL_H
++
++// raster-semantics version (design 1.4's lockstep rule): bump with every change of what Software computes
++#define GSK_SEMANTICS_VERSION 1u
++
++#define GSK_PSM_CT32 0x00u
++#define GSK_PSM_CT24 0x01u
++#define GSK_PSM_CT16 0x02u
++#define GSK_PSM_CT16S 0x0Au
++#define GSK_PSM_T8 0x13u
++#define GSK_PSM_T4 0x14u
++#define GSK_PSM_T8H 0x1Bu
++#define GSK_PSM_T4HL 0x24u
++#define GSK_PSM_T4HH 0x2Cu
++#define GSK_PSM_Z32 0x30u
++#define GSK_PSM_Z24 0x31u
++#define GSK_PSM_Z16 0x32u
++#define GSK_PSM_Z16S 0x3Au
++
++#define GSK_PRIM_POINT 0u
++#define GSK_PRIM_LINE 1u
++#define GSK_PRIM_LINESTRIP 2u
++#define GSK_PRIM_TRIANGLE 3u
++#define GSK_PRIM_TRISTRIP 4u
++#define GSK_PRIM_TRIFAN 5u
++#define GSK_PRIM_SPRITE 6u
++
++// binary32 constants (bit patterns; inventory "Constants")
++#define GSK_F_HALF 0x3F000000u
++#define GSK_F_ONE 0x3F800000u
++#define GSK_F_MONE 0xBF800000u
++#define GSK_F_SIXTEENTH 0x3D800000u
++#define GSK_F_SIXTEEN 0x41800000u
++#define GSK_F_NEG_EDGE_EPS 0xB8D1B717u
++#define GSK_F_MIN_DENOM 0x3A83126Fu
++#define GSK_F_Q_EPS 0x322BCC77u
++#define GSK_F_ZERO 0x00000000u
++#define GSK_D_HALF GSK_U64(0x3FE0000000000000)
++
++struct GskVtx
++{
++    uint32_t x, y;   // binary32 bits
++    uint64_t z;      // binary64 bits
++    uint32_t r, g, b, a, fog;
++    uint32_t q, s, t; // binary32 bits
++    uint32_t u, v;
++};
++
++struct GskState
++{
++    uint32_t mx; // MXCSR control bits for this primitive
++    uint32_t primType;
++    uint32_t iip, tme, fge, abe, fst;
++    int32_t scX0, scX1, scY0, scY1;
++    int32_t ofx, ofy; // XYOFFSET >> 4
++    uint32_t fbp, fbw, fpsm, fbmsk; // fbp in blocks, fbw >= 1
++    uint32_t zbp, zpsm, zmask;
++    uint32_t test; // TEST bits 0-18
++    uint32_t asel, bsel, csel, dsel, fix;
++    uint32_t fbaBit; // FBA bit 0 and frame psm != CT24
++    uint32_t pabe;
++    uint32_t fogR, fogG, fogB;
++    uint32_t tbp0, tbw, tpsm, tcc, tfx, cpsm, csm, csa;
++    uint32_t ta0, aem, ta1;
++    int32_t texW, texH;
++    uint32_t wrapU, wrapV, minU, maxU, minV, maxV;
++    uint32_t linear;
++    uint32_t er270;      // PS2X_GS_EXACT_CONSTANT (patch 24) on
++    uint32_t er200Flip;  // PS2X_SPRITE_FLIP (patch er200) on
++    uint32_t er143;      // ER-143's rasteriser draws this primitive (host decision, Er143Draw's rule)
++};
++
++// ---- small integer helpers ----------------------------------------------------------------------------------------
++GSKK_FN int32_t gsk_clampInt(int32_t v, int32_t lo, int32_t hi)
++{
++    if (v < lo)
++        return lo;
++    if (v > hi)
++        return hi;
++    return v;
++}
++GSKK_FN uint32_t gsk_clampU8(int32_t v)
++{
++    if (v < 0)
++        return 0u;
++    if (v > 255)
++        return 255u;
++    return uint32_t(v);
++}
++GSKK_FN uint32_t gsk_i2f(int32_t i, uint32_t mx) { return sf32_fromI32(i, mx); }
++
++// ---- local memory addressing (ps2_gs_memory.h PixelStorageTraits) ----------------------------------------------------
++GSKK_FN bool gsk_psmValid(uint32_t psm)
++{
++    return psm == GSK_PSM_CT32 || psm == GSK_PSM_CT24 || psm == GSK_PSM_CT16 || psm == GSK_PSM_CT16S ||
++           psm == GSK_PSM_T8 || psm == GSK_PSM_T4 || psm == GSK_PSM_T8H || psm == GSK_PSM_T4HL ||
++           psm == GSK_PSM_T4HH || psm == GSK_PSM_Z32 || psm == GSK_PSM_Z24 || psm == GSK_PSM_Z16 ||
++           psm == GSK_PSM_Z16S;
++}
++GSKK_FN uint32_t gsk_tableId(uint32_t psm)
++{
++    if (psm == GSK_PSM_CT16) return 1u;
++    if (psm == GSK_PSM_CT16S) return 2u;
++    if (psm == GSK_PSM_T8) return 3u;
++    if (psm == GSK_PSM_T4) return 4u;
++    if (psm == GSK_PSM_Z32 || psm == GSK_PSM_Z24) return 5u;
++    if (psm == GSK_PSM_Z16) return 6u;
++    if (psm == GSK_PSM_Z16S) return 7u;
++    return 0u;
++}
++GSKK_FN uint32_t gsk_pageW(uint32_t psm)
++{
++    if (psm == GSK_PSM_T8 || psm == GSK_PSM_T4) return 128u;
++    return 64u;
++}
++GSKK_FN uint32_t gsk_pageH(uint32_t psm)
++{
++    if (psm == GSK_PSM_CT16 || psm == GSK_PSM_CT16S || psm == GSK_PSM_Z16 || psm == GSK_PSM_Z16S || psm == GSK_PSM_T8) return 64u;
++    if (psm == GSK_PSM_T4) return 128u;
++    return 32u;
++}
++GSKK_FN uint32_t gsk_unpackedBits(uint32_t psm)
++{
++    if (psm == GSK_PSM_CT16 || psm == GSK_PSM_CT16S || psm == GSK_PSM_Z16 || psm == GSK_PSM_Z16S) return 16u;
++    if (psm == GSK_PSM_T8) return 8u;
++    if (psm == GSK_PSM_T4) return 4u;
++    return 32u;
++}
++GSKK_FN uint32_t gsk_bitOffset(uint32_t psm)
++{
++    if (psm == GSK_PSM_T8H || psm == GSK_PSM_T4HL) return 24u;
++    if (psm == GSK_PSM_T4HH) return 28u;
++    return 0u;
++}
++GSKK_FN uint32_t gsk_packedBytes(uint32_t psm) // sizeof(PackedT)
++{
++    if (psm == GSK_PSM_CT32 || psm == GSK_PSM_Z32 || psm == GSK_PSM_CT24 || psm == GSK_PSM_Z24) return 4u;
++    if (psm == GSK_PSM_CT16 || psm == GSK_PSM_CT16S || psm == GSK_PSM_Z16 || psm == GSK_PSM_Z16S) return 2u;
++    return 1u;
++}
++// the unmasked bit address (pixel address x unpacked width + bit offset, 32-bit arithmetic as the reference)
++GSKK_FN uint32_t gsk_bits(uint32_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y)
++{
++    uint32_t pw = gsk_pageW(psm);
++    uint32_t ph = gsk_pageH(psm);
++    uint32_t page = (block / 32u) + (y / ph) * ((bw * 64u) / pw) + x / pw;
++    uint32_t pix = page * (pw * ph) + gsk_pageTable(gsk_tableId(psm), block % 32u, y % ph, x % pw);
++    return pix * gsk_unpackedBits(psm) + gsk_bitOffset(psm);
++}
++GSKK_FN uint32_t gsk_maskAddr(uint32_t psm, uint32_t bits) { return (bits / 8u) & (0x400000u - gsk_packedBytes(psm)); }
++
++GSKK_FN uint32_t gsk_extract(uint32_t psm, uint32_t v, uint32_t shift)
++{
++    if (psm == GSK_PSM_CT24 || psm == GSK_PSM_Z24)
++        return v & 0x00FFFFFFu;
++    if (psm == GSK_PSM_T4 || psm == GSK_PSM_T4HL || psm == GSK_PSM_T4HH)
++        return (v >> shift) & 0x0Fu;
++    return v;
++}
++
++// ReadVramUnlocked(psm, ...) (the psm function table; ReadNull for others). kind: instrumentation (0 frame, 2 Z)
++GSKK_FN uint32_t gsk_vramRead(uint32_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y, uint32_t kind, int32_t px, uint32_t fbw)
++{
++    if (!gsk_psmValid(psm))
++        return 0u;
++    uint32_t bits = gsk_bits(psm, block, bw, x, y);
++    gsk_noteAccess(kind, bits / 8u, px, fbw);
++    return gsk_extract(psm, gsk_load(gsk_maskAddr(psm, bits), gsk_packedBytes(psm)), bits % 8u);
++}
++
++// WriteVramUnlocked(psm, ...) / er143WritePixel (the value converted to PackedT, the C24 / Z24 / P4 RMW rules)
++GSKK_FN void gsk_vramWrite(uint32_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y, uint32_t value, uint32_t kind, int32_t px, uint32_t fbw)
++{
++    if (!gsk_psmValid(psm))
++        return;
++    uint32_t bits = gsk_bits(psm, block, bw, x, y);
++    gsk_noteAccess(kind, bits / 8u, px, fbw);
++    uint32_t addr = gsk_maskAddr(psm, bits);
++    uint32_t n = gsk_packedBytes(psm);
++    uint32_t shift = bits % 8u;
++    if (n == 2u)
++        value &= 0xFFFFu;
++    else if (n == 1u)
++        value &= 0xFFu;
++    if (psm == GSK_PSM_CT24 || psm == GSK_PSM_Z24)
++        value = (gsk_load(addr, 4u) & 0xFF000000u) | (value & 0x00FFFFFFu);
++    else if (psm == GSK_PSM_T4 || psm == GSK_PSM_T4HL || psm == GSK_PSM_T4HH)
++        value = ((gsk_load(addr, 1u) & ~(0x0Fu << shift)) | ((value & 0x0Fu) << shift)) & 0xFFu;
++    gsk_store(addr, n, value);
++}
++
++// GSMem::ReadTexture (through the texture page cache; 0 without a read for other psm values)
++GSKK_FN uint32_t gsk_texRead(uint32_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y)
++{
++    if (!gsk_psmValid(psm))
++        return 0u;
++    uint32_t bits = gsk_bits(psm, block, bw, x, y);
++    return gsk_extract(psm, gsk_texLoad(gsk_maskAddr(psm, bits), gsk_packedBytes(psm)), bits % 8u);
++}
++
++// ---- colour helpers (gs_cpu_backend.cpp) ----------------------------------------------------------------------------
++GSKK_FN uint32_t gsk_5551to8888(uint32_t c)
++{
++    c &= 0xFFFFu;
++    return (((c >> 0) & 0x1Fu) << 3) | ((((c >> 5) & 0x1Fu) << 3) << 8) | ((((c >> 10) & 0x1Fu) << 3) << 16) |
++           ((((c >> 15) & 0x01u) << 7) << 24);
++}
++GSKK_FN uint32_t gsk_8888to5551(uint32_t c)
++{
++    return (((c >> 0) & 0xFFu) >> 3) | ((((c >> 8) & 0xFFu) >> 3) << 5) | ((((c >> 16) & 0xFFu) >> 3) << 10) |
++           ((((c >> 24) & 0xFFu) >> 7) << 15);
++}
++GSKK_FN uint32_t gsk_applyTexa(GskState S, uint32_t psm, uint32_t texel)
++{
++    if (psm == GSK_PSM_CT32)
++        return texel;
++    bool rgbZero = (texel & 0x00FFFFFFu) == 0u;
++    uint32_t a = (texel >> 24) & 0xFFu;
++    if (psm == GSK_PSM_CT24)
++        a = (S.aem != 0u && rgbZero) ? 0u : S.ta0;
++    else if (psm == GSK_PSM_CT16 || psm == GSK_PSM_CT16S)
++    {
++        if ((a & 0x80u) != 0u)
++            a = S.ta1;
++        else
++            a = (S.aem != 0u && rgbZero) ? 0u : S.ta0;
++    }
++    return (texel & 0x00FFFFFFu) | (a << 24);
++}
++GSKK_FN bool gsk_is4bit(uint32_t psm) { return psm == GSK_PSM_T4 || psm == GSK_PSM_T4HL || psm == GSK_PSM_T4HH; }
++GSKK_FN bool gsk_is8bit(uint32_t psm) { return psm == GSK_PSM_T8 || psm == GSK_PSM_T8H; }
++
++// GSCpuBackend::LookupCLUT
++GSKK_FN uint32_t gsk_lookupClut(GskState S, uint32_t index)
++{
++    bool sixteen = S.cpsm == GSK_PSM_CT16 || S.cpsm == GSK_PSM_CT16S;
++    uint32_t csaMask = sixteen ? 0x1Fu : 0x0Fu;
++    uint32_t clutBase = (S.csa & csaMask) << 4;
++    uint32_t src = gsk_is4bit(S.tpsm) ? (index & 0x0Fu) : index;
++    uint32_t ci = (clutBase + src) & (sixteen ? 0x1FFu : 0x0FFu);
++    if (!sixteen && S.csm == 0u && gsk_is8bit(S.tpsm))
++    {
++        uint32_t blk = (src & 0xF0u) + clutBase;
++        if (blk > 240u)
++            blk = 240u;
++        ci = blk + (src & 0x0Fu);
++    }
++    if (S.cpsm == GSK_PSM_CT32)
++        return gsk_applyTexa(S, S.cpsm, gsk_clut(ci) | (gsk_clut(ci + 256u) << 16));
++    if (S.cpsm == GSK_PSM_CT24)
++        return gsk_applyTexa(S, S.cpsm, (gsk_clut(ci) | (gsk_clut(ci + 256u) << 16)) & 0x00FFFFFFu);
++    if (sixteen)
++        return gsk_applyTexa(S, S.cpsm, gsk_5551to8888(gsk_clut(ci)));
++    return 0xFFFF00FFu;
++}
++
++// wrapTextureCoordinate
++GSKK_FN int32_t gsk_wrap(int32_t c, int32_t size, uint32_t mode, uint32_t rmin, uint32_t rmax)
++{
++    mode &= 3u;
++    if (mode == 0u)
++        return int32_t(uint32_t(c) & uint32_t(size - 1));
++    if (mode == 1u)
++        return gsk_clampInt(c, 0, size - 1);
++    if (mode == 2u)
++    {
++        int32_t lo = (c > int32_t(rmin)) ? c : int32_t(rmin);
++        return (lo < int32_t(rmax)) ? lo : int32_t(rmax);
++    }
++    return int32_t((uint32_t(c) & rmin) | rmax);
++}
++
++// samplePoint / Er143SamplePoint
++GSKK_FN uint32_t gsk_samplePoint(GskState S, int32_t su, int32_t sv)
++{
++    su = gsk_wrap(su, S.texW, S.wrapU, S.minU, S.maxU);
++    sv = gsk_wrap(sv, S.texH, S.wrapV, S.minV, S.maxV);
++    uint32_t texv = gsk_texRead(S.tpsm, S.tbp0, S.tbw, uint32_t(su), uint32_t(sv));
++    uint32_t p = S.tpsm;
++    if (p == GSK_PSM_CT32 || p == GSK_PSM_Z32 || p == GSK_PSM_CT24 || p == GSK_PSM_Z24)
++        return gsk_applyTexa(S, p, texv);
++    if (p == GSK_PSM_CT16 || p == GSK_PSM_CT16S || p == GSK_PSM_Z16 || p == GSK_PSM_Z16S)
++        return gsk_applyTexa(S, p, gsk_5551to8888(texv));
++    if (p == GSK_PSM_T8 || p == GSK_PSM_T8H || p == GSK_PSM_T4 || p == GSK_PSM_T4HL || p == GSK_PSM_T4HH)
++        return gsk_lookupClut(S, texv & 0xFFu);
++    return 0xFFFF00FFu;
++}
++
++// er143Lerp4 / lerpChannel (ER-104's rounding) for one channel: the same IEEE operations in the compiled order
++GSKK_FN uint32_t gsk_lerpChannel(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, uint32_t fx, uint32_t fy, uint32_t mx)
++{
++    uint32_t f00 = gsk_i2f(int32_t(c00), mx);
++    uint32_t f10 = gsk_i2f(int32_t(c10), mx);
++    uint32_t f01 = gsk_i2f(int32_t(c01), mx);
++    uint32_t f11 = gsk_i2f(int32_t(c11), mx);
++    uint32_t top = sf32_add(sf32_mul(sf32_sub(f10, f00, mx), fx, mx), f00, mx);
++    uint32_t bottom = sf32_add(sf32_mul(sf32_sub(f11, f01, mx), fx, mx), f01, mx);
++    uint32_t value = sf32_add(sf32_mul(sf32_sub(bottom, top, mx), fy, mx), top, mx);
++    int32_t tr = sf32_toI32(value, mx);
++    uint32_t fraction = sf32_sub(value, gsk_i2f(tr, mx), mx);
++    uint32_t up = sf32_ge(fraction, GSK_F_HALF, mx) ? 1u : 0u;
++    return gsk_clampU8(int32_t(uint32_t(tr) + up));
++}
++
++// SampleTexture / Er143Sample. folded: Er143DrawSprite's STQ sample, where 1 / fabsQ(1.0f) is constant-folded and
++// texUf = (float)texW * s (inventory h); the original path computes (1.0f * s) * texW at run time.
++GSKK_FN uint32_t gsk_fabsQ(uint32_t q, uint32_t mx)
++{
++    return sf32_gt(sf32_fabs(q), GSK_F_Q_EPS, mx) ? q : GSK_F_ONE;
++}
++GSKK_FN uint32_t gsk_sample(GskState S, uint32_t s, uint32_t t, uint32_t q, uint32_t u, uint32_t v, bool folded)
++{
++    uint32_t mx = S.mx;
++    uint32_t texUf;
++    uint32_t texVf;
++    if (S.fst != 0u)
++    {
++        texUf = sf32_mul(gsk_i2f(int32_t(u & 0xFFFFu), mx), GSK_F_SIXTEENTH, mx);
++        texVf = sf32_mul(gsk_i2f(int32_t(v & 0xFFFFu), mx), GSK_F_SIXTEENTH, mx);
++    }
++    else if (folded)
++    {
++        texUf = sf32_mul(gsk_i2f(S.texW, mx), s, mx);
++        texVf = sf32_mul(gsk_i2f(S.texH, mx), t, mx);
++    }
++    else
++    {
++        uint32_t invQ = sf32_div(GSK_F_ONE, gsk_fabsQ(q, mx), mx);
++        texUf = sf32_mul(sf32_mul(invQ, s, mx), gsk_i2f(S.texW, mx), mx);
++        texVf = sf32_mul(sf32_mul(invQ, t, mx), gsk_i2f(S.texH, mx), mx);
++    }
++    if (S.linear == 0u)
++        return gsk_samplePoint(S, sf32_toI32(texUf, mx), sf32_toI32(texVf, mx));
++
++    uint32_t sampleU = sf32_sub(texUf, GSK_F_HALF, mx);
++    uint32_t sampleV = sf32_sub(texVf, GSK_F_HALF, mx);
++    int32_t u0 = sf32_toI32(sf32_floor(sampleU, mx), mx);
++    int32_t v0 = sf32_toI32(sf32_floor(sampleV, mx), mx);
++    int32_t u1 = int32_t(uint32_t(u0) + 1u);
++    int32_t v1 = int32_t(uint32_t(v0) + 1u);
++    uint32_t fx = sf32_sub(sampleU, gsk_i2f(u0, mx), mx);
++    uint32_t fy = sf32_sub(sampleV, gsk_i2f(v0, mx), mx);
++    uint32_t c00 = gsk_samplePoint(S, u0, v0);
++    uint32_t c10 = gsk_samplePoint(S, u1, v0);
++    uint32_t c01 = gsk_samplePoint(S, u0, v1);
++    uint32_t c11 = gsk_samplePoint(S, u1, v1);
++    uint32_t outc = 0u;
++    for (uint32_t ch = 0u; ch < 32u; ch += 8u)
++        outc |= gsk_lerpChannel((c00 >> ch) & 0xFFu, (c10 >> ch) & 0xFFu, (c01 >> ch) & 0xFFu, (c11 >> ch) & 0xFFu, fx, fy, mx) << ch;
++    return outc;
++}
++
++// combineTexture; returns packed RGBA
++GSKK_FN uint32_t gsk_combine(GskState S, uint32_t vr, uint32_t vg, uint32_t vb, uint32_t va, uint32_t texel)
++{
++    int32_t tr = int32_t(texel & 0xFFu);
++    int32_t tg = int32_t((texel >> 8) & 0xFFu);
++    int32_t tb = int32_t((texel >> 16) & 0xFFu);
++    int32_t ta = int32_t((texel >> 24) & 0xFFu);
++    bool tcc = S.tcc != 0u;
++    uint32_t r = uint32_t(tr), g = uint32_t(tg), b = uint32_t(tb);
++    uint32_t a = tcc ? uint32_t(ta) : va;
++    if (S.tfx == 0u)
++    {
++        r = gsk_clampU8((tr * int32_t(vr)) >> 7);
++        g = gsk_clampU8((tg * int32_t(vg)) >> 7);
++        b = gsk_clampU8((tb * int32_t(vb)) >> 7);
++        a = tcc ? gsk_clampU8((ta * int32_t(va)) >> 7) : va;
++    }
++    else if (S.tfx == 2u)
++    {
++        r = gsk_clampU8(((tr * int32_t(vr)) >> 7) + int32_t(va));
++        g = gsk_clampU8(((tg * int32_t(vg)) >> 7) + int32_t(va));
++        b = gsk_clampU8(((tb * int32_t(vb)) >> 7) + int32_t(va));
++        a = tcc ? gsk_clampU8(ta + int32_t(va)) : va;
++    }
++    else if (S.tfx == 3u)
++    {
++        r = gsk_clampU8(((tr * int32_t(vr)) >> 7) + int32_t(va));
++        g = gsk_clampU8(((tg * int32_t(vg)) >> 7) + int32_t(va));
++        b = gsk_clampU8(((tb * int32_t(vb)) >> 7) + int32_t(va));
++        a = tcc ? uint32_t(ta) : va;
++    }
++    return r | (g << 8) | (b << 16) | (a << 24);
++}
++
++// ---- per-pixel tests and writes (WritePixel / Er143Pixel) -----------------------------------------------------------
++GSKK_FN bool gsk_alphaPass(uint32_t test, uint32_t alpha)
++{
++    if ((test & 1u) == 0u)
++        return true;
++    uint32_t atst = (test >> 1) & 7u;
++    uint32_t aref = (test >> 4) & 0xFFu;
++    if (atst == 0u) return false;
++    if (atst == 1u) return true;
++    if (atst == 2u) return alpha < aref;
++    if (atst == 3u) return alpha <= aref;
++    if (atst == 4u) return alpha == aref;
++    if (atst == 5u) return alpha >= aref;
++    if (atst == 6u) return alpha > aref;
++    return alpha != aref;
++}
++
++GSKK_FN void gsk_pixel(GskState S, int32_t x, int32_t y, uint32_t z, uint32_t r, uint32_t g, uint32_t b, uint32_t a, uint32_t fog)
++{
++    if (x < S.scX0 || x > S.scX1 || y < S.scY0 || y > S.scY1)
++        return;
++    if (S.fge != 0u)
++    {
++        uint32_t inv = 255u - fog;
++        r = (((fog * r) >> 8) + ((inv * S.fogR) >> 8)) & 0xFFu;
++        g = (((fog * g) >> 8) + ((inv * S.fogG) >> 8)) & 0xFFu;
++        b = (((fog * b) >> 8) + ((inv * S.fogB) >> 8)) & 0xFFu;
++    }
++    uint32_t fpsm = S.fpsm;
++    // classifyAlphaTest
++    bool wRgb = true, wAlpha = true, wDepth = true;
++    if (!gsk_alphaPass(S.test, a))
++    {
++        uint32_t afail = (S.test >> 12) & 3u;
++        if (afail == 1u) { wRgb = true; wAlpha = true; wDepth = false; }
++        else if (afail == 2u) { wRgb = false; wAlpha = false; wDepth = true; }
++        else if (afail == 3u)
++        {
++            if (fpsm == GSK_PSM_CT32) { wRgb = true; wAlpha = false; wDepth = false; }
++            else { wRgb = true; wAlpha = true; wDepth = false; }
++        }
++        else { wRgb = false; wAlpha = false; wDepth = false; }
++    }
++    bool wFb = wRgb || wAlpha;
++    if (!wFb && !wDepth)
++        return;
++    bool depthTestEnabled = ((S.test >> 16) & 1u) != 0u;
++    uint32_t ztest = depthTestEnabled ? ((S.test >> 17) & 3u) : 1u;
++    bool depthWrite = wDepth && depthTestEnabled && S.zmask == 0u;
++    if (!wFb && !depthWrite)
++        return;
++    bool preserveDA = wRgb && !wAlpha && fpsm == GSK_PSM_CT32;
++    bool dateRead = ((S.test >> 14) & 1u) != 0u && (fpsm == GSK_PSM_CT32 || fpsm == GSK_PSM_CT16 || fpsm == GSK_PSM_CT16S);
++    bool frmw = dateRead || (wFb && (S.fbmsk != 0u || S.abe != 0u || preserveDA));
++    bool frame16 = fpsm == GSK_PSM_CT16 || fpsm == GSK_PSM_CT16S || fpsm == GSK_PSM_Z16 || fpsm == GSK_PSM_Z16S;
++    uint32_t ux = uint32_t(x);
++    uint32_t uy = uint32_t(y);
++    uint32_t raw = 0u;
++    uint32_t fbrgba = 0u;
++    if (frmw)
++    {
++        raw = gsk_vramRead(fpsm, S.fbp, S.fbw, ux, uy, 0u, x, S.fbw);
++        fbrgba = raw;
++        if (frame16)
++            fbrgba = gsk_5551to8888(fbrgba);
++        else if (fpsm == GSK_PSM_CT24)
++            fbrgba |= 0x80000000u;
++    }
++    // passesDestinationAlphaTest
++    if (((S.test >> 14) & 1u) != 0u)
++    {
++        bool datm = ((S.test >> 15) & 1u) != 0u;
++        if (fpsm == GSK_PSM_CT32 && (((raw >> 31) & 1u) != 0u) != datm)
++            return;
++        if ((fpsm == GSK_PSM_CT16 || fpsm == GSK_PSM_CT16S) && (((raw >> 15) & 1u) != 0u) != datm)
++            return;
++    }
++    bool zpass = false;
++    if (ztest == 1u)
++        zpass = true;
++    else if (ztest == 2u)
++        zpass = z >= gsk_vramRead(S.zpsm, S.zbp, S.fbw, ux, uy, 2u, x, S.fbw);
++    else if (ztest == 3u)
++        zpass = z > gsk_vramRead(S.zpsm, S.zbp, S.fbw, ux, uy, 2u, x, S.fbw);
++    if (!zpass)
++        return;
++
++    if (wFb)
++    {
++        if (S.abe != 0u)
++        {
++            int32_t dr = int32_t(fbrgba & 0xFFu);
++            int32_t dg = int32_t((fbrgba >> 8) & 0xFFu);
++            int32_t db = int32_t((fbrgba >> 16) & 0xFFu);
++            int32_t da = int32_t((fbrgba >> 24) & 0xFFu);
++            if (!(S.pabe != 0u && (a & 0x80u) == 0u))
++            {
++                int32_t ca = (S.csel == 0u) ? int32_t(a) : ((S.csel == 1u) ? da : int32_t(S.fix));
++                int32_t cs = int32_t(r);
++                int32_t A = (S.asel == 0u) ? cs : ((S.asel == 1u) ? dr : 0);
++                int32_t B = (S.bsel == 0u) ? cs : ((S.bsel == 1u) ? dr : 0);
++                int32_t D = (S.dsel == 0u) ? cs : ((S.dsel == 1u) ? dr : 0);
++                r = gsk_clampU8(((A - B) * ca >> 7) + D);
++                cs = int32_t(g);
++                A = (S.asel == 0u) ? cs : ((S.asel == 1u) ? dg : 0);
++                B = (S.bsel == 0u) ? cs : ((S.bsel == 1u) ? dg : 0);
++                D = (S.dsel == 0u) ? cs : ((S.dsel == 1u) ? dg : 0);
++                g = gsk_clampU8(((A - B) * ca >> 7) + D);
++                cs = int32_t(b);
++                A = (S.asel == 0u) ? cs : ((S.asel == 1u) ? db : 0);
++                B = (S.bsel == 0u) ? cs : ((S.bsel == 1u) ? db : 0);
++                D = (S.dsel == 0u) ? cs : ((S.dsel == 1u) ? db : 0);
++                b = gsk_clampU8(((A - B) * ca >> 7) + D);
++            }
++        }
++        if (wAlpha && S.fbaBit != 0u)
++            a = a | 0x80u;
++        uint32_t pixel = r | (g << 8) | (b << 16) | (a << 24);
++        if (S.fbmsk != 0u)
++            pixel = (pixel & ~S.fbmsk) | (fbrgba & S.fbmsk);
++        if (preserveDA)
++            pixel = (pixel & 0x00FFFFFFu) | (fbrgba & 0xFF000000u);
++        if (frame16)
++            pixel = gsk_8888to5551(pixel);
++        gsk_vramWrite(fpsm, S.fbp, S.fbw, ux, uy, pixel, 1u, x, S.fbw);
++    }
++    if (depthWrite)
++        gsk_vramWrite(S.zpsm, S.zbp, S.fbw, ux, uy, z, 3u, x, S.fbw);
++}
++
++// ---- primitives ---------------------------------------------------------------------------------------------------
++// (u32)(double): cvttsd2si r64, low 32 bits (inventory c)
++GSKK_FN uint32_t gsk_d2u32(uint64_t d, uint32_t mx) { return uint32_t(sf64_toI64(d, mx)); }
++
++// sum (a1 * w1 + a0 * w0) + a2 * w2 of small integers (colours, fog: inventory d), binary32
++GSKK_FN uint32_t gsk_sumColour(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t mx)
++{
++    uint32_t p1 = sf32_mul(gsk_i2f(int32_t(a1), mx), w1, mx);
++    uint32_t p0 = sf32_mul(gsk_i2f(int32_t(a0), mx), w0, mx);
++    uint32_t p2 = sf32_mul(gsk_i2f(int32_t(a2), mx), w2, mx);
++    return sf32_add(sf32_add(p1, p0, mx), p2, mx);
++}
++
++GSKK_FN void gsk_drawTriangle(GskState S, GskVtx v0, GskVtx v1, GskVtx v2)
++{
++    uint32_t mx = S.mx;
++    uint32_t fofx = gsk_i2f(S.ofx, mx);
++    uint32_t fofy = gsk_i2f(S.ofy, mx);
++    uint32_t fx0 = sf32_sub(v0.x, fofx, mx);
++    uint32_t fy0 = sf32_sub(v0.y, fofy, mx);
++    uint32_t fx1 = sf32_sub(v1.x, fofx, mx);
++    uint32_t fy1 = sf32_sub(v1.y, fofy, mx);
++    uint32_t fx2 = sf32_sub(v2.x, fofx, mx);
++    uint32_t fy2 = sf32_sub(v2.y, fofy, mx);
++
++    // std::min / std::max of three floats: __std_min_f / __std_max_f, minss(elem, cur) / maxss(elem, cur) chains
++    uint32_t mnx = sf32_minss(fx2, sf32_minss(fx1, fx0, mx), mx);
++    uint32_t mxx = sf32_maxss(fx2, sf32_maxss(fx1, fx0, mx), mx);
++    uint32_t mny = sf32_minss(fy2, sf32_minss(fy1, fy0, mx), mx);
++    uint32_t mxy = sf32_maxss(fy2, sf32_maxss(fy1, fy0, mx), mx);
++    int32_t minX = gsk_clampInt(sf32_toI32(sf32_floor(mnx, mx), mx), S.scX0, S.scX1);
++    int32_t maxX = gsk_clampInt(sf32_toI32(sf32_ceil(mxx, mx), mx), S.scX0, S.scX1);
++    int32_t minY = gsk_clampInt(sf32_toI32(sf32_floor(mny, mx), mx), S.scY0, S.scY1);
++    int32_t maxY = gsk_clampInt(sf32_toI32(sf32_ceil(mxy, mx), mx), S.scY0, S.scY1);
++
++    uint32_t e0x = sf32_sub(fy1, fy2, mx);
++    uint32_t e0y = sf32_sub(fx2, fx1, mx);
++    uint32_t e1x = sf32_sub(fy2, fy0, mx);
++    uint32_t e1y = sf32_sub(fx0, fx2, mx);
++    uint32_t denom = sf32_add(sf32_mul(sf32_sub(fy0, fy2, mx), e0y, mx), sf32_mul(e1y, e0x, mx), mx);
++    uint32_t absDenom = sf32_fabs(denom);
++    if (sf32_gt(GSK_F_MIN_DENOM, absDenom, mx))
++        return;
++    uint32_t winding = sf32_gt(GSK_F_ZERO, denom, mx) ? GSK_F_MONE : GSK_F_ONE;
++    uint32_t inv = sf32_div(GSK_F_ONE, absDenom, mx);
++
++    bool ex = S.er270 != 0u;
++    bool exR = ex && v0.r == v1.r && v1.r == v2.r;
++    bool exG = ex && v0.g == v1.g && v1.g == v2.g;
++    bool exB = ex && v0.b == v1.b && v1.b == v2.b;
++    bool exA = ex && v0.a == v1.a && v1.a == v2.a;
++    bool exF = ex && v0.fog == v1.fog && v1.fog == v2.fog;
++    bool exZ = ex && sf64_eq(v0.z, v1.z, mx) && sf64_eq(v1.z, v2.z, mx);
++
++    for (int32_t y = minY; y <= maxY; ++y)
++    {
++        uint32_t py = sf32_add(gsk_i2f(y, mx), GSK_F_HALF, mx);
++        uint32_t dy = sf32_sub(py, fy2, mx);
++        uint32_t row0 = sf32_mul(dy, e0y, mx);
++        uint32_t row1 = sf32_mul(dy, e1y, mx);
++        for (int32_t x = minX; x <= maxX; ++x)
++        {
++            uint32_t px = sf32_add(gsk_i2f(x, mx), GSK_F_HALF, mx);
++            uint32_t dx = sf32_sub(px, fx2, mx);
++            uint32_t w0 = sf32_mul(sf32_mul(sf32_add(sf32_mul(dx, e0x, mx), row0, mx), winding, mx), inv, mx);
++            uint32_t w1 = sf32_mul(sf32_mul(sf32_add(sf32_mul(dx, e1x, mx), row1, mx), winding, mx), inv, mx);
++            uint32_t w2 = sf32_sub(sf32_sub(GSK_F_ONE, w0, mx), w1, mx);
++            if (sf32_gt(GSK_F_NEG_EDGE_EPS, w0, mx) || sf32_gt(GSK_F_NEG_EDGE_EPS, w1, mx) || sf32_gt(GSK_F_NEG_EDGE_EPS, w2, mx))
++                continue;
++
++            uint64_t z;
++            if (exZ)
++                z = v0.z;
++            else
++            {
++                uint64_t a1 = sf64_mul(sf32_toF64(w1, mx), v1.z, mx);
++                uint64_t a0 = sf64_mul(sf32_toF64(w0, mx), v0.z, mx);
++                uint64_t a2 = sf64_mul(sf32_toF64(w2, mx), v2.z, mx);
++                z = sf64_add(sf64_add(a1, a0, mx), a2, mx);
++            }
++
++            uint32_t r, g, b, a;
++            if (S.iip != 0u)
++            {
++                r = exR ? v0.r : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.r, v1.r, v2.r, w0, w1, w2, mx), mx));
++                g = exG ? v0.g : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.g, v1.g, v2.g, w0, w1, w2, mx), mx));
++                b = exB ? v0.b : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.b, v1.b, v2.b, w0, w1, w2, mx), mx));
++                a = exA ? v0.a : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.a, v1.a, v2.a, w0, w1, w2, mx), mx));
++            }
++            else
++            {
++                r = v2.r;
++                g = v2.g;
++                b = v2.b;
++                a = v2.a;
++            }
++
++            if (S.tme != 0u)
++            {
++                uint32_t is = 0u, it = 0u, iq = GSK_F_ONE, iu = 0u, iv = 0u;
++                if (S.fst != 0u)
++                {
++                    uint32_t su = sf32_add(sf32_add(sf32_mul(gsk_i2f(int32_t(v0.u), mx), w0, mx), sf32_mul(gsk_i2f(int32_t(v1.u), mx), w1, mx), mx),
++                                           sf32_mul(gsk_i2f(int32_t(v2.u), mx), w2, mx), mx);
++                    uint32_t sv = sf32_add(sf32_add(sf32_mul(gsk_i2f(int32_t(v0.v), mx), w0, mx), sf32_mul(gsk_i2f(int32_t(v1.v), mx), w1, mx), mx),
++                                           sf32_mul(gsk_i2f(int32_t(v2.v), mx), w2, mx), mx);
++                    iu = uint32_t(sf32_toI32(su, mx)) & 0xFFFFu;
++                    iv = uint32_t(sf32_toI32(sv, mx)) & 0xFFFFu;
++                }
++                else
++                {
++                    is = sf32_add(sf32_add(sf32_mul(w0, v0.s, mx), sf32_mul(w1, v1.s, mx), mx), sf32_mul(w2, v2.s, mx), mx);
++                    it = sf32_add(sf32_add(sf32_mul(w0, v0.t, mx), sf32_mul(w1, v1.t, mx), mx), sf32_mul(w2, v2.t, mx), mx);
++                    iq = sf32_add(sf32_add(sf32_mul(w0, v0.q, mx), sf32_mul(w1, v1.q, mx), mx), sf32_mul(w2, v2.q, mx), mx);
++                }
++                uint32_t texel = gsk_sample(S, is, it, iq, iu, iv, false);
++                uint32_t c = gsk_combine(S, r, g, b, a, texel);
++                r = c & 0xFFu;
++                g = (c >> 8) & 0xFFu;
++                b = (c >> 16) & 0xFFu;
++                a = c >> 24;
++            }
++            uint32_t fog = exF ? v0.fog : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.fog, v1.fog, v2.fog, w0, w1, w2, mx), mx));
++            gsk_pixel(S, x, y, gsk_d2u32(sf64_add(z, GSK_D_HALF, mx), mx), r, g, b, a, fog);
++        }
++    }
++}
++
++GSKK_FN void gsk_drawSprite(GskState S, GskVtx v0, GskVtx v1)
++{
++    uint32_t mx = S.mx;
++    int32_t x0 = sf32_toI32(v0.x, mx) - S.ofx;
++    int32_t y0 = sf32_toI32(v0.y, mx) - S.ofy;
++    int32_t x1 = sf32_toI32(v1.x, mx) - S.ofx;
++    int32_t y1 = sf32_toI32(v1.y, mx) - S.ofy;
++    uint32_t z1 = gsk_d2u32(v1.z, mx);
++    bool flipU = x0 > x1;
++    bool flipV = y0 > y1;
++    if (flipU) { int32_t t = x0; x0 = x1; x1 = t; }
++    if (flipV) { int32_t t = y0; y0 = y1; y1 = t; }
++    int32_t ux0 = x0;
++    int32_t uy0 = y0;
++    int32_t spanX = (x1 - x0 > 1) ? (x1 - x0) : 1;
++    int32_t spanY = (y1 - y0 > 1) ? (y1 - y0) : 1;
++    int32_t ux1 = ux0 + spanX - 1;
++    int32_t uy1 = uy0 + spanY - 1;
++    if (ux1 < S.scX0 || ux0 > S.scX1 || uy1 < S.scY0 || uy0 > S.scY1)
++        return;
++    int32_t dx0 = gsk_clampInt(ux0, S.scX0, S.scX1);
++    int32_t dy0 = gsk_clampInt(uy0, S.scY0, S.scY1);
++    int32_t dx1 = gsk_clampInt(ux1, S.scX0, S.scX1);
++    int32_t dy1 = gsk_clampInt(uy1, S.scY0, S.scY1);
++
++    if (S.tme == 0u)
++    {
++        for (int32_t y = dy0; y <= dy1; ++y)
++            for (int32_t x = dx0; x <= dx1; ++x)
++                gsk_pixel(S, x, y, z1, v1.r, v1.g, v1.b, v1.a, v1.fog);
++        return;
++    }
++
++    uint32_t u0f, v0f, u1f, v1f;
++    if (S.fst != 0u)
++    {
++        u0f = gsk_i2f(int32_t(v0.u >> 4), mx);
++        v0f = gsk_i2f(int32_t(v0.v >> 4), mx);
++        u1f = gsk_i2f(int32_t(v1.u >> 4), mx);
++        v1f = gsk_i2f(int32_t(v1.v >> 4), mx);
++    }
++    else
++    {
++        uint32_t q0 = gsk_fabsQ(v0.q, mx);
++        uint32_t q1 = gsk_fabsQ(v1.q, mx);
++        uint32_t fw = gsk_i2f(S.texW, mx);
++        uint32_t fh = gsk_i2f(S.texH, mx);
++        u0f = sf32_mul(sf32_div(v0.s, q0, mx), fw, mx);
++        v0f = sf32_mul(sf32_div(v0.t, q0, mx), fh, mx);
++        u1f = sf32_mul(sf32_div(v1.s, q1, mx), fw, mx);
++        v1f = sf32_mul(sf32_div(v1.t, q1, mx), fh, mx);
++    }
++    if (flipU && S.er200Flip != 0u) { uint32_t t = u0f; u0f = u1f; u1f = t; }
++    if (flipV && S.er200Flip != 0u) { uint32_t t = v0f; v0f = v1f; v1f = t; }
++    uint32_t spriteW = sf32_maxss(GSK_F_ONE, gsk_i2f(spanX, mx), mx);
++    uint32_t spriteH = sf32_maxss(GSK_F_ONE, gsk_i2f(spanY, mx), mx);
++    uint32_t du = sf32_sub(u1f, u0f, mx);
++    uint32_t dv = sf32_sub(v1f, v0f, mx);
++    bool folded = S.er143 != 0u; // Er143DrawSprite's folded 1 / fabsQ(1.0f)
++
++    for (int32_t y = dy0; y <= dy1; ++y)
++    {
++        uint32_t ty = sf32_div(sf32_add(gsk_i2f(y - uy0, mx), GSK_F_HALF, mx), spriteH, mx);
++        uint32_t texVf = sf32_add(sf32_mul(ty, dv, mx), v0f, mx);
++        uint32_t sampleV = 0u;
++        uint32_t rowT = 0u;
++        if (S.fst != 0u)
++            sampleV = uint32_t(gsk_clampInt(sf32_toI32(sf32_add(sf32_mul(texVf, GSK_F_SIXTEEN, mx), GSK_F_HALF, mx), mx), 0, 0xFFFF));
++        else
++            rowT = sf32_div(texVf, gsk_i2f(S.texH, mx), mx);
++        for (int32_t x = dx0; x <= dx1; ++x)
++        {
++            uint32_t tx = sf32_div(sf32_add(gsk_i2f(x - ux0, mx), GSK_F_HALF, mx), spriteW, mx);
++            uint32_t texUf = sf32_add(sf32_mul(tx, du, mx), u0f, mx);
++            uint32_t texel;
++            if (S.fst != 0u)
++            {
++                uint32_t sampleU = uint32_t(gsk_clampInt(sf32_toI32(sf32_add(sf32_mul(texUf, GSK_F_SIXTEEN, mx), GSK_F_HALF, mx), mx), 0, 0xFFFF));
++                texel = gsk_sample(S, 0u, 0u, GSK_F_ONE, sampleU, sampleV, folded);
++            }
++            else
++            {
++                uint32_t colS = sf32_div(texUf, gsk_i2f(S.texW, mx), mx);
++                texel = gsk_sample(S, colS, rowT, GSK_F_ONE, 0u, 0u, folded);
++            }
++            uint32_t c = gsk_combine(S, v1.r, v1.g, v1.b, v1.a, texel);
++            gsk_pixel(S, x, y, z1, c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu, c >> 24, v1.fog);
++        }
++    }
++}
++
++// DrawLine (original path only): Bresenham, t = step / totalSteps, colour v0 + (v1 - v0) * t with the difference in int
++GSKK_FN uint32_t gsk_lineLerp(uint32_t c0, uint32_t c1, uint32_t t, uint32_t mx)
++{
++    uint32_t d = gsk_i2f(int32_t(c1) - int32_t(c0), mx);
++    return gsk_clampU8(sf32_toI32(sf32_add(sf32_mul(d, t, mx), gsk_i2f(int32_t(c0), mx), mx), mx));
++}
++GSKK_FN void gsk_drawLine(GskState S, GskVtx v0, GskVtx v1)
++{
++    uint32_t mx = S.mx;
++    int32_t x0 = sf32_toI32(v0.x, mx) - S.ofx;
++    int32_t y0 = sf32_toI32(v0.y, mx) - S.ofy;
++    int32_t x1 = sf32_toI32(v1.x, mx) - S.ofx;
++    int32_t y1 = sf32_toI32(v1.y, mx) - S.ofy;
++    int32_t adx = (x1 - x0 < 0) ? (x0 - x1) : (x1 - x0);
++    int32_t ady = (y1 - y0 < 0) ? (y0 - y1) : (y1 - y0);
++    int32_t dx = adx;
++    int32_t dy = -ady;
++    int32_t sx = (x0 < x1) ? 1 : -1;
++    int32_t sy = (y0 < y1) ? 1 : -1;
++    int32_t err = dx + dy;
++    int32_t total = (adx > ady) ? adx : ady;
++    if (total == 0)
++        total = 1;
++    uint32_t ftotal = gsk_i2f(total, mx);
++    uint64_t dz = sf64_sub(v1.z, v0.z, mx);
++    int32_t stepIdx = 0;
++    for (;;)
++    {
++        uint32_t t = sf32_div(gsk_i2f(stepIdx, mx), ftotal, mx);
++        uint32_t r, g, b, a;
++        if (S.iip != 0u)
++        {
++            r = gsk_lineLerp(v0.r, v1.r, t, mx);
++            g = gsk_lineLerp(v0.g, v1.g, t, mx);
++            b = gsk_lineLerp(v0.b, v1.b, t, mx);
++            a = gsk_lineLerp(v0.a, v1.a, t, mx);
++        }
++        else
++        {
++            r = v1.r;
++            g = v1.g;
++            b = v1.b;
++            a = v1.a;
++        }
++        uint64_t z = sf64_add(sf64_mul(dz, sf32_toF64(t, mx), mx), v0.z, mx);
++        uint32_t fog = gsk_lineLerp(v0.fog, v1.fog, t, mx);
++        gsk_pixel(S, x0, y0, gsk_d2u32(z, mx), r, g, b, a, fog);
++        if (x0 == x1 && y0 == y1)
++            break;
++        int32_t e2 = 2 * err;
++        if (e2 >= dy)
++        {
++            err += dy;
++            x0 += sx;
++        }
++        if (e2 <= dx)
++        {
++            err += dx;
++            y0 += sy;
++        }
++        ++stepIdx;
++    }
++}
++
++GSKK_FN void gsk_drawPoint(GskState S, GskVtx v)
++{
++    uint32_t mx = S.mx;
++    gsk_pixel(S, sf32_toI32(v.x, mx) - S.ofx, sf32_toI32(v.y, mx) - S.ofy, gsk_d2u32(v.z, mx), v.r, v.g, v.b, v.a, v.fog);
++}
++
++// ---- CLUT loads (GSCpuBackend::LoadClut / LoadClutUnlocked) -------------------------------------------------------
++// The CLD decision (host side): returns true when the load runs; updates the CBP0 / CBP1 registers as the reference.
++GSKK_FN bool gsk_clutDecide(uint32_t tpsm, uint32_t cld, uint32_t cbp, GSK_INOUT(uint32_t) cbp0, GSK_INOUT(uint32_t) cbp1)
++{
++    if (!gsk_is4bit(tpsm) && !gsk_is8bit(tpsm))
++        return false;
++    if (cld == 1u)
++        return true;
++    if (cld == 2u) { cbp0 = cbp; return true; }
++    if (cld == 3u) { cbp1 = cbp; return true; }
++    if (cld == 4u) { if (cbp0 == cbp) return false; cbp0 = cbp; return true; }
++    if (cld == 5u) { if (cbp1 == cbp) return false; cbp1 = cbp; return true; }
++    return false;
++}
++
++// One load: entries read through the texture page cache in entry order.
++GSKK_FN void gsk_clutLoad(uint32_t tpsm, uint32_t cpsm, uint32_t csm, uint32_t csa, uint32_t cbp, uint32_t cbw, uint32_t cou, uint32_t cov)
++{
++    bool fourBit = gsk_is4bit(tpsm);
++    bool sixteen = cpsm == GSK_PSM_CT16 || cpsm == GSK_PSM_CT16S;
++    bool thirtyTwo = cpsm == GSK_PSM_CT32 || cpsm == GSK_PSM_CT24;
++    if (!sixteen && !thirtyTwo)
++        return;
++    uint32_t count = fourBit ? 16u : 256u;
++    uint32_t csaMask = sixteen ? 0x1Fu : 0x0Fu;
++    uint32_t dbase = (csa & csaMask) << 4;
++    bool suffix = csm == 0u && thirtyTwo && !fourBit;
++    uint32_t first = suffix ? dbase : 0u;
++    for (uint32_t e = first; e < count; ++e)
++    {
++        uint32_t sx;
++        uint32_t sy;
++        uint32_t sw = 1u;
++        if (csm == 0u)
++        {
++            uint32_t si = (e & ~0x18u) | ((e & 0x08u) << 1) | ((e & 0x10u) >> 1);
++            sx = si & 0x0Fu;
++            sy = si >> 4;
++        }
++        else
++        {
++            sw = (cbw != 0u) ? cbw : 1u;
++            sx = (cou << 4) + e;
++            sy = cov;
++        }
++        uint32_t raw = gsk_texRead(cpsm, cbp, sw, sx, sy);
++        uint32_t d = (suffix ? e : (dbase + e)) & (sixteen ? 0x1FFu : 0x0FFu);
++        if (sixteen)
++            gsk_clutStore(d, raw & 0xFFFFu);
++        else
++        {
++            gsk_clutStore(d, raw & 0xFFFFu);
++            gsk_clutStore(d + 256u, raw >> 16);
++        }
++    }
++}
++
++#endif // GS_EXACT_KERNEL_H
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_softfloat.h b/ps2xRuntime/src/lib/gs/gpu/gs_softfloat.h
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_softfloat.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_softfloat.h	2026-11-29 18:05:01.739315300 -0500
+@@ -0,0 +1,588 @@
++// ER-276 local (Ringsmith): soft float for the exact GS kernel (ER-144's design, docs/gs_compute_design.md 4.2, "SF").
++//
++// x86 SSE scalar arithmetic reproduced with integer operations only, so the same source gives the same bits on the
++// CPU (C++) and on any Vulkan GPU (GLSL with GL_EXT_shader_explicit_arithmetic_types / _int64): binary32 add, sub,
++// mul, div; binary64 add, sub, mul; the comiss / ucomisd compares; minss / maxss; cvttss2si, cvtsi2ss (= cvtdq2ps),
++// cvtss2sd (= cvtps2pd), cvttsd2si with a 64-bit destination; floorf / ceilf (the CRT functions, which run roundss on
++// this machine) and fabs (andps). Every function takes the MXCSR control bits (`mx`): RC (bits 13-14), FTZ (bit 15),
++// DAZ (bit 6). Exception flags are not modelled (the GS reference never reads them).
++//
++// Semantics (Intel SDM; checked against the host CPU by tools/recomp/er276_softfloat_tests.cpp in every MXCSR mode):
++// - DAZ turns a denormal source operand into a zero of the same sign (arithmetic, compares, conversions, min / max).
++// - FTZ returns a zero of the result's sign when the result is tiny (detected after rounding, as SSE does).
++// - NaNs: an SNaN is quieted; with two operands, the first operand's NaN wins, else the second's; an invalid
++//   operation (inf - inf, 0 x inf, 0 / 0, inf / inf) gives the default NaN 0xFFC00000 (0xFFF8000000000000).
++// - Conversions to integers truncate; NaN or out of range gives the "integer indefinite" 0x80000000 / 1 << 63.
++// Nothing is copied from another library; the structure (round bits, sticky shifts) is the textbook one.
++//
++// Common subset rules (C++ and GLSL): only uint32_t / int32_t / uint64_t / int64_t / bool, functional casts
++// (`uint32_t(x)`), no pointers, references only through GSK_INOUT, no overloads, no recursion, no `const` locals.
++
++#ifndef GS_SOFTFLOAT_H
++#define GS_SOFTFLOAT_H
++
++#ifdef __cplusplus
++#include <cstdint>
++#define GSK_FN static inline
++#define GSK_INOUT(T) T &
++#define GSK_U64(x) uint64_t(x##ull)
++#else
++#define GSK_FN
++#define GSK_INOUT(T) inout T
++#define GSK_U64(x) uint64_t(x##ul)
++#endif
++
++// ---- MXCSR control bits -------------------------------------------------------------------------------------------
++#define SF_RNE 0u
++#define SF_RDN 1u
++#define SF_RUP 2u
++#define SF_RTZ 3u
++
++GSK_FN uint32_t sf_rc(uint32_t mx) { return (mx >> 13) & 3u; }
++GSK_FN bool sf_ftz(uint32_t mx) { return (mx & 0x8000u) != 0u; }
++GSK_FN bool sf_daz(uint32_t mx) { return (mx & 0x40u) != 0u; }
++
++// ---- integer helpers ----------------------------------------------------------------------------------------------
++GSK_FN uint32_t sf_clz32(uint32_t x)
++{
++    if (x == 0u)
++        return 32u;
++    uint32_t n = 0u;
++    if ((x & 0xFFFF0000u) == 0u) { n += 16u; x <<= 16; }
++    if ((x & 0xFF000000u) == 0u) { n += 8u; x <<= 8; }
++    if ((x & 0xF0000000u) == 0u) { n += 4u; x <<= 4; }
++    if ((x & 0xC0000000u) == 0u) { n += 2u; x <<= 2; }
++    if ((x & 0x80000000u) == 0u) { n += 1u; }
++    return n;
++}
++
++GSK_FN uint32_t sf_clz64(uint64_t x)
++{
++    uint32_t hi = uint32_t(x >> 32);
++    if (hi != 0u)
++        return sf_clz32(hi);
++    return 32u + sf_clz32(uint32_t(x));
++}
++
++// Shift right, OR-ing every bit shifted out into bit 0 (the sticky bit).
++GSK_FN uint64_t sf_srj64(uint64_t a, uint32_t dist)
++{
++    if (dist == 0u)
++        return a;
++    if (dist < 64u)
++        return (a >> dist) | (((a << (64u - dist)) != GSK_U64(0)) ? GSK_U64(1) : GSK_U64(0));
++    return (a != GSK_U64(0)) ? GSK_U64(1) : GSK_U64(0);
++}
++
++// ---- binary32 -----------------------------------------------------------------------------------------------------
++#define SF32_DEFAULT_NAN 0xFFC00000u
++
++GSK_FN bool sf32_isnan(uint32_t a) { return (a & 0x7FFFFFFFu) > 0x7F800000u; }
++GSK_FN uint32_t sf32_quiet(uint32_t a) { return a | 0x00400000u; }
++GSK_FN uint32_t sf32_nan2(uint32_t a, uint32_t b) { return sf32_isnan(a) ? sf32_quiet(a) : sf32_quiet(b); }
++GSK_FN uint32_t sf32_fabs(uint32_t a) { return a & 0x7FFFFFFFu; } // andps: bitwise, DAZ does not apply
++
++GSK_FN uint32_t sf32_daz(uint32_t a, uint32_t mx)
++{
++    if (sf_daz(mx) && (a & 0x7F800000u) == 0u)
++        return a & 0x80000000u;
++    return a;
++}
++
++// Rounds and packs. `e` is the biased exponent minus one, `sig` has its leading one at bit 30 and 7 round bits.
++GSK_FN uint32_t sf32_roundPack(uint32_t sgn, int32_t e, uint32_t sig, uint32_t mx)
++{
++    uint32_t rm = sf_rc(mx);
++    uint32_t inc = 0x40u;
++    if (rm == SF_RTZ)
++        inc = 0u;
++    else if (rm == SF_RDN)
++        inc = (sgn != 0u) ? 0x7Fu : 0u;
++    else if (rm == SF_RUP)
++        inc = (sgn != 0u) ? 0u : 0x7Fu;
++
++    if (uint32_t(e) >= 0xFDu)
++    {
++        if (e < 0)
++        {
++            bool tiny = (e < -1) || (sig + inc < 0x80000000u);
++            sig = uint32_t(sf_srj64(uint64_t(sig), uint32_t(-e)));
++            e = 0;
++            if (tiny && sf_ftz(mx))
++                return sgn << 31;
++        }
++        else if (e > 0xFD || sig + inc >= 0x80000000u)
++        {
++            return ((sgn << 31) | 0x7F800000u) - ((inc == 0u) ? 1u : 0u);
++        }
++    }
++    uint32_t roundBits = sig & 0x7Fu;
++    sig = (sig + inc) >> 7;
++    if (rm == SF_RNE && roundBits == 0x40u)
++        sig &= ~1u;
++    if (sig == 0u)
++        e = 0;
++    return (sgn << 31) + (uint32_t(e) << 23) + sig;
++}
++
++// value = S x 2^scale (S != 0), rounded to binary32.
++GSK_FN uint32_t sf32_normRoundPack(uint32_t sgn, int32_t scale, uint64_t S, uint32_t mx)
++{
++    int32_t p = 63 - int32_t(sf_clz64(S));
++    int32_t e = p + scale + 126;
++    uint32_t sig;
++    if (p >= 30)
++        sig = uint32_t(sf_srj64(S, uint32_t(p - 30)));
++    else
++        sig = uint32_t(S << uint32_t(30 - p));
++    return sf32_roundPack(sgn, e, sig, mx);
++}
++
++// Unpacks a finite non-zero magnitude: value = m x 2^(e - 150), m < 2^24 (denormals: e = 1, no implicit bit).
++GSK_FN uint32_t sf32_mant(uint32_t a)
++{
++    uint32_t ex = (a >> 23) & 0xFFu;
++    return (ex == 0u) ? (a & 0x7FFFFFu) : ((a & 0x7FFFFFu) | 0x800000u);
++}
++GSK_FN int32_t sf32_exp(uint32_t a)
++{
++    uint32_t ex = (a >> 23) & 0xFFu;
++    return (ex == 0u) ? 1 : int32_t(ex);
++}
++
++GSK_FN uint32_t sf32_addCore(uint32_t a, uint32_t b, bool negB, uint32_t mx)
++{
++    a = sf32_daz(a, mx);
++    b = sf32_daz(b, mx);
++    if (sf32_isnan(a) || sf32_isnan(b))
++        return sf32_nan2(a, b);
++    if (negB)
++        b ^= 0x80000000u;
++    uint32_t sa = a >> 31;
++    uint32_t sb = b >> 31;
++    uint32_t ma = a & 0x7FFFFFFFu;
++    uint32_t mb = b & 0x7FFFFFFFu;
++    if (ma == 0x7F800000u || mb == 0x7F800000u)
++    {
++        if (ma == 0x7F800000u && mb == 0x7F800000u && sa != sb)
++            return SF32_DEFAULT_NAN;
++        return (ma == 0x7F800000u) ? a : b;
++    }
++    if (ma == 0u && mb == 0u)
++    {
++        if (sa == sb)
++            return a;
++        return (sf_rc(mx) == SF_RDN) ? 0x80000000u : 0u;
++    }
++    // order so that |a| >= |b|
++    if (mb > ma)
++    {
++        uint32_t t = a; a = b; b = t;
++        t = sa; sa = sb; sb = t;
++        t = ma; ma = mb; mb = t;
++    }
++    int32_t ea = sf32_exp(a);
++    int32_t eb = sf32_exp(b);
++    uint64_t A = uint64_t(sf32_mant(a)) << 38;
++    uint64_t B = sf_srj64(uint64_t(sf32_mant(b)) << 38, uint32_t(ea - eb));
++    uint64_t S;
++    if (sa == sb)
++        S = A + B;
++    else
++    {
++        S = A - B;
++        if (S == GSK_U64(0))
++            return (sf_rc(mx) == SF_RDN) ? 0x80000000u : 0u;
++    }
++    return sf32_normRoundPack(sa, ea - 188, S, mx);
++}
++
++GSK_FN uint32_t sf32_add(uint32_t a, uint32_t b, uint32_t mx) { return sf32_addCore(a, b, false, mx); }
++GSK_FN uint32_t sf32_sub(uint32_t a, uint32_t b, uint32_t mx) { return sf32_addCore(a, b, true, mx); }
++
++GSK_FN uint32_t sf32_mul(uint32_t a, uint32_t b, uint32_t mx)
++{
++    a = sf32_daz(a, mx);
++    b = sf32_daz(b, mx);
++    if (sf32_isnan(a) || sf32_isnan(b))
++        return sf32_nan2(a, b);
++    uint32_t sgn = (a ^ b) >> 31;
++    uint32_t ma = a & 0x7FFFFFFFu;
++    uint32_t mb = b & 0x7FFFFFFFu;
++    if (ma == 0x7F800000u || mb == 0x7F800000u)
++    {
++        if (ma == 0u || mb == 0u)
++            return SF32_DEFAULT_NAN;
++        return (sgn << 31) | 0x7F800000u;
++    }
++    if (ma == 0u || mb == 0u)
++        return sgn << 31;
++    uint64_t P = uint64_t(sf32_mant(a)) * uint64_t(sf32_mant(b));
++    return sf32_normRoundPack(sgn, sf32_exp(a) + sf32_exp(b) - 300, P, mx);
++}
++
++GSK_FN uint32_t sf32_div(uint32_t a, uint32_t b, uint32_t mx)
++{
++    a = sf32_daz(a, mx);
++    b = sf32_daz(b, mx);
++    if (sf32_isnan(a) || sf32_isnan(b))
++        return sf32_nan2(a, b);
++    uint32_t sgn = (a ^ b) >> 31;
++    uint32_t ma = a & 0x7FFFFFFFu;
++    uint32_t mb = b & 0x7FFFFFFFu;
++    if (ma == 0x7F800000u)
++        return (mb == 0x7F800000u) ? SF32_DEFAULT_NAN : ((sgn << 31) | 0x7F800000u);
++    if (mb == 0x7F800000u)
++        return sgn << 31;
++    if (mb == 0u)
++        return (ma == 0u) ? SF32_DEFAULT_NAN : ((sgn << 31) | 0x7F800000u);
++    if (ma == 0u)
++        return sgn << 31;
++    // normalise both significands to 24 bits so the quotient has at least 40 bits
++    uint32_t na = sf32_mant(a);
++    uint32_t nb = sf32_mant(b);
++    int32_t ea = sf32_exp(a);
++    int32_t eb = sf32_exp(b);
++    uint32_t sha = sf_clz32(na) - 8u;
++    uint32_t shb = sf_clz32(nb) - 8u;
++    na <<= sha;
++    nb <<= shb;
++    ea -= int32_t(sha);
++    eb -= int32_t(shb);
++    uint64_t N = uint64_t(na) << 40;
++    uint64_t Q = N / uint64_t(nb);
++    uint64_t R = N - Q * uint64_t(nb);
++    if (R != GSK_U64(0))
++        Q |= GSK_U64(1);
++    return sf32_normRoundPack(sgn, ea - eb - 40, Q, mx);
++}
++
++// comiss-based ordered compares (NaN: false); -0 == +0; DAZ applies.
++GSK_FN int32_t sf32_key(uint32_t a)
++{
++    int32_t m = int32_t(a & 0x7FFFFFFFu);
++    return ((a >> 31) != 0u) ? -m : m;
++}
++GSK_FN bool sf32_gt(uint32_t a, uint32_t b, uint32_t mx)
++{
++    a = sf32_daz(a, mx);
++    b = sf32_daz(b, mx);
++    if (sf32_isnan(a) || sf32_isnan(b))
++        return false;
++    return sf32_key(a) > sf32_key(b);
++}
++GSK_FN bool sf32_ge(uint32_t a, uint32_t b, uint32_t mx)
++{
++    a = sf32_daz(a, mx);
++    b = sf32_daz(b, mx);
++    if (sf32_isnan(a) || sf32_isnan(b))
++        return false;
++    return sf32_key(a) >= sf32_key(b);
++}
++GSK_FN bool sf32_lt(uint32_t a, uint32_t b, uint32_t mx) { return sf32_gt(b, a, mx); }
++
++// minss a, b = (a < b) ? a : b; maxss a, b = (a > b) ? a : b (the second operand on NaN or equality).
++GSK_FN uint32_t sf32_minss(uint32_t a, uint32_t b, uint32_t mx)
++{
++    uint32_t da = sf32_daz(a, mx);
++    uint32_t db = sf32_daz(b, mx);
++    return sf32_gt(db, da, mx) ? da : db;
++}
++GSK_FN uint32_t sf32_maxss(uint32_t a, uint32_t b, uint32_t mx)
++{
++    uint32_t da = sf32_daz(a, mx);
++    uint32_t db = sf32_daz(b, mx);
++    return sf32_gt(da, db, mx) ? da : db;
++}
++
++// cvttss2si r32
++GSK_FN int32_t sf32_toI32(uint32_t a, uint32_t mx)
++{
++    a = sf32_daz(a, mx);
++    uint32_t ex = (a >> 23) & 0xFFu;
++    if (ex < 127u)
++        return 0;
++    if (ex >= 158u) // |a| >= 2^31, Inf, NaN
++        return int32_t(0x80000000u);
++    uint32_t m = (a & 0x7FFFFFu) | 0x800000u;
++    uint32_t v = (ex >= 150u) ? (m << (ex - 150u)) : (m >> (150u - ex));
++    return ((a >> 31) != 0u) ? -int32_t(v) : int32_t(v);
++}
++
++// cvtsi2ss r32 / cvtdq2ps
++GSK_FN uint32_t sf32_fromI32(int32_t i, uint32_t mx)
++{
++    if (i == 0)
++        return 0u;
++    uint32_t sgn = (i < 0) ? 1u : 0u;
++    uint32_t mag = (sgn != 0u) ? (0u - uint32_t(i)) : uint32_t(i);
++    return sf32_normRoundPack(sgn, 0, uint64_t(mag), mx);
++}
++
++// floorf / ceilf (roundss imm 9 / 0xA: precision exception suppressed, RC ignored, DAZ applies)
++GSK_FN uint32_t sf32_roundInt(uint32_t a, bool up, uint32_t mx)
++{
++    a = sf32_daz(a, mx);
++    if (sf32_isnan(a))
++        return sf32_quiet(a);
++    uint32_t sgn = a >> 31;
++    uint32_t ex = (a >> 23) & 0xFFu;
++    if (ex >= 150u) // integral already, or Inf
++        return a;
++    if ((a & 0x7FFFFFFFu) == 0u)
++        return a;
++    if (ex < 127u) // 0 < |a| < 1
++    {
++        if (up)
++            return (sgn != 0u) ? 0x80000000u : 0x3F800000u;
++        return (sgn != 0u) ? 0xBF800000u : 0u;
++    }
++    uint32_t fracMask = 0x7FFFFFu >> (ex - 127u);
++    if ((a & fracMask) == 0u)
++        return a;
++    uint32_t t = a & ~fracMask; // truncated toward zero
++    bool away = up ? (sgn == 0u) : (sgn != 0u);
++    if (away)
++        t += fracMask + 1u; // next integer away from zero (a carry into the exponent is right)
++    return t;
++}
++GSK_FN uint32_t sf32_floor(uint32_t a, uint32_t mx) { return sf32_roundInt(a, false, mx); }
++GSK_FN uint32_t sf32_ceil(uint32_t a, uint32_t mx) { return sf32_roundInt(a, true, mx); }
++
++// ---- binary64 -----------------------------------------------------------------------------------------------------
++#define SF64_DEFAULT_NAN GSK_U64(0xFFF8000000000000)
++#define SF64_INF GSK_U64(0x7FF0000000000000)
++#define SF64_ABS GSK_U64(0x7FFFFFFFFFFFFFFF)
++#define SF64_SIGN GSK_U64(0x8000000000000000)
++#define SF64_FRAC GSK_U64(0x000FFFFFFFFFFFFF)
++#define SF64_HIDDEN GSK_U64(0x0010000000000000)
++
++GSK_FN bool sf64_isnan(uint64_t a) { return (a & SF64_ABS) > SF64_INF; }
++GSK_FN uint64_t sf64_quiet(uint64_t a) { return a | GSK_U64(0x0008000000000000); }
++GSK_FN uint64_t sf64_nan2(uint64_t a, uint64_t b) { return sf64_isnan(a) ? sf64_quiet(a) : sf64_quiet(b); }
++
++GSK_FN uint64_t sf64_daz(uint64_t a, uint32_t mx)
++{
++    if (sf_daz(mx) && (a & SF64_INF) == GSK_U64(0))
++        return a & SF64_SIGN;
++    return a;
++}
++
++// `e` biased exponent minus one, `sig` leading one at bit 62, 10 round bits.
++GSK_FN uint64_t sf64_roundPack(uint32_t sgn, int32_t e, uint64_t sig, uint32_t mx)
++{
++    uint32_t rm = sf_rc(mx);
++    uint64_t inc = GSK_U64(0x200);
++    if (rm == SF_RTZ)
++        inc = GSK_U64(0);
++    else if (rm == SF_RDN)
++        inc = (sgn != 0u) ? GSK_U64(0x3FF) : GSK_U64(0);
++    else if (rm == SF_RUP)
++        inc = (sgn != 0u) ? GSK_U64(0) : GSK_U64(0x3FF);
++    uint64_t s64 = uint64_t(sgn) << 63;
++
++    if (uint32_t(e) >= 0x7FDu)
++    {
++        if (e < 0)
++        {
++            bool tiny = (e < -1) || (sig + inc < SF64_SIGN);
++            sig = sf_srj64(sig, uint32_t(-e));
++            e = 0;
++            if (tiny && sf_ftz(mx))
++                return s64;
++        }
++        else if (e > 0x7FD || sig + inc >= SF64_SIGN)
++        {
++            return (s64 | SF64_INF) - ((inc == GSK_U64(0)) ? GSK_U64(1) : GSK_U64(0));
++        }
++    }
++    uint64_t roundBits = sig & GSK_U64(0x3FF);
++    sig = (sig + inc) >> 10;
++    if (rm == SF_RNE && roundBits == GSK_U64(0x200))
++        sig &= ~GSK_U64(1);
++    if (sig == GSK_U64(0))
++        e = 0;
++    return s64 + (uint64_t(uint32_t(e)) << 52) + sig;
++}
++
++// value = (hi x 2^64 + lo) x 2^scale, not zero.
++GSK_FN uint64_t sf64_normRoundPack128(uint32_t sgn, int32_t scale, uint64_t hi, uint64_t lo, uint32_t mx)
++{
++    if (hi == GSK_U64(0))
++    {
++        // value = lo x 2^scale
++        int32_t p = 63 - int32_t(sf_clz64(lo));
++        int32_t e = p + scale + 1022;
++        uint64_t sig;
++        if (p >= 62)
++            sig = sf_srj64(lo, uint32_t(p - 62));
++        else
++            sig = lo << uint32_t(62 - p);
++        return sf64_roundPack(sgn, e, sig, mx);
++    }
++    int32_t ph = 63 - int32_t(sf_clz64(hi)); // leading bit at 64 + ph
++    int32_t e = 64 + ph + scale + 1022;
++    // shift the 128-bit value right by (64 + ph - 62) = ph + 2, jamming
++    uint32_t sh = uint32_t(ph + 2); // 2..65
++    uint64_t sig;
++    if (sh < 64u)
++    {
++        sig = (hi << (64u - sh)) | (lo >> sh);
++        if ((lo << (64u - sh)) != GSK_U64(0))
++            sig |= GSK_U64(1);
++    }
++    else
++    {
++        sig = hi >> (sh - 64u);
++        uint64_t lost = (sh == 64u) ? GSK_U64(0) : (hi << (128u - sh));
++        if (lost != GSK_U64(0) || lo != GSK_U64(0))
++            sig |= GSK_U64(1);
++    }
++    return sf64_roundPack(sgn, e, sig, mx);
++}
++
++GSK_FN uint64_t sf64_mant(uint64_t a)
++{
++    uint64_t ex = (a >> 52) & GSK_U64(0x7FF);
++    return (ex == GSK_U64(0)) ? (a & SF64_FRAC) : ((a & SF64_FRAC) | SF64_HIDDEN);
++}
++GSK_FN int32_t sf64_exp(uint64_t a)
++{
++    int32_t ex = int32_t((a >> 52) & GSK_U64(0x7FF));
++    return (ex == 0) ? 1 : ex;
++}
++
++GSK_FN uint64_t sf64_addCore(uint64_t a, uint64_t b, bool negB, uint32_t mx)
++{
++    a = sf64_daz(a, mx);
++    b = sf64_daz(b, mx);
++    if (sf64_isnan(a) || sf64_isnan(b))
++        return sf64_nan2(a, b);
++    if (negB)
++        b ^= SF64_SIGN;
++    uint32_t sa = uint32_t(a >> 63);
++    uint32_t sb = uint32_t(b >> 63);
++    uint64_t ma = a & SF64_ABS;
++    uint64_t mb = b & SF64_ABS;
++    if (ma == SF64_INF || mb == SF64_INF)
++    {
++        if (ma == SF64_INF && mb == SF64_INF && sa != sb)
++            return SF64_DEFAULT_NAN;
++        return (ma == SF64_INF) ? a : b;
++    }
++    if (ma == GSK_U64(0) && mb == GSK_U64(0))
++    {
++        if (sa == sb)
++            return a;
++        return (sf_rc(mx) == SF_RDN) ? SF64_SIGN : GSK_U64(0);
++    }
++    if (mb > ma)
++    {
++        uint64_t t = a; a = b; b = t;
++        uint32_t ts = sa; sa = sb; sb = ts;
++    }
++    int32_t ea = sf64_exp(a);
++    int32_t eb = sf64_exp(b);
++    uint64_t A = sf64_mant(a) << 9;
++    uint64_t B = sf_srj64(sf64_mant(b) << 9, uint32_t(ea - eb));
++    uint64_t S;
++    if (sa == sb)
++        S = A + B;
++    else
++    {
++        S = A - B;
++        if (S == GSK_U64(0))
++            return (sf_rc(mx) == SF_RDN) ? SF64_SIGN : GSK_U64(0);
++    }
++    // value = S x 2^(ea - 1075 - 9)
++    return sf64_normRoundPack128(sa, ea - 1084, GSK_U64(0), S, mx);
++}
++
++GSK_FN uint64_t sf64_add(uint64_t a, uint64_t b, uint32_t mx) { return sf64_addCore(a, b, false, mx); }
++GSK_FN uint64_t sf64_sub(uint64_t a, uint64_t b, uint32_t mx) { return sf64_addCore(a, b, true, mx); }
++
++GSK_FN uint64_t sf64_mul(uint64_t a, uint64_t b, uint32_t mx)
++{
++    a = sf64_daz(a, mx);
++    b = sf64_daz(b, mx);
++    if (sf64_isnan(a) || sf64_isnan(b))
++        return sf64_nan2(a, b);
++    uint32_t sgn = uint32_t((a ^ b) >> 63);
++    uint64_t ma = a & SF64_ABS;
++    uint64_t mb = b & SF64_ABS;
++    if (ma == SF64_INF || mb == SF64_INF)
++    {
++        if (ma == GSK_U64(0) || mb == GSK_U64(0))
++            return SF64_DEFAULT_NAN;
++        return (uint64_t(sgn) << 63) | SF64_INF;
++    }
++    if (ma == GSK_U64(0) || mb == GSK_U64(0))
++        return uint64_t(sgn) << 63;
++    uint64_t x = sf64_mant(a);
++    uint64_t y = sf64_mant(b);
++    // 128-bit product from 32-bit limbs
++    uint64_t x0 = x & GSK_U64(0xFFFFFFFF), x1 = x >> 32;
++    uint64_t y0 = y & GSK_U64(0xFFFFFFFF), y1 = y >> 32;
++    uint64_t p00 = x0 * y0;
++    uint64_t p01 = x0 * y1;
++    uint64_t p10 = x1 * y0;
++    uint64_t p11 = x1 * y1;
++    uint64_t mid = (p00 >> 32) + (p01 & GSK_U64(0xFFFFFFFF)) + (p10 & GSK_U64(0xFFFFFFFF));
++    uint64_t lo = (p00 & GSK_U64(0xFFFFFFFF)) | (mid << 32);
++    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
++    // value = P x 2^(ea + eb - 2150)
++    return sf64_normRoundPack128(sgn, sf64_exp(a) + sf64_exp(b) - 2150, hi, lo, mx);
++}
++
++// ucomisd equality (ZF = 1 and PF = 0): ordered and equal; -0 == +0; DAZ applies.
++GSK_FN bool sf64_eq(uint64_t a, uint64_t b, uint32_t mx)
++{
++    a = sf64_daz(a, mx);
++    b = sf64_daz(b, mx);
++    if (sf64_isnan(a) || sf64_isnan(b))
++        return false;
++    if (((a | b) & SF64_ABS) == GSK_U64(0))
++        return true;
++    return a == b;
++}
++
++// cvtss2sd / cvtps2pd: exact; DAZ applies; an SNaN is quieted.
++GSK_FN uint64_t sf32_toF64(uint32_t a, uint32_t mx)
++{
++    a = sf32_daz(a, mx);
++    uint64_t s64 = uint64_t(a >> 31) << 63;
++    uint32_t ex = (a >> 23) & 0xFFu;
++    uint32_t fr = a & 0x7FFFFFu;
++    if (ex == 0xFFu)
++    {
++        if (fr == 0u)
++            return s64 | SF64_INF;
++        return s64 | SF64_INF | GSK_U64(0x0008000000000000) | (uint64_t(fr) << 29);
++    }
++    if (ex == 0u)
++    {
++        if (fr == 0u)
++            return s64;
++        uint32_t sh = sf_clz32(fr) - 8u; // bring the leading one to bit 23
++        fr <<= sh;
++        int32_t e = 1 - int32_t(sh);
++        return s64 | (uint64_t(uint32_t(e - 127 + 1023)) << 52) | (uint64_t(fr & 0x7FFFFFu) << 29);
++    }
++    return s64 | (uint64_t(ex - 127u + 1023u) << 52) | (uint64_t(fr) << 29);
++}
++
++// cvttsd2si r64: truncation; NaN or out of range gives 1 << 63. Returned as the raw 64-bit pattern.
++GSK_FN uint64_t sf64_toI64(uint64_t a, uint32_t mx)
++{
++    a = sf64_daz(a, mx);
++    uint32_t ex = uint32_t((a >> 52) & GSK_U64(0x7FF));
++    if (ex < 1023u)
++        return GSK_U64(0);
++    if (ex >= 1086u) // |a| >= 2^63, Inf, NaN
++        return SF64_SIGN;
++    uint64_t m = (a & SF64_FRAC) | SF64_HIDDEN;
++    uint64_t v = (ex >= 1075u) ? (m << (ex - 1075u)) : (m >> (1075u - ex));
++    return ((a >> 63) != GSK_U64(0)) ? (GSK_U64(0) - v) : v;
++}
++
++#endif // GS_SOFTFLOAT_H
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-29 18:05:01.471077100 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp	2026-11-29 18:05:01.657149200 -0500
+@@ -548,6 +548,7 @@
+         }
+     }
+     m_er143Fast = Er143ModeFromEnv() != Er143Mode::Off; // ER-143 local
++    m_er276Mode = Er276ModeFromEnv();                   // ER-276 local
+     Reset();
+ }
+ 
+@@ -582,6 +583,8 @@
+     m_transferState.direction = 3u;
+     m_localToHostBuffer.clear();
+     m_localToHostReadPos = 0u;
++    if (m_er276Mode == Er276Mode::Count)
++        Er276Event(6, nullptr, nullptr); // ER-276 local
+ }
+ 
+ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
+@@ -597,6 +600,11 @@
+     std::lock_guard<std::mutex> lock(m_mutex);
+     if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
+         return;
++    if (m_er276Mode != Er276Mode::Off) // ER-276 local: the CLD decision and the load through the shared kernel
++    {
++        Er276LoadClut(tex0, texclut);
++        return;
++    }
+ 
+     switch (tex0.cld)
+     {
+@@ -688,6 +696,8 @@
+     std::lock_guard<std::mutex> lock(m_mutex);
+     m_texturePageCache.Settle(m_vram); // ER-143 local
+     m_texturePageCache.Invalidate();
++    if (m_er276Mode == Er276Mode::Count)
++        Er276Event(2, nullptr, nullptr); // ER-276 local
+ }
+ 
+ void GSCpuBackend::Sync(GSSyncReason)
+@@ -698,6 +708,8 @@
+ uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
++    if (m_er276Mode == Er276Mode::Count)
++        Er276Event(7, nullptr, nullptr); // ER-276 local
+     return ReadVramUnlocked(psm, base, bw, x, y);
+ }
+ 
+@@ -741,6 +753,8 @@
+     }
+     out.resize(m_vramSize);
+     std::memcpy(out.data(), m_vram, m_vramSize);
++    if (m_er276Mode == Er276Mode::Count)
++        Er276Event(4, nullptr, nullptr); // ER-276 local
+ }
+ 
+ GSTransferSnapshot GSCpuBackend::GetTransferSnapshot() const
+@@ -940,6 +954,13 @@
+         }
+     });
+ 
++    // ER-276 local: the diagnostic path draws every primitive through the shared exact kernel (PS2X_GS_KERNEL).
++    if (m_er276Mode != Er276Mode::Off)
++    {
++        Er276Draw(batch);
++        return;
++    }
++
+     // ER-143 local: the faster rasteriser takes the sprites and triangles it covers (same output); the rest as before.
+     if (m_er143Fast && Er143Draw(batch))
+         return;
+@@ -1637,6 +1658,8 @@
+     m_transferState.copiedPixels = 0u;
+     m_transferState.direction = command.direction;
+     m_transferState.localToHostPendingBytes = 0u;
++    if (m_er276Mode == Er276Mode::Count)
++        Er276Event(1, &command, nullptr); // ER-276 local
+ 
+     if (command.direction == 2u)
+         PerformLocalToLocalTransfer();
+@@ -2092,6 +2115,8 @@
+     const size_t count = std::min<size_t>(maxBytes, m_localToHostBuffer.size() - m_localToHostReadPos);
+     std::memcpy(dst, m_localToHostBuffer.data() + m_localToHostReadPos, count);
+     m_localToHostReadPos += count;
++    if (m_er276Mode == Er276Mode::Count)
++        Er276Event(5, nullptr, nullptr); // ER-276 local
+     m_transferState.localToHostPendingBytes = m_localToHostBuffer.size() - m_localToHostReadPos;
+     return static_cast<uint32_t>(count);
+ }
+@@ -2117,6 +2142,8 @@
+     std::lock_guard<std::mutex> lock(m_mutex);
+     if (!m_vram || !ClearFramebufferWrites(context))
+         return false;
++    if (m_er276Mode == Er276Mode::Count)
++        Er276Event(3, nullptr, &context); // ER-276 local
+ 
+     const uint32_t x0 = context.scissor.x0;
+     const uint32_t x1 = std::max<uint32_t>(x0, context.scissor.x1);
+@@ -2414,3 +2441,6 @@
+ 
+ // ER-145 local (Ringsmith): the presenter's latch with less work.
+ #include "er145_gs_present.inl"
++
++// ER-276 local (Ringsmith): the diagnostic backend of ER-144's exact compute renderer (the shared kernel on the CPU).
++#include "gpu/er276_kernel_backend.inl"
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-29 18:05:01.543718800 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-29 18:05:01.698443800 -0500
+@@ -2404,6 +2404,8 @@
+         s_announced = true;
+         std::cerr << "[er143] rasteriser: " << GSCpuBackend::Er143ModeName(er143Mode) << std::endl;
+         std::cerr << "[er145] presenter: " << GSCpuBackend::Er145ModeName(GSCpuBackend::Er145ModeFromEnv()) << std::endl;
++        if (GSCpuBackend::Er276ModeFromEnv() != GSCpuBackend::Er276Mode::Off) // ER-276 local
++            std::cerr << "[er276] draws: " << GSCpuBackend::Er276ModeName(GSCpuBackend::Er276ModeFromEnv()) << std::endl;
+         std::cerr << "[er141] GS thread: " << er141::modeName(mode);
+         if (mode != er141::Mode::Off && !supported)
+             std::cerr << "; not supported by this raster backend, single thread";
+@@ -2420,6 +2422,7 @@
+         auto er143Shadow = std::make_unique<GSCpuBackend>();
+         if (er143Mode == GSCpuBackend::Er143Mode::Check)
+             er143Shadow->Er143SetFastRaster(false); // ER-143 local: the shadow runs the original rasteriser
++        er143Shadow->Er276SetMode(GSCpuBackend::Er276Mode::Off); // ER-276 local: the shadow is Software
+         m_er141Shadow = std::move(er143Shadow);
+         m_er141ShadowVram.assign(m_localMemorySize, 0u);
+         er141ShadowSyncUnlocked();
+diff -ruN a/ps2xRuntime/tools/er142_gs_replay.cpp b/ps2xRuntime/tools/er142_gs_replay.cpp
+--- a/ps2xRuntime/tools/er142_gs_replay.cpp	2026-11-29 18:05:01.585982500 -0500
++++ b/ps2xRuntime/tools/er142_gs_replay.cpp	2026-11-29 18:05:01.810893600 -0500
+@@ -9,6 +9,7 @@
+ 
+ #include "runtime/gs/er142_gs_capture.h"
+ #include "runtime/gs/gs_frontend.h"
++#include "runtime/gs/gs_cpu_backend.h" // ER-276 local
+ #include "runtime/ps2_memory.h"
+ 
+ #include <algorithm>
+@@ -363,6 +364,8 @@
+             std::cerr << "cannot restore the captured state (layout or backend mismatch)\n";
+             return 2;
+         }
++        if (GSCpuBackend::Er276ModeFromEnv() == GSCpuBackend::Er276Mode::Count) // ER-276 local
++            GSCpuBackend::Er276Report(true);
+         uint64_t latchMismatch = 0, resultMismatch = 0, l2hMismatch = 0;
+         int64_t firstMismatch = -1;
+         double latchSeconds = 0.0;
+@@ -499,6 +502,8 @@
+         if (firstMismatch >= 0)
+             std::cout << " (first at record " << firstMismatch << ", " << opName(ops[firstMismatch].op) << ")";
+         std::cout << "\n";
++        if (GSCpuBackend::Er276ModeFromEnv() == GSCpuBackend::Er276Mode::Count) // ER-276 local: this replay's counters
++            std::cout << GSCpuBackend::Er276Report(true);
+         if (!liveMatch && liveEndVram.size() == vramNow.size())
+         {
+             size_t diff = 0, first = SIZE_MAX;
+diff -ruN a/ps2xRuntime/tools/er276_gs_fuzz.cpp b/ps2xRuntime/tools/er276_gs_fuzz.cpp
+--- a/ps2xRuntime/tools/er276_gs_fuzz.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-11-29 18:05:01.820470000 -0500
+@@ -0,0 +1,357 @@
++// ER-276 local (Ringsmith): random-primitive fuzzer for ER-144's shared exact kernel (docs/gs_compute_design.md 6.1
++// step 2). Two GSCpuBackend instances on their own local memory: A = Software (the CPU rasteriser), B = the kernel
++// (PS2X_GS_KERNEL's diagnostic path, gpu/er276_kernel_backend.inl). Both get the same random start memory and then the
++// same random stream of primitives (every type, frame / Z / texture format, test, blend, filter, wrap mode, CLUT
++// layout), CLUT loads and TEXFLUSHes, each primitive under a random MXCSR (all four rounding modes, FTZ, DAZ). After
++// every call local memory and the backend state blob (CLUT, CBPs, texture page cache, transfer state) are compared.
++// No game data: everything is synthetic.
++//
++// er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big]
++//   --er143 0: both backends with ER-143's rasteriser off (the original paths); default 1 (as shipped)
++//   --mx game: only the MXCSR values the game uses (nearest / toward zero, FTZ = DAZ = 0); default all 16 modes
++//   PS2X_SPRITE_FLIP / PS2X_GS_EXACT_CONSTANT apply to both backends as in the game.
++// Exit code 0 = no difference; 1 = a difference (the first is printed, with the primitive).
++
++#include "runtime/gs/gs_cpu_backend.h"
++#include "runtime/gs/ps2_gs_memory.h"
++
++#include <xmmintrin.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace
++{
++    struct Rng
++    {
++        uint64_t s;
++        explicit Rng(uint64_t seed) : s(seed * 0x9E3779B97F4A7C15ull + 0x1234567ull) {}
++        uint64_t next() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
++        uint32_t u32() { return static_cast<uint32_t>(next() >> 13); }
++        uint32_t below(uint32_t n) { return n ? u32() % n : 0u; }
++        bool chance(uint32_t pct) { return below(100) < pct; }
++        float f(uint32_t bits) { float v; std::memcpy(&v, &bits, 4); return v; }
++    };
++
++    const uint8_t kFramePsms[] = {GS_PSM_CT32, GS_PSM_CT32, GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_CT16S,
++                                  GS_PSM_Z32, GS_PSM_Z16, GS_PSM_T8, GS_PSM_T4HL, 0x05};
++    const uint8_t kZPsms[] = {GS_PSM_Z24, GS_PSM_Z24, GS_PSM_Z32, GS_PSM_Z16, GS_PSM_Z16S, 0x33};
++    const uint8_t kTexPsms[] = {GS_PSM_T8, GS_PSM_T8, GS_PSM_T4, GS_PSM_CT32, GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16,
++                                GS_PSM_CT16S, GS_PSM_T8H, GS_PSM_T4HL, GS_PSM_T4HH, GS_PSM_Z32, GS_PSM_Z24,
++                                GS_PSM_Z16, GS_PSM_Z16S, 0x05};
++    const uint8_t kClutPsms[] = {GS_PSM_CT32, GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_CT16S, 0x13};
++
++    // a "vertex coordinate" as the frontend makes it: a 12.4 fixed-point value as float (k / 16)
++    float coord(Rng &r, int lo, int hi) { return static_cast<float>(lo * 16 + static_cast<int>(r.below(static_cast<uint32_t>((hi - lo) * 16 + 1)))) / 16.0f; }
++
++    float randFloat(Rng &r)
++    {
++        switch (r.below(10))
++        {
++        case 0: return r.f(r.u32()); // any bits: NaN, Inf, denormals included
++        case 1: return r.f(r.u32() & 0x807FFFFFu); // denormal / zero
++        case 2: return 0.0f;
++        case 3: return r.f(0x80000000u);
++        case 4: return static_cast<float>(static_cast<int>(r.below(2001)) - 1000) / 7.0f;
++        default: return (static_cast<float>(r.below(1u << 20)) / static_cast<float>(1u << 20)) * (r.chance(20) ? -2.0f : 2.0f);
++        }
++    }
++
++    struct Fuzz
++    {
++        Rng r;
++        bool allModes = true;
++        bool big = false;
++        explicit Fuzz(uint64_t seed) : r(seed) {}
++
++        uint32_t mxcsr()
++        {
++            static const uint32_t game[] = {0x1F80, 0x7F80, 0x1FA0, 0x7FB2, 0x1FB3};
++            if (!allModes || r.chance(50))
++                return game[r.below(5)];
++            const uint32_t rc = r.below(4) << 13;
++            const uint32_t ftz = r.chance(30) ? 0x8000u : 0u;
++            const uint32_t daz = r.chance(30) ? 0x40u : 0u;
++            return 0x1F80u | rc | ftz | daz;
++        }
++
++        GSDrawState state()
++        {
++            GSDrawState s{};
++            GSContext &c = s.context;
++            c.frame.fbp = r.below(20);
++            c.frame.fbw = r.chance(5) ? 0u : 1u + r.below(10);
++            c.frame.psm = kFramePsms[r.below(sizeof(kFramePsms))];
++            c.frame.fbmsk = r.chance(15) ? r.u32() : 0u;
++            c.scissor.x0 = static_cast<uint16_t>(r.below(64));
++            c.scissor.y0 = static_cast<uint16_t>(r.below(64));
++            c.scissor.x1 = static_cast<uint16_t>(c.scissor.x0 + r.below(big ? 400u : 96u));
++            c.scissor.y1 = static_cast<uint16_t>(c.scissor.y0 + r.below(big ? 300u : 96u));
++            c.xyoffset.ofx = static_cast<uint16_t>(r.chance(50) ? 0u : (r.below(4096) << 4) | (r.chance(20) ? r.below(16) : 0u));
++            c.xyoffset.ofy = static_cast<uint16_t>(r.chance(50) ? 0u : (r.below(4096) << 4));
++            c.zbuf.zbp = 20u + r.below(20);
++            c.zbuf.psm = kZPsms[r.below(sizeof(kZPsms))];
++            c.zbuf.zmask = r.chance(25);
++            c.tex0.tbp0 = r.below(64) * 32u + (r.chance(30) ? r.below(32) : 0u);
++            c.tex0.tbw = static_cast<uint8_t>(r.below(8));
++            c.tex0.psm = kTexPsms[r.below(sizeof(kTexPsms))];
++            c.tex0.tw = static_cast<uint8_t>(r.below(11));
++            c.tex0.th = static_cast<uint8_t>(r.below(11));
++            c.tex0.tcc = static_cast<uint8_t>(r.below(2));
++            c.tex0.tfx = static_cast<uint8_t>(r.below(4));
++            c.tex0.cbp = r.below(64) * 32u + r.below(32);
++            c.tex0.cpsm = kClutPsms[r.below(sizeof(kClutPsms))];
++            c.tex0.csm = static_cast<uint8_t>(r.below(2));
++            c.tex0.csa = static_cast<uint8_t>(r.below(32));
++            c.tex0.cld = static_cast<uint8_t>(r.below(8));
++            c.clamp = static_cast<uint64_t>(r.below(4)) | (static_cast<uint64_t>(r.below(4)) << 2) |
++                      (static_cast<uint64_t>(r.below(1024)) << 4) | (static_cast<uint64_t>(r.below(1024)) << 14) |
++                      (static_cast<uint64_t>(r.below(1024)) << 24) | (static_cast<uint64_t>(r.below(1024)) << 34);
++            if (r.chance(60))
++                c.clamp &= ~0xFull; // REPEAT / REPEAT most often, as the game
++            c.alpha = static_cast<uint64_t>(r.below(256)) | (static_cast<uint64_t>(r.below(256)) << 32);
++            c.test = static_cast<uint64_t>(r.u32()) & 0x7FFFFull;
++            if (r.chance(40))
++                c.test = 0x70FF5ull & (r.chance(50) ? 0xFFFFFull : 0x7FFFEull); // the beach's TEST and variants
++            c.fba = r.below(2);
++            s.prim.iip = r.chance(70);
++            s.prim.tme = r.chance(75);
++            s.prim.fge = r.chance(50);
++            s.prim.abe = r.chance(40);
++            s.prim.fst = r.chance(40);
++            s.prim.ctxt = false;
++            s.texa.ta0 = static_cast<uint8_t>(r.below(256));
++            s.texa.aem = r.chance(50);
++            s.texa.ta1 = static_cast<uint8_t>(r.below(256));
++            s.texclut.cbw = static_cast<uint8_t>(r.below(4));
++            s.texclut.cou = static_cast<uint8_t>(r.below(4));
++            s.texclut.cov = static_cast<uint16_t>(r.below(64));
++            s.pabe = r.chance(20);
++            s.fogR = static_cast<uint8_t>(r.below(256));
++            s.fogG = static_cast<uint8_t>(r.below(256));
++            s.fogB = static_cast<uint8_t>(r.below(256));
++            s.textureWidth = static_cast<uint16_t>(1u << std::min<uint32_t>(c.tex0.tw, 10u));
++            s.textureHeight = static_cast<uint16_t>(1u << std::min<uint32_t>(c.tex0.th, 10u));
++            s.linearFilter = r.chance(55);
++            return s;
++        }
++
++        GSPrimitiveBatch prim()
++        {
++            GSPrimitiveBatch b{};
++            b.state = state();
++            const uint32_t t = r.below(100);
++            b.state.prim.type = t < 35 ? GS_PRIM_TRISTRIP : t < 45 ? GS_PRIM_TRIANGLE : t < 50 ? GS_PRIM_TRIFAN
++                              : t < 80 ? GS_PRIM_SPRITE : t < 90 ? GS_PRIM_LINE : t < 93 ? GS_PRIM_LINESTRIP : GS_PRIM_POINT;
++            b.vertexCount = 3;
++            const GSContext &c = b.state.context;
++            const int ox = c.xyoffset.ofx >> 4;
++            const int oy = c.xyoffset.ofy >> 4;
++            const int sx0 = c.scissor.x0, sy0 = c.scissor.y0, sx1 = c.scissor.x1, sy1 = c.scissor.y1;
++            const bool sameColour = r.chance(40);
++            const bool sameZ = r.chance(40);
++            const double z0 = r.chance(50) ? static_cast<double>(r.u32()) : static_cast<double>(r.below(1u << 24)) + (r.chance(20) ? 0.5 : 0.0);
++            for (int i = 0; i < 3; ++i)
++            {
++                GSVertex &v = b.vertices[static_cast<size_t>(i)];
++                const int margin = big ? 200 : 24;
++                v.x = static_cast<float>(ox) + coord(r, sx0 - margin, sx1 + margin);
++                v.y = static_cast<float>(oy) + coord(r, sy0 - margin, sy1 + margin);
++                // any-bits x only where the reference clamps to the scissor (triangles, sprites): a line from such an x
++                // walks up to 2^31 Bresenham steps in both renderers
++                const bool clipped = b.state.prim.type != GS_PRIM_LINE && b.state.prim.type != GS_PRIM_LINESTRIP &&
++                                     b.state.prim.type != GS_PRIM_POINT;
++                if (clipped && r.chance(2))
++                    v.x = randFloat(r);
++                v.z = sameZ ? z0 : (r.chance(80) ? static_cast<double>(r.u32()) : (r.chance(50) ? -1.0 - r.below(100) : 1e20));
++                if (r.chance(2))
++                {
++                    const uint64_t bits = r.next();
++                    std::memcpy(&v.z, &bits, 8);
++                }
++                if (sameColour && i > 0)
++                {
++                    v.r = b.vertices[0].r; v.g = b.vertices[0].g; v.b = b.vertices[0].b; v.a = b.vertices[0].a;
++                    v.fog = b.vertices[0].fog;
++                }
++                else
++                {
++                    v.r = static_cast<uint8_t>(r.below(256)); v.g = static_cast<uint8_t>(r.below(256));
++                    v.b = static_cast<uint8_t>(r.below(256)); v.a = static_cast<uint8_t>(r.chance(30) ? 128 : r.below(256));
++                    v.fog = static_cast<uint8_t>(r.below(256));
++                }
++                v.q = r.chance(70) ? 0.25f + static_cast<float>(r.below(4096)) / 1024.0f : randFloat(r);
++                v.s = r.chance(70) ? static_cast<float>(r.below(8192)) / 4096.0f * v.q : randFloat(r);
++                v.t = r.chance(70) ? static_cast<float>(r.below(8192)) / 4096.0f * v.q : randFloat(r);
++                v.u = static_cast<uint16_t>(r.chance(80) ? r.below(1024 * 16) : r.below(65536));
++                v.v = static_cast<uint16_t>(r.chance(80) ? r.below(1024 * 16) : r.below(65536));
++            }
++            return b;
++        }
++    };
++
++    // The "CPU1" state blob field by field: CLUT, CBP0 / CBP1, texture page bytes and base, then the transfer command and
++    // state (raw structs whose padding bytes are not initialised alike; the fuzzer never starts a transfer, so both
++    // stay at their reset values and are skipped), then the local-to-host buffer and read position.
++    bool blobsEqual(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
++    {
++        if (a.size() != b.size())
++            return false;
++        const size_t head = 4 + 512 * 2 + 2 * 4 + GSMem::TexturePageCache::kPageSize + 4;
++        const size_t skip = sizeof(GSTransferCommand) + sizeof(GSTransferSnapshot);
++        if (a.size() < head + skip)
++            return false;
++        return std::memcmp(a.data(), b.data(), head) == 0 &&
++               std::memcmp(a.data() + head + skip, b.data() + head + skip, a.size() - head - skip) == 0;
++    }
++
++    std::string describe(const GSPrimitiveBatch &b, uint32_t mx)
++    {
++        char buf[1024];
++        const GSDrawState &s = b.state;
++        const GSContext &c = s.context;
++        std::snprintf(buf, sizeof(buf),
++                      "type %u iip %d tme %d fge %d abe %d fst %d linear %d mxcsr %04X | frame fbp %u fbw %u psm %02X fbmsk %08X "
++                      "| z zbp %u psm %02X zmask %d | test %05llX alpha %010llX fba %llu pabe %d | tex tbp %u tbw %u psm %02X "
++                      "tw %u th %u tcc %u tfx %u cbp %u cpsm %02X csm %u csa %u | clamp %011llX | scissor %u..%u x %u..%u ofs %u %u",
++                      static_cast<unsigned>(s.prim.type), s.prim.iip, s.prim.tme, s.prim.fge, s.prim.abe, s.prim.fst, s.linearFilter, mx,
++                      c.frame.fbp, c.frame.fbw, c.frame.psm, c.frame.fbmsk, c.zbuf.zbp, c.zbuf.psm, c.zbuf.zmask,
++                      static_cast<unsigned long long>(c.test), static_cast<unsigned long long>(c.alpha), static_cast<unsigned long long>(c.fba),
++                      s.pabe, c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, c.tex0.tw, c.tex0.th, c.tex0.tcc, c.tex0.tfx, c.tex0.cbp,
++                      c.tex0.cpsm, c.tex0.csm, c.tex0.csa, static_cast<unsigned long long>(c.clamp), c.scissor.x0, c.scissor.x1,
++                      c.scissor.y0, c.scissor.y1, c.xyoffset.ofx, c.xyoffset.ofy);
++        std::string out = buf;
++        for (int i = 0; i < 3; ++i)
++        {
++            const GSVertex &v = b.vertices[static_cast<size_t>(i)];
++            uint32_t xb, yb, qb, sb, tb;
++            uint64_t zb;
++            std::memcpy(&xb, &v.x, 4); std::memcpy(&yb, &v.y, 4); std::memcpy(&zb, &v.z, 8);
++            std::memcpy(&qb, &v.q, 4); std::memcpy(&sb, &v.s, 4); std::memcpy(&tb, &v.t, 4);
++            std::snprintf(buf, sizeof(buf), "\n  v%d x %08X (%g) y %08X (%g) z %016llX rgba %u %u %u %u fog %u q %08X s %08X t %08X u %u v %u", i,
++                          xb, v.x, yb, v.y, static_cast<unsigned long long>(zb), v.r, v.g, v.b, v.a, v.fog, qb, sb, tb, v.u, v.v);
++            out += buf;
++        }
++        return out;
++    }
++}
++
++int main(int argc, char **argv)
++{
++    uint64_t seed = 1;
++    uint64_t count = 100000;
++    int er143 = 1;
++    bool allModes = true;
++    bool big = false;
++    for (int i = 1; i < argc; ++i)
++    {
++        const std::string a = argv[i];
++        if (a == "--seed" && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 10);
++        else if (a == "--count" && i + 1 < argc) count = std::strtoull(argv[++i], nullptr, 10);
++        else if (a == "--er143" && i + 1 < argc) er143 = std::atoi(argv[++i]);
++        else if (a == "--mx" && i + 1 < argc) allModes = std::string(argv[++i]) != "game";
++        else if (a == "--big") big = true;
++        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big]\n"); return 2; }
++    }
++
++    const size_t kMem = GSMem::MEMORY_SIZE;
++    std::vector<uint8_t> memA(kMem), memB(kMem);
++    Fuzz fz(seed);
++    fz.allModes = allModes;
++    fz.big = big;
++    for (size_t i = 0; i < kMem; i += 8)
++    {
++        const uint64_t v = fz.r.next();
++        std::memcpy(&memA[i], &v, 8);
++    }
++    memB = memA;
++
++    auto A = std::make_unique<GSCpuBackend>();
++    auto B = std::make_unique<GSCpuBackend>();
++    A->Er276SetMode(GSCpuBackend::Er276Mode::Off);
++    B->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
++    A->Er143SetFastRaster(er143 != 0);
++    B->Er143SetFastRaster(er143 != 0);
++    A->Initialize(memA.data(), static_cast<uint32_t>(kMem));
++    B->Initialize(memB.data(), static_cast<uint32_t>(kMem));
++
++    const uint32_t toolMx = _mm_getcsr();
++    std::vector<uint8_t> stA, stB;
++    uint64_t prims = 0, cluts = 0, flushes = 0;
++    for (uint64_t step = 0; step < count; ++step)
++    {
++        const uint32_t kind = fz.r.below(100);
++        GSPrimitiveBatch b{};
++        uint32_t mx = toolMx;
++        const char *what = "prim";
++        if (kind < 8)
++        {
++            what = "clut";
++            const GSDrawState s = fz.state();
++            GSTex0Reg tex0 = s.context.tex0;
++            tex0.psm = fz.r.chance(80) ? (fz.r.chance(50) ? GS_PSM_T8 : GS_PSM_T4) : kTexPsms[fz.r.below(sizeof(kTexPsms))];
++            tex0.cld = static_cast<uint8_t>(fz.r.below(8));
++            if (fz.r.chance(30))
++                tex0.cbp = 0; // repeats so CLD 4 / 5 skip sometimes
++            A->LoadClut(tex0, s.texclut);
++            B->LoadClut(tex0, s.texclut);
++            b.state = s;
++            ++cluts;
++        }
++        else if (kind < 10)
++        {
++            what = "texflush";
++            A->TextureFlush();
++            B->TextureFlush();
++            ++flushes;
++        }
++        else
++        {
++            b = fz.prim();
++            mx = fz.mxcsr();
++            _mm_setcsr(mx);
++            A->Submit(b);
++            B->Submit(b);
++            _mm_setcsr(toolMx);
++            ++prims;
++        }
++        A->SaveCaptureState(stA);
++        B->SaveCaptureState(stB);
++        if (std::memcmp(memA.data(), memB.data(), kMem) != 0 || !blobsEqual(stA, stB))
++        {
++            size_t first = 0;
++            size_t diffs = 0;
++            for (size_t k = 0; k < kMem; ++k)
++                if (memA[k] != memB[k])
++                {
++                    if (diffs == 0)
++                        first = k;
++                    ++diffs;
++                }
++            std::printf("DIFFERENCE at step %llu (%s), seed %llu: %zu local-memory bytes differ", static_cast<unsigned long long>(step), what,
++                        static_cast<unsigned long long>(seed), diffs);
++            if (diffs)
++                std::printf(", first 0x%06zX (page %zu): software %02X kernel %02X", first, first >> 13, memA[first], memB[first]);
++            if (!blobsEqual(stA, stB))
++            {
++                size_t k = 0;
++                while (k < stA.size() && k < stB.size() && stA[k] == stB[k])
++                    ++k;
++                std::printf("; state blobs differ at byte %zu (sizes %zu / %zu)", k, stA.size(), stB.size());
++            }
++            std::printf("\n  %s\n", describe(b, mx).c_str());
++            return 1;
++        }
++        if ((step + 1) % 20000 == 0)
++            std::printf("  step %llu: prims %llu, CLUT loads %llu, TEXFLUSH %llu, 0 differences\n", static_cast<unsigned long long>(step + 1),
++                        static_cast<unsigned long long>(prims), static_cast<unsigned long long>(cluts), static_cast<unsigned long long>(flushes));
++    }
++    std::printf("PASS seed %llu er143 %d mx %s%s: %llu steps (%llu primitives, %llu CLUT loads, %llu TEXFLUSH), 0 differences\n",
++                static_cast<unsigned long long>(seed), er143, allModes ? "all" : "game", big ? " big" : "",
++                static_cast<unsigned long long>(count), static_cast<unsigned long long>(prims), static_cast<unsigned long long>(cluts),
++                static_cast<unsigned long long>(flushes));
++    return 0;
++}
