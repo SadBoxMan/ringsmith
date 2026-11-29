@@ -2962,7 +2962,7 @@ which this fix does not draw, so it is not from this change; its cause is not tr
 
 ## 34. ER-260: VU1 fast flag paths and SIMD lanes, proven equal (the VU1 design's phase 2, "ER-139d") (Sat 28 Nov 2026)
 
-Written by ER-260 (Opus 5.5, high), Sat 28 Nov 2026, 15:08 to about 19:40 Eastern (LuciDin away about 15:40-17:40).
+Written by ER-260 (Opus 5.5, high), Sat 28 Nov 2026, 15:08 to 19:25 Eastern (LuciDin away between runs, about 15:40-17:40 and 17:50-19:05).
 Question (ER-272's rank 1): make the translated VU1 code's exact arithmetic and flags faster, every guest-visible bit
 the same, proven. **Short answer: the twenty-fifth local patch `er260_vu1_fast.patch` adds `src/lib/vu/ps2_vu1_fast.h`
 (SSE2 versions of the FMAC value / exact value / flags, MAX / MINI and FTOI that run the very same IEEE operations four
