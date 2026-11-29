@@ -1,0 +1,1203 @@
+diff -ruN --binary a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-27 16:46:41.812351500 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-28 15:21:38.489362800 -0500
+@@ -614,6 +614,7 @@
+     ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_exact_tests.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_recomp_tests.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_bench.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_fast_tests.cpp # ER-260 local
+ )
+ target_include_directories(er139_vu1_tests PRIVATE
+     ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/include
+diff -ruN --binary a/ps2xRuntime/include/runtime/ps2_vu1_recomp.h b/ps2xRuntime/include/runtime/ps2_vu1_recomp.h
+--- a/ps2xRuntime/include/runtime/ps2_vu1_recomp.h	2026-11-28 04:20:26.879130000 -0500
++++ b/ps2xRuntime/include/runtime/ps2_vu1_recomp.h	2026-11-28 19:19:47.519054500 -0500
+@@ -201,6 +201,18 @@
+     // Tests and tools: override the switch (the environment is read once at start).
+     void setMode(Mode m);
+ 
++    // ER-260 local: the generated programs' fast paths (ps2_vu1_fast.h). PS2X_VU1_FAST unset or 1 runs each translated
++    // program as runT<true> (the proven-equal vu1f helpers; default on since LuciDin's yes, Sat 28 Nov 2026), 0 as
++    // runT<false> (every op through the phase-1 helpers, the original path); read once at start. The interpreter never
++    // uses them.
++    namespace detail
++    {
++        extern bool g_fast;
++    }
++    inline bool fastPaths() { return detail::g_fast; }
++    // Tests and tools: override the fast-path switch.
++    void setFastPaths(bool on);
++
+     struct Counters
+     {
+         uint64_t asked = 0;      // runs the dispatcher was asked about (mode 1, or the shadow in check mode)
+diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_fast.h b/ps2xRuntime/src/lib/vu/ps2_vu1_fast.h
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_fast.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_fast.h	2026-11-28 19:22:26.464766100 -0500
+@@ -0,0 +1,301 @@
++#pragma once
++
++// ER-260 local (Ringsmith; the VU1 design's phase 2, "ER-139d"): faster versions of the exact helpers for the
++// generated VU1 code, equal to the phase-1 helpers of ps2_vu1_exact.h in every result bit.
++//
++// The generated programs (tools/recomp/vu1recomp) are compiled twice, as runT<false> (every op through the phase-1
++// helpers, the original path) and runT<true> (the ops below through these helpers); vu1rc::fastPaths()
++// (PS2X_VU1_FAST, read once at start) picks one per run. The interpreter never calls this file.
++//
++// Why the results are the same (the proof in words; ps2xTest/src/ps2_vu1_fast_tests.cpp tests it):
++// - Every value is computed by the same IEEE-754 operations on the same operands as the phase-1 helper, only four
++//   (float) or two (double) lanes per instruction: ADDPS / SUBPS / MULPS for ADDSS / SUBSS / MULSS, ADDPD / SUBPD /
++//   MULPD for ADDSD / SUBSD / MULSD, CVTPS2PD for CVTSS2SD, CVTTPD2DQ for CVTTSD2SI. A packed SSE operation gives,
++//   per lane, the result of the scalar one under the same MXCSR (rounding mode, FTZ / DAZ), so under the run's
++//   round-toward-zero each lane is the phase-1 value. Nothing here is fused or reassociated (no FMA: SSE2 only).
++// - The phase-1 helpers' branches become exact masks: normalizeOperand's exponent tests are integer compares;
++//   fmacExactFlags' signbit / fabs / "== 0" / "> FLT_MAX" / "< FLT_MIN" tests are the sign bit (MOVMSKPD) and ordered
++//   double compares, which equal the scalar compares for every value the exact result can take (finite: the
++//   operands are normalised, so no NaN or infinity reaches them); MAX / MINI's "(a > b) ? a : b" and
++//   "(a < b) ? a : b" are exactly MAXPS / MINPS (Intel SDM: dest = src1 > src2 ? src1 : src2, else src2, also for
++//   signed zeros and NaN); floatToInt's saturation is a clamp at INT_MAX before the truncation (CVTTPD2DQ gives
++//   0x80000000, INT_MIN, for every lane at or below INT_MIN).
++// - Lanes outside dest are set to +0 before any floating-point operation (0 + 0, 0 * 0, 0 - 0 and their double
++//   forms are exact and raise nothing), and every dest lane runs the operations the phase-1 code runs for it (as
++//   MSVC compiles it: FTOI converts every lane below INT_MAX), so even the host's MXCSR exception status bits
++//   end the same (the tests compare them). Those bits are not guest state; ER-142's GS capture records MXCSR, so
++//   they are kept equal anyway.
++// - Results go only into dest lanes (a blend with the old value), as the phase-1 code copies only dest lanes.
++//
++// SSE2 only (the x64 baseline), so the runtime's flags (/fp:precise, no /arch) are enough. Names (vu1f, ...) are
++// Unofficial.
++
++#include "ps2_vu1_exact.h"
++
++#include <cstdint>
++#include <cstring>
++#include <emmintrin.h>
++#include <limits>
++
++#if defined(_MSC_VER)
++#define VU1F_INLINE __forceinline
++#else
++#define VU1F_INLINE inline __attribute__((always_inline))
++#endif
++
++namespace vu1f
++{
++    using vu1x::FmacForm;
++    using vu1x::FmacSrc;
++
++    // A dest (x = 8, y = 4, z = 2, w = 1) in component order (bit c = component c, as MOVMSKPS / MOVMSKPD give).
++    constexpr unsigned componentBits(unsigned dest)
++    {
++        return ((dest & 8u) >> 3) | ((dest & 4u) >> 1) | ((dest & 2u) << 1) | ((dest & 1u) << 3);
++    }
++
++    // All-ones in the vector lanes of dest (lane 0 = x).
++    template <unsigned Dest>
++    VU1F_INLINE __m128 destMask()
++    {
++        return _mm_castsi128_ps(_mm_set_epi32((Dest & 1u) ? -1 : 0, (Dest & 2u) ? -1 : 0, (Dest & 4u) ? -1 : 0,
++                                              (Dest & 8u) ? -1 : 0));
++    }
++
++    // Writes r into the dest lanes of out (the other lanes keep their value).
++    template <unsigned Dest>
++    VU1F_INLINE void storeDest(float *out, __m128 r)
++    {
++        if constexpr (Dest == 0xFu)
++            _mm_storeu_ps(out, r);
++        else
++        {
++            const __m128 dm = destMask<Dest>();
++            _mm_storeu_ps(out, _mm_or_ps(_mm_and_ps(dm, r), _mm_andnot_ps(dm, _mm_loadu_ps(out))));
++        }
++    }
++
++    // Lanes outside dest set to +0 (so no operation on them raises a host exception flag).
++    template <unsigned Dest>
++    VU1F_INLINE __m128 keepDest(__m128 v)
++    {
++        if constexpr (Dest == 0xFu)
++            return v;
++        else
++            return _mm_and_ps(v, destMask<Dest>());
++    }
++
++    // vu1x::normalizeOperand on four lanes: exponent 0 -> signed 0, exponent 255 -> signed 0x7F7FFFFF.
++    VU1F_INLINE __m128 normalize4(__m128 v)
++    {
++        const __m128i bits = _mm_castps_si128(v);
++        const __m128i expMask = _mm_set1_epi32(0x7F800000);
++        const __m128i exponent = _mm_and_si128(bits, expMask);
++        const __m128i sign = _mm_and_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u)));
++        const __m128i zero = _mm_cmpeq_epi32(exponent, _mm_setzero_si128());
++        const __m128i maxed = _mm_cmpeq_epi32(exponent, expMask);
++        const __m128i special = _mm_or_si128(zero, maxed);
++        const __m128i replacement = _mm_or_si128(sign, _mm_and_si128(maxed, _mm_set1_epi32(0x7F7FFFFF)));
++        return _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(special, replacement), _mm_andnot_si128(special, bits)));
++    }
++
++    // The 32-bit lanes 0..3 built from the high dwords of two double vectors (lanes 0, 1 from lo, 2, 3 from hi):
++    // a double compare mask becomes a float lane mask, a double's sign bit the float lane's sign bit.
++    VU1F_INLINE __m128 highDwords(__m128d lo, __m128d hi)
++    {
++        return _mm_shuffle_ps(_mm_castpd_ps(lo), _mm_castpd_ps(hi), _MM_SHUFFLE(3, 1, 3, 1));
++    }
++
++    // Lane flags of four exact (double) results in component order: small (Z or U: |e| < FLT_MIN, zero included),
++    // zero, over (O), sign (S). As fmacExactFlags: Z = zero or U, U = small and not zero.
++    struct ExactMasks
++    {
++        __m128d small0, small1, over0, over1;
++        unsigned small, zero, over, sign;
++    };
++
++    VU1F_INLINE ExactMasks exactMasks(__m128d e0, __m128d e1)
++    {
++        const __m128d absMask = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
++        const __m128d dmax = _mm_set1_pd(static_cast<double>(std::numeric_limits<float>::max()));
++        const __m128d dmin = _mm_set1_pd(static_cast<double>(std::numeric_limits<float>::min()));
++        const __m128d zero = _mm_setzero_pd();
++        const __m128d m0 = _mm_and_pd(e0, absMask);
++        const __m128d m1 = _mm_and_pd(e1, absMask);
++        ExactMasks k;
++        k.small0 = _mm_cmplt_pd(m0, dmin);
++        k.small1 = _mm_cmplt_pd(m1, dmin);
++        k.over0 = _mm_cmpgt_pd(m0, dmax);
++        k.over1 = _mm_cmpgt_pd(m1, dmax);
++        k.small = static_cast<unsigned>(_mm_movemask_pd(k.small0) | (_mm_movemask_pd(k.small1) << 2));
++        k.over = static_cast<unsigned>(_mm_movemask_pd(k.over0) | (_mm_movemask_pd(k.over1) << 2));
++        k.zero = static_cast<unsigned>(_mm_movemask_pd(_mm_cmpeq_pd(m0, zero)) |
++                                       (_mm_movemask_pd(_mm_cmpeq_pd(m1, zero)) << 2));
++        k.sign = static_cast<unsigned>(_mm_movemask_pd(e0) | (_mm_movemask_pd(e1) << 2));
++        return k;
++    }
++
++    // Each nibble of x reversed (component order -> the MAC's lane order, x = bit 3).
++    constexpr unsigned reverseNibbles(unsigned x)
++    {
++        return ((x & 0x1111u) << 3) | ((x & 0x2222u) << 1) | ((x & 0x4444u) >> 1) | ((x & 0x8888u) >> 3);
++    }
++
++    // ------------------------------------------------------------------------------------------------------------
++    // FMAC: value (with the exact-result overrides) into the dest lanes of out, MAC, current status bits and the
++    // product-sum sticky bits; equal to vu1x::fmac<F, S>(Dest, Bc, ...) + vu1x::fmacMacStatus(..., Dest, ...).
++    // ------------------------------------------------------------------------------------------------------------
++
++    template <FmacForm F, FmacSrc S, unsigned Dest, unsigned Bc>
++    VU1F_INLINE void fmac(const float *vs, const float *vt, const float *acc, float q, float i, float *out,
++                          uint32_t &mac, uint32_t &status, uint32_t &extraSticky)
++    {
++        static_assert(F == FmacForm::Add || F == FmacForm::Sub || F == FmacForm::Mul || F == FmacForm::Madd ||
++                          F == FmacForm::Msub,
++                      "crossed forms (OPMSUB / OPMULA) stay on the phase-1 helper");
++        static_assert(S != FmacSrc::Cross, "crossed forms stay on the phase-1 helper");
++        static_assert(Dest != 0u && Dest <= 0xFu, "dest 1..15 (the generator emits nothing for dest 0)");
++        static_assert(Bc <= 3u, "bc 0..3");
++        constexpr bool productSum = F == FmacForm::Madd || F == FmacForm::Msub;
++
++        // Normalised operands (only the ones the op reads), lanes outside dest at +0.
++        const __m128 a = keepDest<Dest>(normalize4(_mm_loadu_ps(vs)));
++        __m128 b;
++        if constexpr (S == FmacSrc::Bc)
++            b = _mm_set1_ps(vu1x::normalizeOperand(vt[Bc]));
++        else if constexpr (S == FmacSrc::Q)
++            b = _mm_set1_ps(vu1x::normalizeOperand(q));
++        else if constexpr (S == FmacSrc::I)
++            b = _mm_set1_ps(vu1x::normalizeOperand(i));
++        else
++            b = normalize4(_mm_loadu_ps(vt));
++        b = keepDest<Dest>(b);
++        __m128 c = _mm_setzero_ps();
++        if constexpr (productSum)
++            c = keepDest<Dest>(normalize4(_mm_loadu_ps(acc)));
++
++        // The float value (fmacValue: two float operations for the product-sum forms).
++        __m128 v;
++        if constexpr (F == FmacForm::Add)
++            v = _mm_add_ps(a, b);
++        else if constexpr (F == FmacForm::Sub)
++            v = _mm_sub_ps(a, b);
++        else if constexpr (F == FmacForm::Mul)
++            v = _mm_mul_ps(a, b);
++        else if constexpr (F == FmacForm::Madd)
++            v = _mm_add_ps(c, _mm_mul_ps(a, b));
++        else
++            v = _mm_sub_ps(c, _mm_mul_ps(a, b));
++
++        // The exact value in double (fmacExact; the product of two floats is exact in double).
++        const __m128d a0 = _mm_cvtps_pd(a), a1 = _mm_cvtps_pd(_mm_movehl_ps(a, a));
++        const __m128d b0 = _mm_cvtps_pd(b), b1 = _mm_cvtps_pd(_mm_movehl_ps(b, b));
++        __m128d e0, e1, p0 = _mm_setzero_pd(), p1 = _mm_setzero_pd();
++        if constexpr (F == FmacForm::Add)
++        {
++            e0 = _mm_add_pd(a0, b0);
++            e1 = _mm_add_pd(a1, b1);
++        }
++        else if constexpr (F == FmacForm::Sub)
++        {
++            e0 = _mm_sub_pd(a0, b0);
++            e1 = _mm_sub_pd(a1, b1);
++        }
++        else if constexpr (F == FmacForm::Mul)
++        {
++            e0 = _mm_mul_pd(a0, b0);
++            e1 = _mm_mul_pd(a1, b1);
++        }
++        else
++        {
++            const __m128d c0 = _mm_cvtps_pd(c), c1 = _mm_cvtps_pd(_mm_movehl_ps(c, c));
++            p0 = _mm_mul_pd(a0, b0);
++            p1 = _mm_mul_pd(a1, b1);
++            if constexpr (F == FmacForm::Madd)
++            {
++                e0 = _mm_add_pd(c0, p0);
++                e1 = _mm_add_pd(c1, p1);
++            }
++            else
++            {
++                e0 = _mm_sub_pd(c0, p0);
++                e1 = _mm_sub_pd(c1, p1);
++            }
++        }
++
++        // Lane flags and the value overrides (fmacExactFlags): small -> +-0, over -> +-0x7F7FFFFF.
++        const ExactMasks k = exactMasks(e0, e1);
++        const __m128 small = highDwords(k.small0, k.small1);
++        const __m128 over = highDwords(k.over0, k.over1);
++        const __m128 sign = _mm_and_ps(highDwords(e0, e1), _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(0x80000000u))));
++        __m128 r = _mm_or_ps(_mm_andnot_ps(small, v), _mm_and_ps(small, sign));
++        r = _mm_or_ps(_mm_andnot_ps(over, r),
++                      _mm_and_ps(over, _mm_or_ps(sign, _mm_castsi128_ps(_mm_set1_epi32(0x7F7FFFFF)))));
++        storeDest<Dest>(out, r);
++
++        // MAC (Z / S / U / O per lane in bits 0-3 / 4-7 / 8-11 / 12-15, x = the high bit) and status (fmacMacStatus).
++        const unsigned under = k.small & ~k.zero;
++        const unsigned m = reverseNibbles(k.small | (k.sign << 4) | (under << 8) | (k.over << 12)) & (Dest * 0x1111u);
++        mac = m;
++        status = ((m & 0x000Fu) != 0u ? 1u : 0u) | ((m & 0x00F0u) != 0u ? 2u : 0u) | ((m & 0x0F00u) != 0u ? 4u : 0u) |
++                 ((m & 0xF000u) != 0u ? 8u : 0u);
++
++        // Product-sum sticky bits (fmacProductStickyLane, OR over dest lanes): the flags of the exact product.
++        if constexpr (productSum)
++        {
++            constexpr unsigned dc = componentBits(Dest);
++            const ExactMasks pk = exactMasks(p0, p1);
++            const unsigned pz = pk.small & dc, ps = pk.sign & dc, pu = pk.small & ~pk.zero & dc, po = pk.over & dc;
++            extraSticky = (pz != 0u ? 1u : 0u) | (ps != 0u ? 2u : 0u) | (pu != 0u ? 4u : 0u) | (po != 0u ? 8u : 0u);
++        }
++        else
++            extraSticky = 0u;
++    }
++
++    // ------------------------------------------------------------------------------------------------------------
++    // MAX / MINI (bc, I and vector forms): uv[c] = maxValue / miniValue(normalizeOperand(fs[c]), b) for c in dest.
++    // Src: 0 = ft[Bc] broadcast, 1 = I, 2 = ft[c].
++    // ------------------------------------------------------------------------------------------------------------
++
++    template <bool Max, unsigned Src, unsigned Dest, unsigned Bc>
++    VU1F_INLINE void maxMini(const float *vs, const float *vt, float i, float *out)
++    {
++        static_assert(Src <= 2u && Bc <= 3u && Dest != 0u && Dest <= 0xFu, "MAX / MINI operands");
++        const __m128 a = keepDest<Dest>(normalize4(_mm_loadu_ps(vs)));
++        __m128 b;
++        if constexpr (Src == 0u)
++            b = _mm_set1_ps(vu1x::normalizeOperand(vt[Bc]));
++        else if constexpr (Src == 1u)
++            b = _mm_set1_ps(vu1x::normalizeOperand(i));
++        else
++            b = normalize4(_mm_loadu_ps(vt));
++        b = keepDest<Dest>(b);
++        storeDest<Dest>(out, Max ? _mm_max_ps(a, b) : _mm_min_ps(a, b));
++    }
++
++    // ------------------------------------------------------------------------------------------------------------
++    // FTOI0 / 4 / 12 / 15: uv[c] = ftoi<Shift>(normalizeOperand(fs[c])) for c in dest (vuFloatToInt: scaled in
++    // double, saturated, truncated).
++    // ------------------------------------------------------------------------------------------------------------
++
++    template <unsigned Shift, unsigned Dest>
++    VU1F_INLINE void ftoi(const float *vs, float *out)
++    {
++        static_assert(Shift == 0u || Shift == 4u || Shift == 12u || Shift == 15u, "FTOI0 / 4 / 12 / 15 only");
++        static_assert(Dest != 0u && Dest <= 0xFu, "dest 1..15");
++        constexpr double scale = Shift == 0u ? 1.0 : Shift == 4u ? 16.0 : Shift == 12u ? 4096.0 : 32768.0;
++        const __m128 a = keepDest<Dest>(normalize4(_mm_loadu_ps(vs)));
++        const __m128d s = _mm_set1_pd(scale);
++        const __m128d hiBound = _mm_set1_pd(static_cast<double>(std::numeric_limits<int32_t>::max()));
++        // static_cast<double>(value) * static_cast<double>(scale): exact (a power of two, no overflow in double).
++        const __m128d d0 = _mm_mul_pd(_mm_cvtps_pd(a), s);
++        const __m128d d1 = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(a, a)), s);
++        // ">= INT_MAX -> INT_MAX, <= INT_MIN -> INT_MIN, else truncate" == truncate(min(x, INT_MAX)): INT_MAX converts
++        // exactly, and CVTTPD2DQ gives 0x80000000 (INT_MIN) for every lane at or below INT_MIN. This is also how MSVC
++        // compiles the phase-1 code (the INT_MAX test is a branch, the INT_MIN test is folded into CVTTSD2SI), so the
++        // same host IE / PE flags are raised (IE only for a lane below INT_MIN).
++        const __m128i i0 = _mm_cvttpd_epi32(_mm_min_pd(d0, hiBound));
++        const __m128i i1 = _mm_cvttpd_epi32(_mm_min_pd(d1, hiBound));
++        storeDest<Dest>(out, _mm_castsi128_ps(_mm_unpacklo_epi64(i0, i1)));
++    }
++}
+diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-11-28 04:20:37.333117400 -0500
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-11-28 19:19:47.518053000 -0500
+@@ -50,6 +50,19 @@
+             return static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) & 0xFu;
+         }
+ 
++        // ER-260 local: PS2X_VU1_FAST unset or 1 = the fast paths (LuciDin's yes for default on, Sat 28 Nov 2026 about
++        // 19:19 Eastern), 0 = the original path (every op through the phase-1 helpers).
++        bool readFast()
++        {
++            const char *v = std::getenv("PS2X_VU1_FAST");
++            if (!v || !*v || std::strcmp(v, "1") == 0)
++                return true;
++            if (std::strcmp(v, "0") == 0)
++                return false;
++            std::fprintf(stderr, "[er260] PS2X_VU1_FAST=%s not understood (0 or 1): the original path\n", v);
++            return false;
++        }
++
+         Mode g_mode = readMode();
+         uint32_t g_mask = readMask();
+         Counters g_counters;
+@@ -58,6 +71,7 @@
+     namespace detail
+     {
+         bool g_active = g_mode != Mode::Off;
++        bool g_fast = readFast(); // ER-260 local
+     }
+ 
+     // ==============================================================================================================
+@@ -721,6 +735,7 @@
+         g_mode = m;
+         detail::g_active = m != Mode::Off;
+     }
++    void setFastPaths(bool on) { detail::g_fast = on; } // ER-260 local
+ 
+     Counters counters() { return g_counters; }
+     void resetCounters() { g_counters = {}; }
+@@ -729,9 +744,9 @@
+     {
+         const Counters &c = g_counters;
+         std::fprintf(out,
+-                     "[er258] VU1 recomp (%s): asked %llu, translated %llu (ended %llu, bail-outs %llu, not handled %llu), "
++                     "[er258] VU1 recomp (%s, fast paths %s): asked %llu, translated %llu (ended %llu, bail-outs %llu, not handled %llu), "
+                      "interpreted %llu; check: %llu runs compared, %llu mismatches, %llu with bookkeeping-only differences\n",
+-                     g_mode == Mode::Off ? "0" : g_mode == Mode::On ? "1" : "check",
++                     g_mode == Mode::Off ? "0" : g_mode == Mode::On ? "1" : "check", detail::g_fast ? "1" : "0",
+                      static_cast<unsigned long long>(c.asked), static_cast<unsigned long long>(c.translated),
+                      static_cast<unsigned long long>(c.ended), static_cast<unsigned long long>(c.bailouts),
+                      static_cast<unsigned long long>(c.notHandled), static_cast<unsigned long long>(c.misses),
+diff -ruN --binary a/ps2xRuntime/tools/er139_vu1_replay.cpp b/ps2xRuntime/tools/er139_vu1_replay.cpp
+--- a/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-11-27 16:55:52.256034100 -0500
++++ b/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-11-28 15:18:01.476146300 -0500
+@@ -522,7 +522,8 @@
+     // ER-258 local: the VU1 recompiler switch (PS2X_VU1_RECOMP = 0 / 1 / check) and its counters over all passes.
+     const vu1rc::Counters rc = vu1rc::counters();
+     std::cout << "PS2X_VU1_RECOMP "
+-              << (vu1rc::mode() == vu1rc::Mode::Off ? "0" : vu1rc::mode() == vu1rc::Mode::On ? "1" : "check") << "\n";
++              << (vu1rc::mode() == vu1rc::Mode::Off ? "0" : vu1rc::mode() == vu1rc::Mode::On ? "1" : "check")
++              << ", PS2X_VU1_FAST " << (vu1rc::fastPaths() ? "1" : "0") << "\n"; // ER-260 local
+     if (vu1rc::mode() != vu1rc::Mode::Off)
+     {
+         std::cout.flush();
+diff -ruN --binary a/ps2xRuntime/tools/er139_vu1_tests_main.cpp b/ps2xRuntime/tools/er139_vu1_tests_main.cpp
+--- a/ps2xRuntime/tools/er139_vu1_tests_main.cpp	2026-11-27 15:19:33.458436500 -0500
++++ b/ps2xRuntime/tools/er139_vu1_tests_main.cpp	2026-11-28 15:21:38.496608800 -0500
+@@ -12,6 +12,7 @@
+ void register_ps2_vu1_exact_tests();
+ void register_ps2_vu1_recomp_tests();
+ void register_ps2_vu1_bench_tests();
++void register_ps2_vu1_fast_tests(); // ER-260 local
+ 
+ int main()
+ {
+@@ -19,6 +20,7 @@
+     register_ps2_vu1_exact_tests();
+     register_ps2_vu1_recomp_tests();
+     register_ps2_vu1_bench_tests();
++    register_ps2_vu1_fast_tests(); // ER-260 local
+     const int res = MiniTest::Run();
+     std::cout.flush();
+     std::cerr.flush();
+diff -ruN --binary a/ps2xTest/CMakeLists.txt b/ps2xTest/CMakeLists.txt
+--- a/ps2xTest/CMakeLists.txt	2026-11-27 15:20:18.746605100 -0500
++++ b/ps2xTest/CMakeLists.txt	2026-11-28 15:21:38.496608800 -0500
+@@ -33,6 +33,7 @@
+     src/ps2_vu1_exact_tests.cpp # ER-258 local
+     src/ps2_vu1_recomp_tests.cpp # ER-258 local
+     src/ps2_vu1_bench.cpp # ER-258 local
++    src/ps2_vu1_fast_tests.cpp # ER-260 local
+     src/ps2_vu_tests.cpp
+     src/ps2_gs_tests.cpp
+     src/ps2_iop_tests.cpp
+diff -ruN --binary a/ps2xTest/src/main.cpp b/ps2xTest/src/main.cpp
+--- a/ps2xTest/src/main.cpp	2026-11-27 15:20:18.750393700 -0500
++++ b/ps2xTest/src/main.cpp	2026-11-28 15:21:38.499609500 -0500
+@@ -14,6 +14,7 @@
+ void register_ps2_vu1_exact_tests();  // ER-258 local
+ void register_ps2_vu1_recomp_tests(); // ER-258 local
+ void register_ps2_vu1_bench_tests();  // ER-258 local
++void register_ps2_vu1_fast_tests();   // ER-260 local
+ void register_ps2_vu_tests();
+ void register_ps2_gs_tests();
+ void register_ps2_iop_tests();
+@@ -40,6 +41,7 @@
+     register_ps2_vu1_exact_tests();  // ER-258 local
+     register_ps2_vu1_recomp_tests(); // ER-258 local
+     register_ps2_vu1_bench_tests();  // ER-258 local
++    register_ps2_vu1_fast_tests();   // ER-260 local
+     register_ps2_vu_tests();
+     register_ps2_gs_tests();
+     register_ps2_iop_tests();
+diff -ruN --binary a/ps2xTest/src/ps2_vu1_fast_tests.cpp b/ps2xTest/src/ps2_vu1_fast_tests.cpp
+--- a/ps2xTest/src/ps2_vu1_fast_tests.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xTest/src/ps2_vu1_fast_tests.cpp	2026-11-28 19:22:26.464766100 -0500
+@@ -0,0 +1,748 @@
++// ER-260 local (Ringsmith; the VU1 design's phase 2, "ER-139d"): differential tests of the VU1 fast paths
++// (ps2xRuntime/src/lib/vu/ps2_vu1_fast.h) against the phase-1 helpers (ps2_vu1_exact.h) exactly as the generated
++// code's original path (runT<false>) calls them.
++//
++// Compared per case: every bit of the destination vector (dest lanes and the untouched ones), MAC, the current status
++// bits, the product-sum sticky bits and the host MXCSR exception status bits the computation raised.
++//   R: random cases over every form / operand source / dest / bc (edge values, cancelling operands, ordinary values),
++//      under MXCSR round-toward-zero (the run's mode), also with FTZ, with DAZ and under round-to-nearest.
++//      ER260_TEST_SCALE=<n> multiplies the counts.
++//   X: exhaustive tests on reduced domains (ER260_EXHAUSTIVE=1; ER260_THREADS=<n>, default 16): normalisation and
++//      FTOI0 / 4 / 12 / 15 over all 2^32 lane bit patterns; ADD / SUB / MUL / MAX / MINI over every pair of a 2^16-value
++//      domain (every sign and exponent, 7 high mantissa bits, half with random low bits): 2^32 pairs each; MADD / MSUB
++//      over every pair of a 2^14-value domain with 16 accumulators per pair (the product's own value, its neighbours
++//      and negation, zeros, random): 2^32 cases each.
++
++#include "MiniTest.h"
++#include "vu/ps2_vu1_exact.h"
++#include "vu/ps2_vu1_fast.h"
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++#include <xmmintrin.h>
++
++#pragma fenv_access(on)
++
++#if defined(_MSC_VER)
++#define ER260_NOINLINE __declspec(noinline)
++#else
++#define ER260_NOINLINE __attribute__((noinline))
++#endif
++
++namespace
++{
++    using vu1x::FmacForm;
++    using vu1x::FmacSrc;
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // Environment, MXCSR
++    // ---------------------------------------------------------------------------------------------------------------
++
++    constexpr uint32_t kMxStatus = 0x3Fu;             // IE DE ZE OE UE PE
++    constexpr uint32_t kMxRz = 0x1F80u | 0x6000u;      // all exceptions masked, round toward zero (the run's mode)
++    constexpr uint32_t kMxModes[4] = {kMxRz, kMxRz | 0x8000u /* FTZ */, kMxRz | 0x0040u /* DAZ */,
++                                      0x1F80u /* round to nearest */};
++    const char *const kMxNames[4] = {"RZ", "RZ+FTZ", "RZ+DAZ", "RN"};
++
++    inline void clearFlags() { _mm_setcsr(_mm_getcsr() & ~kMxStatus); }
++    inline uint32_t takeFlags() { return _mm_getcsr() & kMxStatus; }
++
++    struct MxScope
++    {
++        uint32_t previous;
++        explicit MxScope(uint32_t csr) : previous(_mm_getcsr()) { _mm_setcsr(csr); }
++        ~MxScope() { _mm_setcsr(previous); }
++    };
++
++    uint64_t envU64(const char *name, uint64_t dflt)
++    {
++        const char *v = std::getenv(name);
++        if (!v || !*v)
++            return dflt;
++        const long long n = std::atoll(v);
++        return n > 0 ? static_cast<uint64_t>(n) : dflt;
++    }
++    uint64_t scaled(uint64_t base) { return base * envU64("ER260_TEST_SCALE", 1); }
++    bool exhaustive() { return envU64("ER260_EXHAUSTIVE", 0) != 0; }
++    unsigned threadCount() { return static_cast<unsigned>(envU64("ER260_THREADS", 16)); }
++
++    uint32_t bitsOf(float f)
++    {
++        uint32_t b;
++        std::memcpy(&b, &f, 4);
++        return b;
++    }
++    float floatOf(uint32_t b)
++    {
++        float f;
++        std::memcpy(&f, &b, 4);
++        return f;
++    }
++
++    struct Rng
++    {
++        uint64_t s;
++        explicit Rng(uint64_t seed) : s(seed ? seed : 0x9E3779B97F4A7C15ull) {}
++        uint64_t next()
++        {
++            s ^= s << 13;
++            s ^= s >> 7;
++            s ^= s << 17;
++            return s;
++        }
++        uint32_t u32() { return static_cast<uint32_t>(next() >> 16); }
++        uint32_t below(uint32_t n) { return static_cast<uint32_t>((next() >> 20) % n); }
++    };
++
++    // Operands: edge values (zeros, denormals, smallest / largest normals, infinities, NaNs, values whose products
++    // or sums under- / overflow), chosen exponents, anything, ordinary values (as ER-258's test set).
++    const uint32_t kEdge[] = {
++        0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007FFFFFu, 0x807FFFFFu, 0x00400000u, 0x00800000u,
++        0x80800000u, 0x00800001u, 0x00FFFFFFu, 0x01000000u, 0x3F800000u, 0xBF800000u, 0x3F800001u, 0x3F7FFFFFu,
++        0x40000000u, 0x3F000000u, 0x34000000u, 0x33800000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F7FFFFEu, 0x7F000000u,
++        0x7E800000u, 0x7F800000u, 0xFF800000u, 0x7F800001u, 0x7FC00000u, 0xFFC00000u, 0x7FFFFFFFu, 0xFFFFFFFFu,
++        0x1F800000u, 0x9F800000u, 0x1F7FFFFFu, 0x20000000u, 0x0C000000u, 0x00FFFFFEu, 0x5F800000u, 0xDF800000u,
++        0x5F7FFFFFu, 0x5F000000u, 0x72000000u, 0x7E000000u, 0x4B000000u, 0x4AFFFFFFu, 0x4F000000u, 0xCF000000u,
++        0x4EFFFFFFu, 0x46FFFE00u, 0x47000000u, 0x43000000u, 0x4E7FFFFFu, 0xCE7FFFFFu, 0x4EFFFFFEu, 0xCF000001u,
++        0x38800000u, 0x39000000u, 0x45800000u, 0x44FFFFFFu, 0x41800000u, 0x417FFFFFu,
++    };
++    constexpr uint32_t kEdgeCount = sizeof(kEdge) / sizeof(kEdge[0]);
++
++    uint32_t operandBits(Rng &r)
++    {
++        switch (r.below(8))
++        {
++        case 0:
++        case 1:
++            return kEdge[r.below(kEdgeCount)];
++        case 2:
++            return r.u32();
++        case 3:
++        {
++            static const uint32_t exps[] = {0u, 1u, 2u, 0x3Fu, 0x40u, 0x7Eu, 0x7Fu, 0x80u, 0x9Du, 0x9Eu, 0x9Fu,
++                                            0xBEu, 0xBFu, 0xFDu, 0xFEu, 0xFFu};
++            const uint32_t e = exps[r.below(sizeof(exps) / sizeof(exps[0]))];
++            return (r.u32() & 0x80000000u) | (e << 23) | (r.u32() & 0x007FFFFFu);
++        }
++        case 4:
++            return kEdge[r.below(kEdgeCount)] ^ (r.u32() & 0xFu);
++        default:
++        {
++            const uint32_t e = 0x60u + r.below(0x40u);
++            return (r.u32() & 0x80000000u) | (e << 23) | (r.u32() & 0x007FFFFFu);
++        }
++        }
++    }
++
++    // A second operand related to a (its negation, a neighbour of it or of its negation, itself, or anything).
++    uint32_t relatedBits(Rng &r, uint32_t a)
++    {
++        switch (r.below(6))
++        {
++        case 0:
++            return a ^ 0x80000000u;
++        case 1:
++            return (a ^ 0x80000000u) + (r.below(3) - 1u);
++        case 2:
++            return a + (r.below(3) - 1u);
++        case 3:
++            return a;
++        default:
++            return operandBits(r);
++        }
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // FMAC: the reference (runT<false>'s emitted text, ER-259) and the fast path (runT<true>'s)
++    // ---------------------------------------------------------------------------------------------------------------
++
++    struct FmacIn
++    {
++        float vs[4], vt[4], acc[4], dst[4];
++        float q, i;
++    };
++    struct Out
++    {
++        uint32_t uv[4];
++        uint32_t mac, st, sticky, fl;
++        bool operator==(const Out &o) const
++        {
++            return std::memcmp(uv, o.uv, 16) == 0 && mac == o.mac && st == o.st && sticky == o.sticky && fl == o.fl;
++        }
++    };
++
++    template <FmacForm Fm, FmacSrc S, unsigned D, unsigned Bc>
++    ER260_NOINLINE void refFmac(const FmacIn &in, Out &o)
++    {
++        float uv[4];
++        vu1x::FmacLanes L;
++        vu1x::fmac<Fm, S>(D, Bc, in.vs, in.vt, in.acc, in.q, in.i, L);
++        vu1x::fmacMacStatus(L.laneFlags, D, o.mac, o.st);
++        o.sticky = L.extraSticky;
++        std::memcpy(uv, in.dst, 16);
++        for (uint32_t c = 0; c < 4u; ++c)
++            if (D & (8u >> c))
++                uv[c] = L.value[c];
++        std::memcpy(o.uv, uv, 16);
++    }
++
++    template <FmacForm Fm, FmacSrc S, unsigned D, unsigned Bc>
++    ER260_NOINLINE void fastFmac(const FmacIn &in, Out &o)
++    {
++        float uv[4];
++        std::memcpy(uv, in.dst, 16);
++        vu1f::fmac<Fm, S, D, Bc>(in.vs, in.vt, in.acc, in.q, in.i, uv, o.mac, o.st, o.sticky);
++        std::memcpy(o.uv, uv, 16);
++    }
++
++    using FmacFn = void (*)(const FmacIn &, Out &);
++    struct FmacPair
++    {
++        FmacFn ref, fast;
++    };
++
++    constexpr FmacForm kForms[5] = {FmacForm::Add, FmacForm::Sub, FmacForm::Mul, FmacForm::Madd, FmacForm::Msub};
++    const char *const kFormNames[5] = {"Add", "Sub", "Mul", "Madd", "Msub"};
++    constexpr FmacSrc kSrcs[4] = {FmacSrc::Bc, FmacSrc::Q, FmacSrc::I, FmacSrc::Vec};
++    const char *const kSrcNames[4] = {"Bc", "Q", "I", "Vec"};
++
++    template <size_t Fi, size_t Si, size_t Bi, size_t... Ds>
++    std::array<FmacPair, 15> fmacByDest(std::index_sequence<Ds...>)
++    {
++        constexpr FmacForm Fm = kForms[Fi];
++        constexpr FmacSrc S = kSrcs[Si];
++        constexpr unsigned Bc = S == FmacSrc::Bc ? static_cast<unsigned>(Bi) : 0u;
++        return {FmacPair{&refFmac<Fm, S, static_cast<unsigned>(Ds + 1), Bc>,
++                         &fastFmac<Fm, S, static_cast<unsigned>(Ds + 1), Bc>}...};
++    }
++    template <size_t Fi, size_t Si, size_t... Bs>
++    std::array<std::array<FmacPair, 15>, 4> fmacByBc(std::index_sequence<Bs...>)
++    {
++        return {fmacByDest<Fi, Si, Bs>(std::make_index_sequence<15>())...};
++    }
++    template <size_t Fi, size_t... Ss>
++    std::array<std::array<std::array<FmacPair, 15>, 4>, 4> fmacBySrc(std::index_sequence<Ss...>)
++    {
++        return {fmacByBc<Fi, Ss>(std::make_index_sequence<4>())...};
++    }
++    template <size_t... Fs>
++    std::array<std::array<std::array<std::array<FmacPair, 15>, 4>, 4>, 5> fmacTable(std::index_sequence<Fs...>)
++    {
++        return {fmacBySrc<Fs>(std::make_index_sequence<4>())...};
++    }
++    // [form][src][bc][dest - 1]
++    const auto &kFmac()
++    {
++        static const auto t = fmacTable(std::make_index_sequence<5>());
++        return t;
++    }
++
++    // Runs both with the MXCSR status bits cleared before each, records the bits each raised.
++    template <typename In, typename Fn>
++    bool same(Fn ref, Fn fast, const In &in, Out &a, Out &b)
++    {
++        clearFlags();
++        ref(in, a);
++        a.fl = takeFlags();
++        clearFlags();
++        fast(in, b);
++        b.fl = takeFlags();
++        return a == b;
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // MAX / MINI and FTOI
++    // ---------------------------------------------------------------------------------------------------------------
++
++    struct UnIn
++    {
++        float vs[4], vt[4], dst[4];
++        float i;
++    };
++
++    // Src 0 = ft[Bc], 1 = I, 2 = ft[c]; as the generator's emitted text (ER-259).
++    template <bool Max, unsigned Src, unsigned D, unsigned Bc>
++    ER260_NOINLINE void refMaxMini(const UnIn &in, Out &o)
++    {
++        float uv[4];
++        std::memcpy(uv, in.dst, 16);
++        if constexpr (Src == 0u)
++        {
++            const float bcv = vu1x::normalizeOperand(in.vt[Bc]);
++            for (uint32_t c = 0; c < 4u; ++c)
++                if (D & (8u >> c))
++                    uv[c] = Max ? vu1x::maxValue(vu1x::normalizeOperand(in.vs[c]), bcv)
++                                : vu1x::miniValue(vu1x::normalizeOperand(in.vs[c]), bcv);
++        }
++        else if constexpr (Src == 1u)
++        {
++            const float bcv = vu1x::normalizeOperand(in.i);
++            for (uint32_t c = 0; c < 4u; ++c)
++                if (D & (8u >> c))
++                    uv[c] = Max ? vu1x::maxValue(vu1x::normalizeOperand(in.vs[c]), bcv)
++                                : vu1x::miniValue(vu1x::normalizeOperand(in.vs[c]), bcv);
++        }
++        else
++        {
++            for (uint32_t c = 0; c < 4u; ++c)
++                if (D & (8u >> c))
++                    uv[c] = Max ? vu1x::maxValue(vu1x::normalizeOperand(in.vs[c]), vu1x::normalizeOperand(in.vt[c]))
++                                : vu1x::miniValue(vu1x::normalizeOperand(in.vs[c]), vu1x::normalizeOperand(in.vt[c]));
++        }
++        std::memcpy(o.uv, uv, 16);
++        o.mac = o.st = o.sticky = 0u;
++    }
++    template <bool Max, unsigned Src, unsigned D, unsigned Bc>
++    ER260_NOINLINE void fastMaxMini(const UnIn &in, Out &o)
++    {
++        float uv[4];
++        std::memcpy(uv, in.dst, 16);
++        vu1f::maxMini<Max, Src, D, Bc>(in.vs, in.vt, in.i, uv);
++        std::memcpy(o.uv, uv, 16);
++        o.mac = o.st = o.sticky = 0u;
++    }
++
++    template <unsigned Sh, unsigned D>
++    ER260_NOINLINE void refFtoi(const UnIn &in, Out &o)
++    {
++        float uv[4];
++        std::memcpy(uv, in.dst, 16);
++        for (uint32_t c = 0; c < 4u; ++c)
++            if (D & (8u >> c))
++                uv[c] = vu1x::ftoi<Sh>(vu1x::normalizeOperand(in.vs[c]));
++        std::memcpy(o.uv, uv, 16);
++        o.mac = o.st = o.sticky = 0u;
++    }
++    template <unsigned Sh, unsigned D>
++    ER260_NOINLINE void fastFtoi(const UnIn &in, Out &o)
++    {
++        float uv[4];
++        std::memcpy(uv, in.dst, 16);
++        vu1f::ftoi<Sh, D>(in.vs, uv);
++        std::memcpy(o.uv, uv, 16);
++        o.mac = o.st = o.sticky = 0u;
++    }
++
++    using UnFn = void (*)(const UnIn &, Out &);
++    struct UnPair
++    {
++        UnFn ref, fast;
++    };
++
++    template <bool Max, unsigned Src, unsigned Bc, size_t... Ds>
++    std::array<UnPair, 15> mmByDest(std::index_sequence<Ds...>)
++    {
++        return {UnPair{&refMaxMini<Max, Src, static_cast<unsigned>(Ds + 1), Bc>,
++                       &fastMaxMini<Max, Src, static_cast<unsigned>(Ds + 1), Bc>}...};
++    }
++    // [max][kind 0..5: bc x, y, z, w, I, vector][dest - 1]
++    template <bool Max>
++    std::array<std::array<UnPair, 15>, 6> mmTable()
++    {
++        const auto d = std::make_index_sequence<15>();
++        return {mmByDest<Max, 0u, 0u>(d), mmByDest<Max, 0u, 1u>(d), mmByDest<Max, 0u, 2u>(d),
++                mmByDest<Max, 0u, 3u>(d), mmByDest<Max, 1u, 0u>(d), mmByDest<Max, 2u, 0u>(d)};
++    }
++    const std::array<std::array<UnPair, 15>, 6> &kMm(bool max)
++    {
++        static const auto tMax = mmTable<true>();
++        static const auto tMin = mmTable<false>();
++        return max ? tMax : tMin;
++    }
++
++    template <unsigned Sh, size_t... Ds>
++    std::array<UnPair, 15> ftoiByDest(std::index_sequence<Ds...>)
++    {
++        return {UnPair{&refFtoi<Sh, static_cast<unsigned>(Ds + 1)>, &fastFtoi<Sh, static_cast<unsigned>(Ds + 1)>}...};
++    }
++    const std::array<std::array<UnPair, 15>, 4> &kFtoi()
++    {
++        static const std::array<std::array<UnPair, 15>, 4> t = {
++            ftoiByDest<0u>(std::make_index_sequence<15>()), ftoiByDest<4u>(std::make_index_sequence<15>()),
++            ftoiByDest<12u>(std::make_index_sequence<15>()), ftoiByDest<15u>(std::make_index_sequence<15>())};
++        return t;
++    }
++    constexpr unsigned kShifts[4] = {0u, 4u, 12u, 15u};
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // Reporting
++    // ---------------------------------------------------------------------------------------------------------------
++
++    struct Tally
++    {
++        std::atomic<uint64_t> cases{0}, diffs{0}, flagOnlyDiffs{0};
++        std::mutex m;
++        int printed = 0;
++        void diff(const std::string &what, const Out &a, const Out &b)
++        {
++            const bool flagOnly = std::memcmp(a.uv, b.uv, 16) == 0 && a.mac == b.mac && a.st == b.st &&
++                                  a.sticky == b.sticky;
++            ++diffs;
++            if (flagOnly)
++                ++flagOnlyDiffs;
++            std::lock_guard<std::mutex> g(m);
++            if (printed++ < 12)
++                std::printf("  DIFF %s: ref uv %08X %08X %08X %08X mac %04X st %X sticky %X fl %02X | fast uv %08X %08X "
++                            "%08X %08X mac %04X st %X sticky %X fl %02X\n",
++                            what.c_str(), a.uv[0], a.uv[1], a.uv[2], a.uv[3], a.mac, a.st, a.sticky, a.fl, b.uv[0],
++                            b.uv[1], b.uv[2], b.uv[3], b.mac, b.st, b.sticky, b.fl);
++        }
++    };
++
++    std::string hexIn(const float *v, int n)
++    {
++        std::string s;
++        char b[12];
++        for (int k = 0; k < n; ++k)
++        {
++            std::snprintf(b, sizeof(b), "%08X ", bitsOf(v[k]));
++            s += b;
++        }
++        return s;
++    }
++
++    void report(TestCase &t, const char *name, Tally &tally, double seconds)
++    {
++        std::printf("[er260] %s: %llu cases, %llu differences (%llu in MXCSR status bits only), %.1f s\n", name,
++                    static_cast<unsigned long long>(tally.cases.load()), static_cast<unsigned long long>(tally.diffs.load()),
++                    static_cast<unsigned long long>(tally.flagOnlyDiffs.load()), seconds);
++        std::fflush(stdout);
++        t.Equals(tally.diffs.load(), 0ull, std::string(name) + ": differences");
++        t.IsTrue(tally.cases.load() > 0u, std::string(name) + ": cases run");
++    }
++
++    double since(std::chrono::steady_clock::time_point t0)
++    {
++        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++    }
++
++    // Splits [0, total) over the worker threads; body(begin, end, threadIndex) runs under MXCSR round toward zero.
++    template <typename Body>
++    void parallel(uint64_t total, Body body)
++    {
++        const unsigned n = threadCount();
++        std::vector<std::thread> th;
++        for (unsigned k = 0; k < n; ++k)
++        {
++            const uint64_t b = total * k / n, e = total * (k + 1) / n;
++            th.emplace_back([=]
++                            {
++                MxScope mx(kMxRz);
++                body(b, e, k); });
++        }
++        for (auto &x : th)
++            x.join();
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // R: random cases
++    // ---------------------------------------------------------------------------------------------------------------
++
++    void randomFmac(TestCase &t)
++    {
++        Tally tally;
++        const auto t0 = std::chrono::steady_clock::now();
++        const uint64_t perMode[4] = {scaled(16000000), scaled(2000000), scaled(2000000), scaled(2000000)};
++        for (int mode = 0; mode < 4; ++mode)
++        {
++            parallel(perMode[mode], [&, mode](uint64_t b, uint64_t e, unsigned k)
++                     {
++                MxScope mx(kMxModes[mode]);
++                Rng r(0x2600000ull + 7919ull * k + 104729ull * static_cast<uint64_t>(mode));
++                for (uint64_t n = b; n < e; ++n)
++                {
++                    const uint32_t fi = r.below(5), si = r.below(4), bc = si == 0 ? r.below(4) : 0u;
++                    const uint32_t d = 1u + (r.below(4) == 0 ? 14u : r.below(15)); // dest 0xF a quarter of the time
++                    FmacIn in;
++                    uint32_t vs[4], vt[4], acc[4], dst[4];
++                    for (int c = 0; c < 4; ++c)
++                    {
++                        vs[c] = operandBits(r);
++                        vt[c] = r.below(2) ? relatedBits(r, vs[c]) : operandBits(r);
++                        dst[c] = r.u32();
++                    }
++                    const uint32_t q = r.below(3) ? operandBits(r) : relatedBits(r, vs[r.below(4)]);
++                    const uint32_t i = r.below(3) ? operandBits(r) : relatedBits(r, vs[r.below(4)]);
++                    std::memcpy(in.vs, vs, 16);
++                    std::memcpy(in.vt, vt, 16);
++                    std::memcpy(in.dst, dst, 16);
++                    in.q = floatOf(q);
++                    in.i = floatOf(i);
++                    // acc: anything, or (often) the negated or equal float product of the lane's operands, or a
++                    // neighbour of it, so acc +- product cancels to 0 or to a tiny value.
++                    for (int c = 0; c < 4; ++c)
++                    {
++                        const float a = vu1x::normalizeOperand(in.vs[c]);
++                        const float bsrc = si == 0 ? in.vt[bc] : si == 1 ? in.q : si == 2 ? in.i : in.vt[c];
++                        const float p = a * vu1x::normalizeOperand(bsrc);
++                        switch (r.below(5))
++                        {
++                        case 0:
++                        case 1:
++                            acc[c] = operandBits(r);
++                            break;
++                        case 2:
++                            acc[c] = bitsOf(p);
++                            break;
++                        case 3:
++                            acc[c] = bitsOf(p) ^ 0x80000000u;
++                            break;
++                        default:
++                            acc[c] = (bitsOf(p) ^ (r.below(2) ? 0x80000000u : 0u)) + (r.below(3) - 1u);
++                            break;
++                        }
++                    }
++                    std::memcpy(in.acc, acc, 16);
++                    const FmacPair &f = kFmac()[fi][si][bc][d - 1];
++                    Out o1, o2;
++                    ++tally.cases;
++                    if (!same(f.ref, f.fast, in, o1, o2))
++                        tally.diff(std::string(kMxNames[mode]) + " " + kFormNames[fi] + kSrcNames[si] + " bc " +
++                                       std::to_string(bc) + " dest " + std::to_string(d) + " vs " + hexIn(in.vs, 4) +
++                                       "vt " + hexIn(in.vt, 4) + "acc " + hexIn(in.acc, 4) + "q " + hexIn(&in.q, 1) +
++                                       "i " + hexIn(&in.i, 1),
++                                   o1, o2);
++                } });
++        }
++        report(t, "R FMAC (every form, source, bc and dest; RZ, RZ+FTZ, RZ+DAZ, RN)", tally, since(t0));
++    }
++
++    void randomUnary(TestCase &t)
++    {
++        Tally mm, ft;
++        const auto t0 = std::chrono::steady_clock::now();
++        for (int mode = 0; mode < 4; ++mode)
++        {
++            const uint64_t count = mode == 0 ? scaled(4000000) : scaled(500000);
++            parallel(count, [&, mode](uint64_t b, uint64_t e, unsigned k)
++                     {
++                MxScope mx(kMxModes[mode]);
++                Rng r(0x2601000ull + 7919ull * k + 104729ull * static_cast<uint64_t>(mode));
++                for (uint64_t n = b; n < e; ++n)
++                {
++                    UnIn in;
++                    uint32_t vs[4], vt[4], dst[4];
++                    for (int c = 0; c < 4; ++c)
++                    {
++                        vs[c] = operandBits(r);
++                        vt[c] = r.below(2) ? relatedBits(r, vs[c]) : operandBits(r);
++                        dst[c] = r.u32();
++                    }
++                    std::memcpy(in.vs, vs, 16);
++                    std::memcpy(in.vt, vt, 16);
++                    std::memcpy(in.dst, dst, 16);
++                    in.i = floatOf(r.below(2) ? relatedBits(r, vs[r.below(4)]) : operandBits(r));
++                    const uint32_t d = 1u + (r.below(4) == 0 ? 14u : r.below(15));
++                    Out o1, o2;
++                    // MAX / MINI
++                    const bool max = r.below(2) != 0;
++                    const uint32_t kind = r.below(6);
++                    const UnPair &p = kMm(max)[kind][d - 1];
++                    ++mm.cases;
++                    if (!same(p.ref, p.fast, in, o1, o2))
++                        mm.diff(std::string(kMxNames[mode]) + (max ? " MAX" : " MINI") + " kind " + std::to_string(kind) +
++                                    " dest " + std::to_string(d) + " vs " + hexIn(in.vs, 4) + "vt " + hexIn(in.vt, 4) +
++                                    "i " + hexIn(&in.i, 1),
++                                o1, o2);
++                    // FTOI (values near the saturation bounds included through the edge table)
++                    const uint32_t sh = r.below(4);
++                    const UnPair &q = kFtoi()[sh][d - 1];
++                    ++ft.cases;
++                    if (!same(q.ref, q.fast, in, o1, o2))
++                        ft.diff(std::string(kMxNames[mode]) + " FTOI" + std::to_string(kShifts[sh]) + " dest " +
++                                    std::to_string(d) + " vs " + hexIn(in.vs, 4),
++                                o1, o2);
++                } });
++        }
++        const double s = since(t0);
++        report(t, "R MAX / MINI (bc, I, vector; every dest; 4 MXCSR modes)", mm, s);
++        report(t, "R FTOI0 / 4 / 12 / 15 (every dest; 4 MXCSR modes)", ft, s);
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // X: exhaustive tests on reduced domains
++    // ---------------------------------------------------------------------------------------------------------------
++
++    // 2^16 values: every sign and exponent, the 7 high mantissa bits; odd k also get 16 hashed low mantissa bits.
++    uint32_t d16(uint32_t k)
++    {
++        const uint32_t low = (k & 1u) ? ((k * 2654435761u) >> 16) & 0xFFFFu : 0u;
++        return ((k >> 15) & 1u) << 31 | ((k >> 7) & 0xFFu) << 23 | (k & 0x7Fu) << 16 | low;
++    }
++    // 2^14 values: every sign and exponent, the 5 high mantissa bits; odd k also get 18 hashed low mantissa bits.
++    uint32_t d14(uint32_t k)
++    {
++        const uint32_t low = (k & 1u) ? ((k * 2654435761u) >> 14) & 0x3FFFFu : 0u;
++        return ((k >> 13) & 1u) << 31 | ((k >> 5) & 0xFFu) << 23 | (k & 0x1Fu) << 18 | low;
++    }
++
++    void exhaustiveNormalize(TestCase &t)
++    {
++        Tally tally;
++        const auto t0 = std::chrono::steady_clock::now();
++        parallel(1ull << 30, [&](uint64_t b, uint64_t e, unsigned)
++                 {
++            uint64_t local = 0;
++            for (uint64_t n = b; n < e; ++n)
++            {
++                alignas(16) uint32_t in[4], out[4];
++                for (uint32_t c = 0; c < 4u; ++c)
++                    in[c] = static_cast<uint32_t>(n * 4u + c);
++                _mm_store_ps(reinterpret_cast<float *>(out), vu1f::normalize4(_mm_load_ps(reinterpret_cast<const float *>(in))));
++                for (uint32_t c = 0; c < 4u; ++c)
++                {
++                    const uint32_t ref = bitsOf(vu1x::normalizeOperand(floatOf(in[c])));
++                    if (ref != out[c])
++                    {
++                        Out a{}, x{};
++                        a.uv[0] = ref;
++                        x.uv[0] = out[c];
++                        tally.diff("normalize " + hexIn(reinterpret_cast<const float *>(&in[c]), 1), a, x);
++                    }
++                }
++                local += 4;
++            }
++            tally.cases += local; });
++        report(t, "X normalisation, all 2^32 bit patterns", tally, since(t0));
++    }
++
++    template <typename Make, typename Fn>
++    void exhaustiveRun(TestCase &t, const char *name, uint64_t calls, Fn ref, Fn fast, Make make)
++    {
++        Tally tally;
++        const auto t0 = std::chrono::steady_clock::now();
++        parallel(calls, [&](uint64_t b, uint64_t e, unsigned)
++                 {
++            uint64_t local = 0;
++            for (uint64_t n = b; n < e; ++n)
++            {
++                auto in = make(n);
++                Out o1, o2;
++                if (!same(ref, fast, in, o1, o2))
++                    tally.diff(std::string(name) + " call " + std::to_string(n), o1, o2);
++                local += 4;
++            }
++            tally.cases += local; });
++        report(t, name, tally, since(t0));
++    }
++
++    void exhaustiveFtoi(TestCase &t)
++    {
++        for (uint32_t sh = 0; sh < 4u; ++sh)
++        {
++            const std::string name = "X FTOI" + std::to_string(kShifts[sh]) + ", all 2^32 lane bit patterns";
++            const UnPair &p = kFtoi()[sh][14];
++            exhaustiveRun(t, name.c_str(), 1ull << 30, p.ref, p.fast, [](uint64_t n)
++                          {
++                UnIn in{};
++                for (uint32_t c = 0; c < 4u; ++c)
++                {
++                    in.vs[c] = floatOf(static_cast<uint32_t>(n * 4u + c));
++                    in.dst[c] = floatOf(0xDEADBEEFu);
++                }
++                return in; });
++        }
++    }
++
++    void exhaustivePairs(TestCase &t)
++    {
++        // ADD / SUB / MUL (vector source, dest xyzw): lane c of call n is pair (n * 4 + c) of the 2^16 domain.
++        for (uint32_t fi = 0; fi < 3u; ++fi)
++        {
++            const std::string name = std::string("X ") + kFormNames[fi] + " vector, every pair of the 2^16 domain (2^32)";
++            const FmacPair &f = kFmac()[fi][3][0][14];
++            exhaustiveRun(t, name.c_str(), 1ull << 30, f.ref, f.fast, [](uint64_t n)
++                          {
++                FmacIn in{};
++                for (uint32_t c = 0; c < 4u; ++c)
++                {
++                    const uint64_t k = n * 4u + c;
++                    in.vs[c] = floatOf(d16(static_cast<uint32_t>(k >> 16)));
++                    in.vt[c] = floatOf(d16(static_cast<uint32_t>(k & 0xFFFFu)));
++                    in.dst[c] = floatOf(0xDEADBEEFu);
++                }
++                return in; });
++        }
++        // MAX / MINI (vector form, dest xyzw).
++        for (int mx = 1; mx >= 0; --mx)
++        {
++            const std::string name = std::string("X ") + (mx ? "MAX" : "MINI") + " vector, every pair of the 2^16 domain (2^32)";
++            const UnPair &p = kMm(mx != 0)[5][14];
++            exhaustiveRun(t, name.c_str(), 1ull << 30, p.ref, p.fast, [](uint64_t n)
++                          {
++                UnIn in{};
++                for (uint32_t c = 0; c < 4u; ++c)
++                {
++                    const uint64_t k = n * 4u + c;
++                    in.vs[c] = floatOf(d16(static_cast<uint32_t>(k >> 16)));
++                    in.vt[c] = floatOf(d16(static_cast<uint32_t>(k & 0xFFFFu)));
++                    in.dst[c] = floatOf(0xDEADBEEFu);
++                }
++                return in; });
++        }
++        // MADD / MSUB (vector source, dest xyzw): every pair of the 2^14 domain, 16 accumulators each.
++        for (uint32_t fi = 3; fi < 5u; ++fi)
++        {
++            const std::string name = std::string("X ") + kFormNames[fi] +
++                                     " vector, every pair of the 2^14 domain x 16 accumulators (2^32)";
++            const FmacPair &f = kFmac()[fi][3][0][14];
++            exhaustiveRun(t, name.c_str(), 1ull << 30, f.ref, f.fast, [](uint64_t n)
++                          {
++                FmacIn in{};
++                for (uint32_t c = 0; c < 4u; ++c)
++                {
++                    const uint64_t k = n * 4u + c;        // k = pair * 16 + accumulator choice
++                    const uint32_t pair = static_cast<uint32_t>(k >> 4), choice = static_cast<uint32_t>(k & 15u);
++                    const uint32_t a = d14(pair >> 14), b = d14(pair & 0x3FFFu);
++                    const float p = vu1x::normalizeOperand(floatOf(a)) * vu1x::normalizeOperand(floatOf(b));
++                    const uint32_t pb = bitsOf(p);
++                    uint32_t acc;
++                    switch (choice)
++                    {
++                    case 0: acc = pb; break;
++                    case 1: acc = pb ^ 0x80000000u; break;
++                    case 2: acc = pb + 1u; break;
++                    case 3: acc = pb - 1u; break;
++                    case 4: acc = (pb ^ 0x80000000u) + 1u; break;
++                    case 5: acc = (pb ^ 0x80000000u) - 1u; break;
++                    case 6: acc = 0u; break;
++                    case 7: acc = 0x80000000u; break;
++                    default: acc = d16(static_cast<uint32_t>((k * 0x9E3779B97F4A7C15ull) >> 48)); break;
++                    }
++                    in.vs[c] = floatOf(a);
++                    in.vt[c] = floatOf(b);
++                    in.acc[c] = floatOf(acc);
++                    in.dst[c] = floatOf(0xDEADBEEFu);
++                }
++                return in; });
++        }
++    }
++}
++
++void register_ps2_vu1_fast_tests()
++{
++    MiniTest::Case("PS2VU1Fast", [](TestCase &tc)
++                   {
++        tc.Run("R FMAC fast paths equal the phase-1 helpers", [](TestCase &t) { randomFmac(t); });
++        tc.Run("R MAX / MINI / FTOI fast paths equal the phase-1 helpers", [](TestCase &t) { randomUnary(t); });
++        tc.Run("X exhaustive reduced domains (ER260_EXHAUSTIVE=1)", [](TestCase &t)
++               {
++            if (!exhaustive())
++            {
++                std::printf("[er260] exhaustive tests skipped (set ER260_EXHAUSTIVE=1)\n");
++                return;
++            }
++            exhaustiveNormalize(t);
++            exhaustiveFtoi(t);
++            exhaustivePairs(t); }); });
++}

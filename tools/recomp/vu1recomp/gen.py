@@ -25,14 +25,21 @@ How it works (design: Recomp docs/vu1_recomp_design.md sections 4 and 5; runtime
 - A bail-out (budget, malformed packet, store into a packet in flight, a block past the specialisation cap, the
   debug option) fills the interpreter's queues slot by slot (Ctx::put*), writes the bookkeeping and returns
   Exit::Bailout at a pair boundary; runLoop finishes the run.
+- ER-260: the function is a template, runT<kFast>; at each FMAC (non-crossed), MAX / MINI and FTOI site the fast path
+  (vu1f, ps2_vu1_fast.h) sits under `if constexpr (kFast)` and ER-259's text, unchanged, under the `else`, so
+  runT<false> is the original path; run() picks one per run by vu1rc::fastPaths() (PS2X_VU1_FAST).
 
-Names (vu1gen, segment, stub, ...) are Unofficial.
+Names (vu1gen, segment, stub, runT, kFast, ...) are Unofficial.
 """
 
 import decode as D
 
 QSIZE = {"flag": 8, "efu": 2, "store": 8, "vf": 16, "vi": 8, "acc": 8}
 CAP_STATES = 8
+# ER-260: the FMAC forms and operand sources with a fast path in ps2_vu1_fast.h (the crossed OPMSUB / OPMULA forms
+# keep only the phase-1 helper).
+FAST_FORMS = ("Add", "Sub", "Mul", "Madd", "Msub")
+FAST_SRCS = ("Bc", "Q", "I", "Vec")
 DATA_SIZE = 0x4000
 LANES = range(4)
 
@@ -541,15 +548,22 @@ class Gen:
             if dest:
                 if not to_acc and fd == 0:
                     raise Refuse("%s: FMAC writes vf0 directly" % src)
-                self.emit("    { vu1x::FmacLanes L; vu1x::fmac<vu1x::FmacForm::%s, vu1x::FmacSrc::%s>(0x%X, %d, s.vf[%d], "
-                          "s.vf[%d], s.acc, s.q, s.i, L);" % (form, srcop, dest, bc, fs, ft), out)
                 flag_up = st.alloc("flag", issue + 4, src)
                 flag_up.issue, flag_up.fk, flag_up.wm, flag_up.ws = issue, "fmac", True, True
                 k = flag_up.slot
+                tmp = "uv"
+                dst = "s.acc" if to_acc else "s.vf[%d]" % fd
+                fast = form in FAST_FORMS and srcop in FAST_SRCS
+                if fast:  # ER-260: the fast path (vu1f, ps2_vu1_fast.h); the else branch is ER-259's text unchanged
+                    self.emit("    if constexpr (kFast) { std::memcpy(%s, %s, 16); vu1f::fmac<vu1x::FmacForm::%s, "
+                              "vu1x::FmacSrc::%s, 0x%Xu, %du>(s.vf[%d], s.vf[%d], s.acc, s.q, s.i, %s, flm[%d], fls[%d], "
+                              "flx[%d]); }" % (tmp, dst, form, srcop, dest, bc, fs, ft, tmp, k, k, k), out)
+                    self.emit("    else", out)
+                self.emit("    { vu1x::FmacLanes L; vu1x::fmac<vu1x::FmacForm::%s, vu1x::FmacSrc::%s>(0x%X, %d, s.vf[%d], "
+                          "s.vf[%d], s.acc, s.q, s.i, L);" % (form, srcop, dest, bc, fs, ft), out)
                 self.emit("      vu1x::fmacMacStatus(L.laneFlags, 0x%X, flm[%d], fls[%d]); flx[%d] = L.extraSticky;"
                           % (dest, k, k, k), out)
-                tmp = "uv"
-                self.emit("      std::memcpy(%s, %s, 16); %s }" % (tmp, "s.acc" if to_acc else "s.vf[%d]" % fd, " ".join(
+                self.emit("      std::memcpy(%s, %s, 16); %s }" % (tmp, dst, " ".join(
                     "%s[%d] = L.value[%d];" % (tmp, cc, cc) for cc in mask_lanes(dest))), out)
                 upper_val = tmp
         else:
@@ -557,23 +571,30 @@ class Gen:
             sp = D.upper_special(u) if op >= 0x3C else None
             vd = None
             exprs = None
+            fast_call = None  # ER-260: the vu1f call writing uv's dest lanes (after the memcpy), or None
             if op in (0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17):
                 fn = "maxValue" if op < 0x14 else "miniValue"
                 vd = fd
                 bcx = "vu1x::normalizeOperand(s.vf[%d][%d])" % (ft, op & 3)
                 exprs = lambda cc: "vu1x::%s(vu1x::normalizeOperand(s.vf[%d][%d]), bcv)" % (fn, fs, cc)
                 pre = "const float bcv = %s;" % bcx
+                fast_call = "vu1f::maxMini<%s, 0u, 0x%Xu, %du>(s.vf[%d], s.vf[%d], s.i, uv);" % (
+                    "true" if op < 0x14 else "false", dest, op & 3, fs, ft)
             elif op in (0x1D, 0x1F):
                 fn = "maxValue" if op == 0x1D else "miniValue"
                 vd = fd
                 pre = "const float bcv = vu1x::normalizeOperand(s.i);"
                 exprs = lambda cc: "vu1x::%s(vu1x::normalizeOperand(s.vf[%d][%d]), bcv)" % (fn, fs, cc)
+                fast_call = "vu1f::maxMini<%s, 1u, 0x%Xu, 0u>(s.vf[%d], s.vf[%d], s.i, uv);" % (
+                    "true" if op == 0x1D else "false", dest, fs, ft)
             elif op in (0x2B, 0x2F):
                 fn = "maxValue" if op == 0x2B else "miniValue"
                 vd = fd
                 pre = ""
                 exprs = lambda cc: "vu1x::%s(vu1x::normalizeOperand(s.vf[%d][%d]), vu1x::normalizeOperand(s.vf[%d][%d]))" \
                     % (fn, fs, cc, ft, cc)
+                fast_call = "vu1f::maxMini<%s, 2u, 0x%Xu, 0u>(s.vf[%d], s.vf[%d], s.i, uv);" % (
+                    "true" if op == 0x2B else "false", dest, fs, ft)
             elif sp is not None and 0x10 <= sp <= 0x13:
                 vd, pre = ft, ""
                 sh = (0, 4, 12, 15)[sp - 0x10]
@@ -582,6 +603,7 @@ class Gen:
                 vd, pre = ft, ""
                 sh = (0, 4, 12, 15)[sp - 0x14]
                 exprs = lambda cc: "vu1x::ftoi<%d>(vu1x::normalizeOperand(s.vf[%d][%d]))" % (sh, fs, cc)
+                fast_call = "vu1f::ftoi<%du, 0x%Xu>(s.vf[%d], uv);" % (sh, dest, fs)
             elif sp == 0x1D:
                 vd, pre = ft, ""
                 exprs = lambda cc: "vu1x::absValue(vu1x::normalizeOperand(s.vf[%d][%d]))" % (fs, cc)
@@ -597,6 +619,9 @@ class Gen:
             if vd is not None and dest:
                 if vd == 0:
                     raise Refuse("%s: upper op writes vf0 directly" % src)
+                if fast_call:  # ER-260: the fast path; the else branch is ER-259's text unchanged
+                    self.emit("    if constexpr (kFast) { std::memcpy(uv, s.vf[%d], 16); %s }" % (vd, fast_call), out)
+                    self.emit("    else", out)
                 self.emit("    { %s std::memcpy(uv, s.vf[%d], 16); %s }" % (pre, vd, " ".join(
                     "uv[%d] = %s;" % (cc, exprs(cc)) for cc in mask_lanes(dest))), out)
                 upper_val = "uv"
@@ -1101,7 +1126,10 @@ class Gen:
         labels = self.generate()
         lines = []
         w = lines.append
-        w("vu1rc::Exit %s(vu1rc::Ctx &c, uint32_t entryPc)" % fn_name)
+        # ER-260: one template, instantiated twice: kFast = false is ER-259's code op for op (every op through the
+        # phase-1 helpers), kFast = true takes the vu1f fast paths; fn_name picks one per run (vu1rc::fastPaths()).
+        w("template <bool kFast>")
+        w("vu1rc::Exit %sT(vu1rc::Ctx &c, uint32_t entryPc)" % fn_name)
         w("{")
         w("    if (c.dataSize != 0x4000u) // the translation assumes the VU1 data memory size (16 KiB)")
         w("        return vu1rc::Exit::NotHandled;")
@@ -1137,7 +1165,13 @@ class Gen:
         w("    // ---- bail-outs into the interpreter (cold) ----")
         lines.extend(self.stubs)
         w("}")
+        w("")
+        w("vu1rc::Exit %s(vu1rc::Ctx &c, uint32_t entryPc)" % fn_name)
+        w("{")
+        w("    return vu1rc::fastPaths() ? %sT<true>(c, entryPc) : %sT<false>(c, entryPc);" % (fn_name, fn_name))
+        w("}")
         self.stats["stubs"] = self.nstub
+        self.stats["fast_ops"] = sum(1 for l in self.out if "if constexpr (kFast)" in l)  # emitted sites
         self.stats["specialisations"] = len(self.specs)
         return lines
 

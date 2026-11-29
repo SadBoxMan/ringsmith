@@ -110,6 +110,7 @@ def main(argv):
                  '#include "runtime/ps2_vu1.h"',
                  '#include "runtime/ps2_vu1_recomp.h"',
                  '#include "ps2_vu1_exact.h"',
+                 '#include "ps2_vu1_fast.h" // ER-260: the fast paths (runT<true>)',
                  '#include "vu1gen.h"',
                  "#include <cstdint>",
                  "#include <cstdio>",
@@ -167,9 +168,10 @@ def main(argv):
         write_if_changed(out / ("vu1gen_%s.cpp" % name), "\n".join(lines))
         keep.add("vu1gen_%s.cpp" % name)
         done.append(name)
-        report.append("program 0x%04X (SHA-256 %s): %d pairs, entries %s, %d specialisations, %d stubs, %d pairs emitted"
+        report.append("program 0x%04X (SHA-256 %s): %d pairs, entries %s, %d specialisations, %d stubs, %d pairs emitted, "
+                      "%d fast-path sites"
                       % (base, sha, len(code) // 8, ", ".join("0x%04X" % e for e in entries), g.stats["specialisations"],
-                         g.stats["stubs"], g.stats["pairs"]))
+                         g.stats["stubs"], g.stats["pairs"], g.stats["fast_ops"]))
         report += ["    " + r for r in g.report]
     hdr = [HEADER.rstrip("\n"),
            "#pragma once",

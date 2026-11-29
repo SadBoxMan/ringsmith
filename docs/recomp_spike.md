@@ -2959,3 +2959,120 @@ which this fix does not draw, so it is not from this change; its cause is not tr
 - Other scenes were not checked live with the fix (the replays cover cavern, menus, logo, movie, beach).
 - The 1 latch mismatch in run 2's third capture (above). `ps2x_tests` not run.
 - "Panorama", "island", "background" are **Unofficial** descriptions of what the texture shows.
+
+## 34. ER-260: VU1 fast flag paths and SIMD lanes, proven equal (the VU1 design's phase 2, "ER-139d") (Sat 28 Nov 2026)
+
+Written by ER-260 (Opus 5.5, high), Sat 28 Nov 2026, 15:08 to about 19:40 Eastern (LuciDin away about 15:40-17:40).
+Question (ER-272's rank 1): make the translated VU1 code's exact arithmetic and flags faster, every guest-visible bit
+the same, proven. **Short answer: the twenty-fifth local patch `er260_vu1_fast.patch` adds `src/lib/vu/ps2_vu1_fast.h`
+(SSE2 versions of the FMAC value / exact value / flags, MAX / MINI and FTOI that run the very same IEEE operations four
+or two lanes at a time, with the branches turned into exact masks); the generator now emits each program as
+`runT<kFast>`, `runT<false>` being ER-259's code op for op. 0 differences everywhere (exhaustive domains of 2^32 cases
+per op, 132 million random cases, 10 captures, about 92,000 forced bail-outs, a live check of 3.1 million runs), host
+MXCSR exception bits included. The translated VU1 code is 2.8-3.0x faster in the replays and 2.7-2.8x live: the
+corridor goes from 30 to 40 FPS (game thread 25.8 -> 16.4 ms), the beach from 20 to 30 FPS (37.0 -> 17.3 ms). Default
+on by LuciDin's yes (Sat 28 Nov 2026, about 19:19 Eastern): `PS2X_VU1_FAST` unset or `1` = the fast paths, `0` = the
+original path.**
+
+### 34.1 What was built
+
+- **`src/lib/vu/ps2_vu1_fast.h`** (`vu1f`, Unofficial): `fmac<Form, Src, Dest, Bc>` for the forms ADD / SUB / MUL /
+  MADD / MSUB and the sources bc / Q / I / vector (the crossed OPMSUB / OPMULA keep the phase-1 helper; neither
+  program uses them), `maxMini<Max, Src, Dest, Bc>`, `ftoi<Shift, Dest>`, `normalize4`. One call replaces
+  `vu1x::fmac` + `fmacMacStatus` + the lane copies: the value goes into the dest lanes of the destination copy, MAC,
+  status bits and the product-sum sticky bits into the same locals. SSE2 only (the x64 baseline; the runtime's flags).
+- **Why it is the same (the proof in words; the file's head comment):** every value comes from the same IEEE-754
+  operation on the same operands (ADDPS / MULPS for ADDSS / MULSS, ADDPD / MULPD for ADDSD / MULSD, CVTPS2PD,
+  CVTTPD2DQ for CVTTSD2SI), and a packed SSE operation gives per lane the scalar result under the same MXCSR; no
+  fusing, no reassociation. normalizeOperand's exponent tests become integer compares; fmacExactFlags' signbit / fabs
+  / zero / over / under tests become the sign bit and ordered double compares (the exact value is always finite:
+  normalised operands); MAX / MINI's `(a > b) ? a : b` and `(a < b) ? a : b` are MAXPS / MINPS by definition (Intel
+  SDM, signed zeros included); floatToInt's saturation is `truncate(min(x, INT_MAX))` (CVTTPD2DQ gives INT_MIN for every
+  lane at or below INT_MIN). Lanes outside dest are set to +0 first, so they raise no host exception flag; results go
+  only into dest lanes.
+- **The generator** (`tools/recomp/vu1recomp`): `template <bool kFast> runT`, and `run` calls `runT<true>` or
+  `runT<false>` by `vu1rc::fastPaths()` (one load per run). Each FMAC / MAX / MINI / FTOI site is
+  `if constexpr (kFast) { fast call } else { ER-259's text }`: 208 sites in 0x1000, 185 in 0x2000. Removing those two
+  lines per site gives ER-259's generated files byte for byte (checked with `diff`), so `runT<false>` is the original
+  path. The report line counts the sites.
+- **The switch** `PS2X_VU1_FAST` (patch 25, `ps2_vu1_recomp.h` / `.cpp`): read once at start; unset or `1` = on (after
+  LuciDin's yes; it was unset = off until then), `0` = the original path, anything else = the original path with one
+  log line; `vu1rc::setFastPaths` for tools; the `[er258]` summary line and the replay tool print it.
+- **Tests** `ps2xTest/src/ps2_vu1_fast_tests.cpp` (in `er139_vu1_tests` and `ps2x_tests`): R (random) always,
+  X (exhaustive) with `ER260_EXHAUSTIVE=1` (`ER260_THREADS`, default 16; about 3 minutes); `ER260_TEST_SCALE`.
+
+### 34.2 Proofs
+
+| Proof | Result |
+|---|---|
+| R: random cases, every form x source x bc x dest (FMAC 525 instantiations, MAX / MINI 180, FTOI 60); edge values, cancelling operands, accumulators equal or opposite to the product and their neighbours; MXCSR round toward zero, RZ + FTZ, RZ + DAZ, round to nearest; compared: all 4 lanes, MAC, status, sticky and the MXCSR exception bits each side raised (`ER260_TEST_SCALE=4`) | FMAC 88,000,000, MAX / MINI 22,000,000, FTOI 22,000,000: **0 differences** |
+| X: normalisation, all 2^32 bit patterns; FTOI0 / 4 / 12 / 15, all 2^32 lane patterns each; ADD / SUB / MUL / MAX / MINI (vector, xyzw), every pair of a 2^16-value domain (every sign and exponent, 7 high mantissa bits, half with random low bits): 2^32 each; MADD / MSUB, every pair of a 2^14-value domain x 16 accumulators: 2^32 each | 12 x 2^32 (51.5 billion) lane cases: **0 differences**, MXCSR bits included |
+| Found and fixed on the way | FTOI: the first version clamped before converting and raised no IE where the phase-1 code does. MSVC compiles `floatToInt`'s INT_MAX test as a branch and folds the INT_MIN test into CVTTSD2SI, so IE is raised for a lane below INT_MIN. Values were equal in all 2^32 x 4 cases; the fast path now clamps only at INT_MAX and raises the same bits |
+| ER-257's 4 + ER-259's 6 captures (save room, corridor x2, NEWGAME cutscene, combat x3, beach camera turn / pause menu x3; 124,310 runs) through `er139_vu1_replay`, `PS2X_VU1_FAST=1` | **0 differences** with `PS2X_VU1_RECOMP=1` (every run translated and ended in it); check: **124,310 compared, 0 mismatches, 0 bookkeeping-only**; the timing passes with `FAST` 0 and 1 (5 passes each) also 0 differences |
+| Forced bail-outs (`--debug-bail` build, `PS2X_VU1_FAST=1`, seeds 11 / 22 / 33 / 44 in mode 1 and 55 in check mode, 5 captures each) | **92,045 bail-outs at random pair boundaries, 0 differences**; check: 35,873 compared, 0 mismatches |
+| Live check (run C below) | **3,145,728 runs compared, 0 mismatches, 0 bookkeeping-only**, every run translated |
+| Upstream and ER-258 tests in `er139_vu1_tests` | 56 of 57 pass; "MSCAL can start a VU1 XGKICK program and update GS VRAM" fails as before ER-258 (pre-existing, spike 30.2) |
+
+### 34.3 Speed
+
+Replay median pass, ms (`er139_vu1_replay`, quiet machine, as-shipped build, `PS2X_VU1_RECOMP=1`; original path = mean
+of two 5-pass medians with `PS2X_VU1_FAST=0`, fast = the same with `1`; interpreter = `PS2X_VU1_RECOMP=0`, 3 passes):
+
+| Capture | Runs | Interpreter | Generated, original path | Generated, fast paths | Fast vs original | Fast vs interpreter |
+|---|---|---|---|---|---|---|
+| Save room | 3,200 | 136.2 | 37.6 | 13.5 | 2.80x | 10.1x |
+| Corridor (capture 2) | 7,440 | 321.0 | 90.6 | 31.8 | 2.84x | 10.1x |
+| Corridor (capture 3) | 7,440 | 324.8 | 90.8 | 31.7 | 2.87x | 10.2x |
+| NEWGAME cutscene | 11,105 | 535.4 | 158.6 | 52.9 | 3.00x | 10.1x |
+| Combat (3 captures) | 6,688 / 15,570 / 15,807 | 327.1 / 730.8 / 722.8 | 89.5 / 207.0 / 207.5 | 31.2 / 71.0 / 71.5 | 2.87-2.91x | 10.1-10.5x |
+| Beach, camera turn / pause menu (3) | 19,020 each | 987.0 / 991.6 / 981.0 | 287.6 / 287.6 / 287.3 | 96.1 / 97.1 / 97.8 | 2.94-2.99x | 10.0-10.3x |
+
+The design (section 7) estimated phase 2 at 8-9.5x the interpreter; ER-272 estimated 1.5-2x on the translated code.
+Measured: 2.8-3.0x on the translated code, about 10x the interpreter. The helpers were a larger share than the
+profile's split suggested (the phase-1 FMAC also called the C runtime's `dsign` / `fabs` per lane).
+
+Live (Sat 28 Nov 2026; ER-272's temporary counters, `work_er260\scripts\er260_diag.py` (a copy of ER-272's), removed
+afterwards; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`; LuciDin's yes for each;
+LuciDin drove; run tables per handoff item 7):
+
+| Run | Start | Switch | Route | Result |
+|---|---|---|---|---|
+| 1, 2, 2b | 15:38, 17:44, 17:47 | 0 / 1 / 1 | CONTINUE, save room, corridor, beach | **not valid**: the exe held the `--debug-bail` generated set (my error: the release files were copied back with their old timestamps, so the build kept the debug objects; replays and proofs used the right exes). Run 2 also stopped at the Agetec logo about 5 s after launch, game thread busy, before any VU1 run (VU1 runs 0 for the whole run; LuciDin: never seen there); not chased (34.5) |
+| A | 19:05 | `PS2X_VU1_FAST=0` | the same, about 30 s standing in each | baseline below |
+| B | 19:09 | `PS2X_VU1_FAST=1` | the same | below |
+| C | 19:14 | `PS2X_VU1_RECOMP=check`, `FAST=1` | the same | 3,145,728 runs compared, 0 mismatches |
+
+Per frame (means over the standing windows; game-thread busy includes the StoreImage drain; VU1 = the translated
+part, XGKICK / GIF / ring write included, as ER-272's counter):
+
+| Spot | FPS A -> B | Game thread busy, ms | VU1 translated, ms | us per VU1 run | GS thread busy, ms (B) |
+|---|---|---|---|---|---|
+| Save room | 59.7 -> 59.9 | 12.5 -> **7.3** | 7.8 -> 2.9 | 12.1 -> 4.5 | 12.1 |
+| Cave corridor | 29.9 -> **39.9** | 25.8 -> **16.4** | 19.4 -> 7.1 | 13.1 -> 4.8 | 19.2 |
+| Beach, first view | 20.0 -> **30.7** | 37.0 -> **17.3** | 30.7 -> 11.1 | 16.1 -> 5.8 | 22.4 |
+
+Reading it: the corridor's game thread is now under the 16.7 ms budget; about 5 ms of its 16.4 is the StoreImage
+drain, waiting for the GS thread (19.2 ms), which is now the corridor's bound. 40 FPS is the count of DISPFB1 changes
+per second, a mix of one- and two-VBlank frames (a reading, **Unconfirmed**). The beach's game thread (17.3 ms) and
+GS thread (22.4 ms) both fit the 33.3 ms step, so it runs at 30. Next for 60 everywhere: the GS side (ER-252 / ER-144).
+
+### 34.4 Files
+
+- Recomp: `tools/recomp/vu1recomp/gen.py`, `__main__.py`; `patches/er260_vu1_fast.patch` (+ `C:\rs\recomp\patches\`),
+  `patches/README.md` row 25; `tools/recomp/ER-139_vu1_recomp.md` (the fast paths); `docs/vu1_recomp_design.md`
+  (ER-139d row, Q10); this section.
+- Patch 25's files: `ps2xRuntime/src/lib/vu/ps2_vu1_fast.h` (new), `include/runtime/ps2_vu1_recomp.h`,
+  `src/lib/vu/ps2_vu1_recomp.cpp`, `tools/er139_vu1_replay.cpp`, `tools/er139_vu1_tests_main.cpp`, `CMakeLists.txt`,
+  `ps2xTest/src/ps2_vu1_fast_tests.cpp` (new), `ps2xTest/CMakeLists.txt`, `ps2xTest/src/main.cpp`.
+- Outside git: generated code `game_build\ps2xRuntime\src\runner_vu1\` (regenerated by `build_game.bat`); scratch
+  `C:\rs\recomp\work_er260\` (pre copies, generated sets, scripts, logs, bin, shots).
+
+### 34.5 Not verified / Unconfirmed / Unofficial
+
+- The LTCG / AVX2 builds were not built with the fast paths (the MXCSR-bit equality depends on how the compiler
+  compiles the phase-1 code: rerun `er139_vu1_tests` with `ER260_EXHAUSTIVE=1` in those trees before LTCG goes on,
+  ER-254); `ps2x_tests` was not built; ER-145's GS replay matrix was not run (no GS file changed).
+- Live runs covered the save room, corridor and beach only (the replays cover the cutscene, combat, camera turn, pause
+  menu); other areas, the world map and menus were not run with the fast paths.
+- The Agetec-logo stop in run 2 (before any VU1 run, so not from this patch) was not investigated.
+- The 40 FPS reading (above). Names `vu1f`, `runT`, `kFast`, "fast-path site" are **Unofficial**.

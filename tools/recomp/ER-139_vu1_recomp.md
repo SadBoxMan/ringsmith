@@ -79,3 +79,16 @@ every field, the 16 KiB of data memory and the PATH1 packets. With 1 or check, a
 | `tools/er139_vu1_replay.cpp` | `--budget N` |
 
 No interpreter file changes: with `PS2X_VU1_RECOMP=0` the game runs exactly as with patch 22.
+
+## The fast paths (ER-260, the 25th local patch `er260_vu1_fast.patch`; spike 34)
+
+Each program is emitted as `template <bool kFast> runT(...)`; `run` calls `runT<true>` or `runT<false>` by
+`vu1rc::fastPaths()` (`PS2X_VU1_FAST`: unset or `1` = the fast paths, **default on since LuciDin's yes, Sat 28 Nov
+2026 about 19:19 Eastern**; `0` = the original path). At every FMAC (forms ADD / SUB / MUL / MADD / MSUB, sources bc / Q /
+I / vector), MAX / MINI and FTOI site the generator writes `if constexpr (kFast) { vu1f::... }` and then, as the `else`,
+ER-259's text unchanged: deleting those two lines per site gives ER-259's files byte for byte, so `runT<false>` is the
+original path. The `vu1f` helpers (`src/lib/vu/ps2_vu1_fast.h`) run the phase-1 helpers' IEEE operations on four (float)
+or two (double) lanes at once, with the branches as exact masks, lanes outside dest at +0, and equal host MXCSR
+exception bits; tests `ps2xTest/src/ps2_vu1_fast_tests.cpp` (`ER260_EXHAUSTIVE=1` for the 2^32-case domains). The
+report line counts the sites ("fast-path sites"). Crossed forms (OPMSUB / OPMULA), ITOF, ABS, CLIP and the lower ops keep
+the phase-1 code in both instantiations.
