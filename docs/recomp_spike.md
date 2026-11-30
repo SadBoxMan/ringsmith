@@ -3283,3 +3283,168 @@ shots are the heavier part is Unconfirmed). Run 1c stopped at the Agetec logo on
 - The ucrtbase non-SSE4.1 floorf / ceilf path was not tested (this CPU has SSE4.1).
 - Unofficial labels: SF, HF, shared kernel, stale lead, pass, ordered path (the design's); `Er276Mode`, `gsk_*`,
   `sf32_*`, "Count mode".
+
+## 36. ER-277: the Hardware renderer's Vulkan host and non-draw commands, equal to Software (ER-144's build card b) (Sun 29 Nov 2026)
+
+Written by ER-277 (Opus 5.5, high), Sun 29 Nov 2026 from 19:15 Eastern (paused 21:00 - 22:50 on LuciDin's word). Question
+(design `docs/gs_compute_design.md` 2, 3, 5.4, 6.1 step 8, open question Q10): the GPU side of the exact compute-shader
+GS renderer up to its draws: does the shared kernel compile as GLSL, can a headless Vulkan device on this machine do
+every non-draw command exactly as Software, and does the whole Hardware mode give Software's results? **Short answer:
+yes, 0 differences anywhere.** The twenty-seventh local patch `er277_gs_vulkan.patch` (EX option, off by default,
+`PS2X_GS_RENDERER=hardware`) adds the Vulkan host, seven compute shaders and `GSGpuBackend`: local memory, the texture
+page cache record and the CLUT versions live on the GPU and every upload, local-to-local and local-to-host transfer,
+clear, CLUT load, snapshot and presenter page copy runs there; draws go through the ordered path, which in this card is
+ER-276's shared kernel on the CPU (ER-278 moves them to the GPU). Software is unchanged and stays the default. Change:
+`tools/recomp/ER-277_gs_vulkan.md`.
+
+### 36.1 The shared kernel as GLSL (the first step)
+
+glslang `vulkan-sdk-1.4.341.0` (16.2.0, fetched through FetchContent) compiles `gpu/gs_softfloat.h` and
+`gpu/gs_exact_kernel.h` inside seven compute shaders (`-V --target-env vulkan1.3`), `gs_draw.comp` with the whole kernel
+(triangles, sprites, lines, points, sampling, CLUT, tests, blending; 196,616 bytes of SPIR-V). One change was needed:
+`GSK_U64(x)` pasted a suffix (`x##ul`), which glslang's preprocessor rejects ("'##' : not supported for these tokens");
+the macro is now `uint64_t(x)` and every use writes `ul` itself (the same 64-bit constants in C++ and GLSL). The C++ side
+was re-proven after the change: `er276_softfloat_tests` (default mode, all 16 MXCSR modes) 13,190,180,352 cases, 0
+differences. No other subset rule was broken (ER-276's renames held).
+
+### 36.2 The Vulkan host on this machine (design Q10)
+
+Logged at every start (`[er277]` lines):
+
+| What | Value |
+|---|---|
+| Loader | 1.4.341 |
+| Device | 0: NVIDIA GeForce RTX 3050 (0x10DE / 0x2582, discrete), API 1.4.341, driver NVIDIA 610.47, conformance 1.4.3.3; the only device listed |
+| Queue | family 2 (compute + transfer, no graphics: flags 0xE) |
+| Layers the loader knows (11) | VK_LAYER_NV_optimus, NV_present, reshade, EOS_Overlay, RTSS, OW_OVERLAY, OW_OBS_HOOK, VALVE_steam_overlay, VALVE_steam_fossilize, OBS_HOOK, ROCKSTAR_GAMES_social_club |
+| **Active layers (7)** | **VK_LAYER_NV_optimus, NV_present, reshade, RTSS, OW_OVERLAY, OW_OBS_HOOK, OBS_HOOK** (the loader's answer to `vkEnumerateDeviceLayerProperties`; that it lists exactly the active implicit layers is a reading of the loader, Unconfirmed) |
+| Q10 | with these seven active, the start-up self-test, the replay matrix and the fuzzer show 0 differences; no layer needed disabling (`VK_LOADER_LAYERS_DISABLE` stays the fallback) |
+| Start-up | the first start after a build takes about 90 s (the driver compiles the soft-float pipelines; ER-277's first run: 1 min 35 s), later starts about 2.4 s for a whole replay of the title capture (the driver's own shader cache) |
+
+Third-party code: Vulkan-Headers (Apache-2.0 OR MIT), volk (MIT) and glslang (BSD-3 / BSD-2 / MIT / Apache-2.0; its Bison
+parser GPL-3.0-or-later with the Bison exception; a build-time tool only), all pinned to `vulkan-sdk-1.4.341.0`
+through FetchContent, all compatible with GPL-3.0; nothing vendored; no Vulkan SDK installed.
+
+### 36.3 How the non-draw commands stay exact
+
+- One queue, a full memory barrier between every two commands: the reference's stream order. Every write changes only
+  the bits the reference's write changes (atomic AND / OR on the word: C24 / Z24 keep the top byte, the 4-bit formats
+  the other nibble), so invocations that write other bits of a word cannot disturb each other.
+- **Uploads** (ER-253's rules: the first pixel of a call at the transfer state's x / y, later ones from the pixel
+  index; T4 pairs from the pixel index; the dropped tail; x / y left where the reference leaves them) run one
+  invocation per pixel only when the host proves the call's pixels pairwise disjoint: every pixel's x / page width below
+  the buffer's pages per row, and the rectangle's unwrapped page span within 4 MiB (inside a page the swizzle table is one
+  to one; a block base that is not page aligned only adds a constant). Otherwise one invocation writes them in order.
+- **Local-to-local**: two-phase (read all, then write all) only if a walk of the copy in the reference's order finds no
+  read of bytes written earlier in the copy and no byte written twice; else one invocation copies pixel by pixel. The
+  game's per-frame `T8 128 x 127` shift (SBP = DBP, DIR 3) passes the walk and runs two-phase.
+- **Local-to-host**: packed on the GPU at `TRXDIR = 1` (one invocation per output byte), waited for at the first
+  `ConsumeLocalToHostBytes` or state save (its timeline value).
+- **Clears**: one invocation per pixel under the upload's disjointness rule, else in order; the answer is Software's
+  static rule.
+- **CLUT loads**: the CLD decision and CBP0 / CBP1 on the host; the load itself in one invocation through the shared
+  kernel's `gsk_clutLoad`, reading through the GPU's page cache record (eager: a miss copies the page), into a new CLUT
+  version (1,024 slots).
+- **Coherence**: the frontend's 4 MiB buffer is the host mirror the CPU-kernel draws use. Each 8 KiB page is "both",
+  "host newer" (a draw or WriteVram) or "GPU newer" (a GPU command, its page set taken from its rectangle and the next
+  page); host-newer pages are uploaded before any GPU command, GPU-newer pages read back before any draw or host read.
+  The CLUT version and the page cache record move between the GPU and the draw engine (a `GSCpuBackend` in ER-276's
+  kernel mode) through its "CPU1" blob. `SnapshotVram`, the presenter page snapshot and `SaveCaptureState` read the GPU
+  buffer; `LoadCaptureState` and the frontend's copy after it make every page host newer. With `PS2X_GS_THREAD=check`
+  the mirror is kept whole after every call, because ER-141's check compares it with the Software shadow.
+- The two ER-145 sites in `gs_frontend.cpp` (the latch's `dynamic_cast<GSCpuBackend *>` and the `kEr145SnapshotPages`
+  ring command) call three new `GSRasterBackend` functions; GSCpuBackend implements them with its ER-145 functions.
+
+### 36.4 The start-up self-test
+
+At every start, before the backend is used; any difference and Hardware refuses to start (Software runs, with the
+reason):
+
+| Part | What | Result here |
+|---|---|---|
+| a | soft float on the GPU (`gs_sftest.comp`): 16,384 cases over 19 operations x 8 MXCSR modes (edge values, close exponents, random bits) against the same header in C++ | 0 differences |
+| b | the shared kernel's ordered draw on the GPU (`gs_draw.comp`, one invocation): 96 random primitives (all types, frame / Z / texture formats, tests, blending, CLUT, the ER-270 / ER-200 / ER-143 flags, 8 MXCSR values) on random local memory, CLUT and page cache, against the same kernel on the CPU | local memory, page cache record and CLUT equal |
+| c | this backend against Software (`GSCpuBackend`) on the same random local memory, through the interface: uploads in nine formats (tails shorter than a pixel, odd block bases, aliasing page rows, the game's scrolling texture), four local-to-local copies (the game's DIR 3 shift, disjoint, overlapping, T4), five local-to-host transfers consumed in pieces, five clears (masks, CT16, CT24, wider than the buffer), CLUT loads (CSM1 / CSM2, CLD 1-4, a skip, a stale cache page), TEXFLUSH, two CPU-kernel draws around a GPU CLUT load from the drawn page, WriteVram / ReadVram, Reset, LoadCaptureState; local memory, the state blob and the transfer state compared at each of 56 steps | equal |
+
+Negative control: with every upload forced onto the parallel path (the disjointness rule removed), the self-test failed
+at step 8 (the bw 1 upload whose page rows alias) and Hardware refused to start; the fuzzer (36.6) failed at step 137
+of a `--big` run. Reverted. (The first version of part c had both aliasing uploads inside one page row, where nothing
+collides, and missed the planted error; they now span two page rows.)
+
+### 36.5 Replay matrix
+
+`er142_gs_replay` over all 29 readable captures (ER-142's 5, ER-141's 2, ER-200's 3 format-1, ER-270's 6, ER-276's 13),
+Software and Hardware, `PS2X_GS_THREAD` 0 / 1 / check x `PS2X_SPRITE_FLIP` 1 / 0 x `PS2X_GS_EXACT_CONSTANT` 1 / 0, plus
+`PS2X_GS_RASTER=0`: 754 replays (`C:\rs\recomp\work_er277\scripts\matrix.sh`, final binary):
+
+| Result | Count |
+|---|---|
+| Hardware / Software pairs with the same end-VRAM SHA-256 and presented-frames digest | **377 of 377** |
+| Check-mode replays (ER-141's Software shadow) with a mismatch | **0 of 232** (Hardware's 116 included) |
+| Settings where thread modes 0 / 1 / check disagree | 0 |
+| Hardware replays that fell back to Software | 0 (every one logged `renderer: hardware`) |
+| Latch mismatches against the live run | the same on both renderers: ER-274's known latch in `gs_20261128_145024_2` (every setting) and `gs_20261129_173512_0` with patch 24 off (it was captured with patch 24 on), as in spike 35.3 |
+
+**Software unchanged**: the replay tool built before ER-277 (`work_er277\pre\er142_gs_replay.exe`) and the new build
+with `PS2X_GS_RENDERER` unset give the same end VRAM and presented frames in 261 of 261 replays (29 captures x thread
+0 / 1 x sprite fix x exact constant, plus the original rasteriser).
+
+### 36.6 Fuzzer
+
+`er276_gs_fuzz --hw --xfer` (`scripts/fuzz_campaign.sh`): Software and the Hardware backend on two copies of the same
+random 4 MiB, the same random primitives, CLUT loads, TEXFLUSHes, uploads (every format, tails, 1-4 pieces),
+local-to-local copies (every DIR, same and other buffers), local-to-host transfers (bytes compared), clears (answers
+compared) and single-pixel writes; local memory (Hardware's through `SnapshotVram`, from the GPU buffer), the state blob
+and the transfer state compared after every step or every N-th (`--every`, so pages stay on one side in between):
+
+| Runs | Steps | Primitives | CLUT loads | TEXFLUSH | Transfers / clears / writes | Differences |
+|---|---|---|---|---|---|---|
+| exact constant 1 / 0 x sprite flip 1 / 0 x ER-143 on / off, seeds 101-108, every 25 steps | 8 x 100,000 | 623,670 | 64,513 | 15,872 | 95,945 | 0 |
+| every step, seeds 121 / 122 (all switches on / off) | 2 x 20,000 | 31,279 | 3,136 | 798 | 4,787 | 0 |
+| `--big` (large primitives and transfers), seeds 131 / 132, every 10 | 2 x 20,000 | 31,299 | 3,232 | 760 | 4,709 | 0 |
+| `--mx game` (the game's MXCSR values), seed 141, every 25 | 100,000 | 78,265 | 7,912 | 2,023 | 11,800 | 0 |
+| **campaign total** | **980,000** | **764,513** | **78,793** | **19,453** | **117,241** | **0** |
+| earlier runs: seed 1 (every step) and seed 2 (every 50) | 50,000 | 39,097 | 3,996 | 1,022 | 5,885 | 0 |
+
+The fuzzer's `--hw` is the comparison ER-278 needs: when draws move to the GPU, the same runs compare the GPU draw with
+Software.
+
+### 36.7 Replay times (Unconfirmed as a speed figure: draws still run on the CPU)
+
+`scripts/timing.sh`, default settings (GS thread on), one replay at a time, replay time without start-up:
+
+| Capture | Software ms | Hardware ms |
+|---|---|---|
+| ER-141 corridor / beach | 38 / 41 | 429 / 538 |
+| ER-276 save room / beach / pause Options | 17 / 35 / 14 | 270 / 599 / 289 |
+| ER-276 cutscene (ship) / (Cain in the boat) | 46 / 71 | 767 / 1,454 |
+| ER-200 Agetec movie / FMV / FromSoftware logo | 354 / 425 / 422 | 2,662 / 3,679 / 1,488 |
+| ER-276 title / memory-card load | 10 / 11 | 40 / 113 |
+
+Hardware is 4-20 times slower here, as expected for this card: every draw runs the integer soft-float kernel on one CPU
+core (5-24x Software, spike 35.3), and every switch between a GPU command and a draw waits for the GPU. In the corridor
+capture the game's one local-to-local copy per frame (the DIR 3 shift) ran two-phase and all its uploads in parallel;
+the ordered fallbacks counted are the self-test's own aliasing cases. Speed is ER-278 to ER-281's work.
+
+### 36.8 Files
+
+- Recomp: `patches/er277_gs_vulkan.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 27,
+  `tools/recomp/ER-277_gs_vulkan.md`, `tools/recomp/build_er277.bat`, this section.
+- Patch 27's files (in `game_build\ps2xRuntime`): new `include/runtime/gs/gs_gpu_backend.h`,
+  `src/lib/gs/gpu/gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`, `shaders/gs/gs_common.glsl` and seven `.comp`;
+  changed `CMakeLists.txt`, `include/runtime/gs/gs_backend.h`, `gs_cpu_backend.h`, `src/lib/gs/gs_frontend.cpp`,
+  `src/lib/gs/gpu/er276_kernel_backend.inl`, `gs_softfloat.h`, `gs_exact_kernel.h`, `tools/er276_gs_fuzz.cpp`.
+- Outside git: `C:\rs\recomp\work_er277\` (`a\` files before the change, `pre\` the tools before it, `deps\` the pinned
+  clones, `scripts\`, `matrix_final.txt`, `matrix_pre.txt`, `fuzz_campaign.txt` + `fuzz_logs\`, `timing.txt`, `bin\`
+  soft-float re-test, `spv\`).
+
+### 36.9 Not verified / Unconfirmed / Unofficial
+
+- The live game in Hardware mode (no run; ER-280's live proof). The game exe is rebuilt with patch 27, Software default.
+- GPU draws: only the self-test's 96 ordered draws run the kernel on the GPU (ER-278).
+- That `vkEnumerateDeviceLayerProperties` lists exactly the active implicit layers (a reading of the loader).
+- Other GPUs and drivers (one NVIDIA GPU here); the 90 s first-start pipeline compile is this driver's behaviour.
+- The design's 1 KiB CLUT slots are 2 KiB here (one 16-bit entry per word); a layout choice, not a semantic one.
+- Struct padding in the "CPU1" blob's transfer fields is not compared (as ER-141's check and the fuzzer skip it).
+- Unofficial labels: `GSGpuBackend`, `PS2X_GS_RENDERER`, `PS2X_GS_HW_DEVICE`, `PS2X_GS_HARDWARE`, page states "both /
+  host newer / GPU newer", CLUT version, page cache record, ordered path, two-phase.

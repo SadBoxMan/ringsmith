@@ -1,0 +1,3739 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-29 23:08:55.827134000 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-29 23:08:55.864603300 -0500
+@@ -604,6 +604,74 @@
+     target_link_options(er276_gs_fuzz PRIVATE "/FORCE:MULTIPLE")
+ endif()
+ 
++# ER-277 local (Ringsmith): the Hardware GS renderer's Vulkan host (docs/gs_compute_design.md 2.4; PS2X_GS_RENDERER=
++# hardware at run time, Software stays the default). Third-party code only through FetchContent, pinned to the
++# vulkan-sdk-1.4.341.0 tags (commits below): Vulkan-Headers (Apache-2.0 OR MIT), volk (MIT; loads vulkan-1.dll at run
++# time, no import library), glslang (BSD-3-Clause / BSD-2-Clause / MIT / Apache-2.0, its Bison parser GPL-3.0-or-later
++# with the Bison exception; a build-time shader compiler only, nothing of it is linked into the game). The SPIR-V is
++# generated into the build tree and embedded as headers; it is never committed.
++option(PS2X_GS_HARDWARE "Build the Hardware GS renderer (Vulkan compute, ER-277)" ON)
++if(PS2X_GS_HARDWARE AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
++    FetchContent_Declare(vulkan_headers
++        GIT_REPOSITORY "https://github.com/KhronosGroup/Vulkan-Headers.git"
++        GIT_TAG b5c8f996196ba4aa6d8f97e52b5d3b6e70f7e4e2) # vulkan-sdk-1.4.341.0
++    FetchContent_Declare(volk
++        GIT_REPOSITORY "https://github.com/zeux/volk.git"
++        GIT_TAG d979819fd03de3a7606d6e23d6ff4968942599da) # vulkan-sdk-1.4.341.0
++    FetchContent_Declare(glslang
++        GIT_REPOSITORY "https://github.com/KhronosGroup/glslang.git"
++        GIT_TAG f0bd0257c308b9a26562c1a30c4748a0219cc951) # vulkan-sdk-1.4.341.0
++    FetchContent_GetProperties(vulkan_headers)
++    if(NOT vulkan_headers_POPULATED)
++        FetchContent_Populate(vulkan_headers)
++    endif()
++    FetchContent_GetProperties(volk)
++    if(NOT volk_POPULATED)
++        FetchContent_Populate(volk)
++    endif()
++    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
++    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
++    set(ENABLE_GLSLANG_BINARIES ON CACHE BOOL "" FORCE)
++    set(ENABLE_GLSLANG_JS OFF CACHE BOOL "" FORCE)
++    set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
++    set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
++    set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
++    set(ENABLE_PCH OFF CACHE BOOL "" FORCE)
++    FetchContent_MakeAvailable(glslang)
++
++    add_library(ps2x_volk STATIC "${volk_SOURCE_DIR}/volk.c")
++    target_include_directories(ps2x_volk PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
++    target_compile_definitions(ps2x_volk PUBLIC VK_NO_PROTOTYPES)
++
++    # Each compute shader becomes er277_spv_<name>.h (a uint32_t array) in the build tree.
++    set(ER277_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gs")
++    set(ER277_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/er277_shaders")
++    file(MAKE_DIRECTORY "${ER277_SHADER_OUT}")
++    set(ER277_SHADER_DEPS
++        "${ER277_SHADER_SRC}/gs_common.glsl"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu/gs_softfloat.h"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu/gs_exact_kernel.h")
++    set(ER277_SHADER_HEADERS "")
++    foreach(ER277_NAME gs_sftest gs_upload gs_copy gs_readback gs_clear gs_clut gs_draw)
++        set(ER277_OUT "${ER277_SHADER_OUT}/er277_spv_${ER277_NAME}.h")
++        add_custom_command(OUTPUT "${ER277_OUT}"
++            COMMAND glslang-standalone -V --target-env vulkan1.3
++                    -I${ER277_SHADER_SRC} -I${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu
++                    --vn er277_spv_${ER277_NAME} -o "${ER277_OUT}" "${ER277_SHADER_SRC}/${ER277_NAME}.comp"
++            DEPENDS glslang-standalone "${ER277_SHADER_SRC}/${ER277_NAME}.comp" ${ER277_SHADER_DEPS}
++            COMMENT "ER-277 shader ${ER277_NAME}.comp"
++            VERBATIM)
++        list(APPEND ER277_SHADER_HEADERS "${ER277_OUT}")
++    endforeach()
++    add_custom_target(er277_shaders DEPENDS ${ER277_SHADER_HEADERS})
++
++    target_sources(ps2_runtime PRIVATE src/lib/gs/gpu/gs_gpu_backend.cpp src/lib/gs/gpu/er277_vk.cpp)
++    add_dependencies(ps2_runtime er277_shaders)
++    target_include_directories(ps2_runtime PRIVATE "${ER277_SHADER_OUT}")
++    target_link_libraries(ps2_runtime PUBLIC ps2x_volk)
++    target_compile_definitions(ps2_runtime PUBLIC PS2X_GS_HARDWARE=1)
++endif()
++
+ # ER-257 local (Ringsmith): VU1 run replay (ER-139's capture; links the same ps2_runtime as the game). Not built by
+ # default: cmake --build <dir> --target er139_vu1_replay
+ add_executable(er139_vu1_replay EXCLUDE_FROM_ALL tools/er139_vu1_replay.cpp)
+diff -ruN a/ps2xRuntime/include/runtime/gs/gs_backend.h b/ps2xRuntime/include/runtime/gs/gs_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-11-29 23:08:55.993035300 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-11-29 23:08:56.020415400 -0500
+@@ -43,4 +43,16 @@
+     virtual bool SupportsWorkerThread() const { return false; }
+     virtual bool PredictClearFramebuffer(const GSContext &) const { return false; }
+     virtual PresentationFrame PresentFromSnapshot(std::vector<uint8_t> &, const GSPresentationRequest &) { return {}; }
++
++    // ER-145 / ER-277 local: the presenter latch's page snapshot (er145_gs_present.inl), as an interface so that any
++    // backend can serve it. A backend that returns true copies the marked 8 KiB pages of local memory (the rest of the
++    // 4 MiB is stale, or 0xA5 with `poison`) and converts the frame from them exactly as Software does.
++    using GSPresentPageMask = std::array<uint64_t, 8>; // one bit per 8 KiB page
++    virtual bool PresentPagesSupported() const { return false; }
++    virtual void SnapshotPresentPages(std::vector<uint8_t> &, const GSPresentPageMask &, bool) const {}
++    virtual PresentationFrame PresentFromPageSnapshot(std::vector<uint8_t> &, const GSPresentationRequest &,
++                                                      std::vector<uint8_t> &)
++    {
++        return {};
++    }
+ };
+diff -ruN a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-29 23:08:56.151419300 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-11-29 23:08:56.174188800 -0500
+@@ -68,6 +68,21 @@
+     void Er145SnapshotPages(std::vector<uint8_t> &out, const Er145PageMask &mask, bool poison) const;
+     PresentationFrame Er145PresentFromSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request,
+                                                std::vector<uint8_t> &recycle);
++    // ER-277 local: the same three through the backend interface (gs_backend.h), so the frontend no longer needs
++    // GSCpuBackend for the presenter's page snapshot.
++    bool PresentPagesSupported() const override { return true; }
++    void SnapshotPresentPages(std::vector<uint8_t> &out, const GSPresentPageMask &mask, bool poison) const override
++    {
++        Er145SnapshotPages(out, mask, poison);
++    }
++    PresentationFrame PresentFromPageSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request,
++                                              std::vector<uint8_t> &recycle) override
++    {
++        return Er145PresentFromSnapshot(snapshot, request, recycle);
++    }
++    // ER-277 local: the Hardware backend's draw engine (a GSCpuBackend in the kernel mode on the host mirror) has every
++    // 8 KiB page its kernel draws write marked here (nullptr = off, the default).
++    void Er277SetDirtyPages(std::array<uint64_t, 8> *pages) { m_er277Dirty = pages; }
+ 
+     // ER-276 local (Ringsmith): a diagnostic draw path through ER-144's shared exact kernel (gpu/gs_exact_kernel.h,
+     // soft float) on this backend's own state (gpu/er276_kernel_backend.inl). PS2X_GS_KERNEL: unset or 0 = off
+@@ -154,6 +169,7 @@
+     void Er276LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
+     void Er276Event(int kind, const GSTransferCommand *command, const GSContext *context) const;
+     Er276Mode m_er276Mode = Er276Mode::Off;
++    std::array<uint64_t, 8> *m_er277Dirty = nullptr; // ER-277 local
+     uint32_t m_er143ClutGeneration = 0u;
+     uint32_t m_er143ClutBuiltGeneration = 0xFFFFFFFFu;
+     uint64_t m_er143ClutBuiltKey = 0u;
+diff -ruN a/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-11-29 23:08:57.070096400 -0500
+@@ -0,0 +1,25 @@
++#pragma once
++// ER-277 local (Ringsmith): the Hardware GS renderer (docs/gs_compute_design.md; build card ER-144b). The backend is
++// GSGpuBackend in src/lib/gs/gpu/gs_gpu_backend.cpp; the frontend only chooses it.
++
++#include "runtime/gs/gs_backend.h"
++
++#include <memory>
++#include <string>
++
++namespace er277
++{
++    // PS2X_GS_RENDERER: unset or "software" = Software (GSCpuBackend, the As-Shipped reference and the default);
++    // "hardware" = the Vulkan compute backend (falls back to Software, with a log line, when it cannot start).
++    enum class Renderer : int
++    {
++        Software = 0,
++        Hardware = 1,
++    };
++    Renderer rendererFromEnv();
++    const char *rendererName(Renderer r);
++
++    // The Hardware backend after its start-up self-test, or nullptr with the reason (not built, no Vulkan 1.3 device,
++    // self-test difference). `log` gets the adapter, driver, layer and self-test lines.
++    std::unique_ptr<GSRasterBackend> createHardwareBackend(std::string &log, std::string &why);
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_clear.comp b/ps2xRuntime/shaders/gs/gs_clear.comp
+--- a/ps2xRuntime/shaders/gs/gs_clear.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_clear.comp	2026-11-29 23:08:57.931393900 -0500
+@@ -0,0 +1,45 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// ER-277 local (Ringsmith): ClearFramebuffer (GSCpuBackend::ClearFramebuffer; design 3.7): every pixel of the
++// scissor rectangle gets `source` (the host packs it: CT32 / CT24 as r | g << 8 | b << 16 | a << 24 with FBA's 0x80,
++// CT16 / CT16S through encodeFramePixelPSMCT16), merged with the old pixel under `mask` when the mask is not 0
++// (16-bit frames: both 16 bits wide). Rows top to bottom, pixels left to right; parallel when the host proved the
++// pixels change disjoint bits, else one invocation in that order.
++#define ER277_ATOMIC
++#include "gs_common.glsl"
++
++layout(local_size_x = 64) in;
++layout(push_constant) uniform Pc
++{
++    uint psm, fbp, fbw, x0, y0, w, h, source, mask, sixteen, ordered, stride;
++} pc;
++
++void item(uint k)
++{
++    uint x = pc.x0 + k % pc.w;
++    uint y = pc.y0 + k / pc.w;
++    uint pixel = pc.source;
++    if (pc.mask != 0u)
++    {
++        uint old = er277_readPixel(pc.psm, pc.fbp, pc.fbw, x, y);
++        if (pc.sixteen != 0u)
++            old &= 0xFFFFu;
++        pixel = (pixel & ~pc.mask) | (old & pc.mask);
++    }
++    er277_writePixel(pc.psm, pc.fbp, pc.fbw, x, y, pixel);
++}
++
++void main()
++{
++    uint n = pc.w * pc.h;
++    uint gid = gl_GlobalInvocationID.x;
++    if (pc.ordered != 0u)
++    {
++        if (gid == 0u)
++            for (uint k = 0u; k < n; ++k)
++                item(k);
++        return;
++    }
++    for (uint k = gid; k < n; k += pc.stride)
++        item(k);
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_clut.comp b/ps2xRuntime/shaders/gs/gs_clut.comp
+--- a/ps2xRuntime/shaders/gs/gs_clut.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_clut.comp	2026-11-29 23:08:58.022426600 -0500
+@@ -0,0 +1,21 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// ER-277 local (Ringsmith): one CLUT load (GSCpuBackend::LoadClutUnlocked; design 3.6) through the shared kernel's
++// gsk_clutLoad: the entries are read in entry order through the texture page cache record (a miss copies the page),
++// into a new CLUT version: slot dst starts as a copy of slot src, then the load writes it. The host made the CLD
++// decision (gsk_clutDecide) and keeps CBP0 / CBP1. One invocation (the cache makes the reads sequential).
++#include "gs_common.glsl"
++
++layout(local_size_x = 1) in;
++layout(push_constant) uniform Pc
++{
++    uint tpsm, cpsm, csm, csa, cbp, cbw, cou, cov, srcSlot, dstSlot;
++} pc;
++
++void main()
++{
++    for (uint i = 0u; i < 512u; ++i)
++        clutSlots[pc.dstSlot * 512u + i] = clutSlots[pc.srcSlot * 512u + i];
++    g_clutSlot = pc.dstSlot;
++    gsk_clutLoad(pc.tpsm, pc.cpsm, pc.csm, pc.csa, pc.cbp, pc.cbw, pc.cou, pc.cov);
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_common.glsl b/ps2xRuntime/shaders/gs/gs_common.glsl
+--- a/ps2xRuntime/shaders/gs/gs_common.glsl	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_common.glsl	2026-11-29 23:08:57.446803700 -0500
+@@ -0,0 +1,145 @@
++// ER-277 local (Ringsmith): what every Hardware-renderer compute shader shares (docs/gs_compute_design.md 3.1).
++//
++// One descriptor set for all pipelines (the host's er277_vk.cpp creates it once):
++//   0 vram     the GS local memory, 4 MiB, byte for byte in GSCpuBackend's layout (1 M little-endian words)
++//   1 tables   the eight GSMem page tables (u16 entries, two per word; offsets below), uploaded once at start
++//   2 staging  host-visible input ring (upload bytes, self-test inputs)
++//   3 cache    the texture page cache record: word 0 = page base (0xFFFFFFFF = none), words 1..2048 = the 8 KiB copy
++//   4 clut     the CLUT versions: 1,024 slots of 512 entries (one u16 entry per word)
++//   5 scratch  device-local temporary (local-to-local values)
++//   6 readback host-visible output (local-to-host bytes, self-test results)
++// The shared kernel (gs_softfloat.h, gs_exact_kernel.h) is included after the hooks it needs.
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++
++layout(std430, set = 0, binding = 0) buffer GsVram { uint vram[]; };
++layout(std430, set = 0, binding = 1) readonly buffer GsTables { uint tables[]; };
++layout(std430, set = 0, binding = 2) readonly buffer GsStaging { uint staging[]; };
++layout(std430, set = 0, binding = 3) buffer GsCache { uint cacheRec[]; };
++layout(std430, set = 0, binding = 4) buffer GsClut { uint clutSlots[]; };
++layout(std430, set = 0, binding = 5) buffer GsScratch { uint scratch[]; };
++layout(std430, set = 0, binding = 6) buffer GsReadback { uint readback[]; };
++
++// table id (gs_exact_kernel.h): 0 C32, 1 C16, 2 C16S, 3 P8, 4 P4, 5 Z32, 6 Z16, 7 Z16S; [32 blocks][page h][page w]
++uint gsk_pageTable(uint t, uint block, uint y, uint x)
++{
++    uint off = 0u;
++    uint ph = 32u;
++    uint pw = 64u;
++    if (t == 1u) { off = 65536u; ph = 64u; }
++    else if (t == 2u) { off = 196608u; ph = 64u; }
++    else if (t == 3u) { off = 327680u; ph = 64u; pw = 128u; }
++    else if (t == 4u) { off = 589824u; ph = 128u; pw = 128u; }
++    else if (t == 5u) { off = 1114112u; }
++    else if (t == 6u) { off = 1179648u; ph = 64u; }
++    else if (t == 7u) { off = 1310720u; ph = 64u; }
++    uint idx = off + (block * ph + y) * pw + x;
++    return (tables[idx >> 1] >> ((idx & 1u) * 16u)) & 0xFFFFu;
++}
++
++// Local-memory words. ER277_ATOMIC: the shader runs many invocations that may touch other bits of the same word, so
++// every access is atomic (reads too, so no load races with another invocation's atomic update).
++uint er277_word(uint i)
++{
++#ifdef ER277_ATOMIC
++    return atomicOr(vram[i], 0u);
++#else
++    return vram[i];
++#endif
++}
++
++uint gsk_load(uint a, uint n)
++{
++    uint w = er277_word(a >> 2);
++    uint sh = (a & 3u) * 8u;
++    if (n >= 4u)
++        return w;
++    if (n == 2u)
++        return (w >> sh) & 0xFFFFu;
++    return (w >> sh) & 0xFFu;
++}
++
++// n bytes at a (a is aligned to n: gsk_maskAddr masks with 4 MiB - sizeof(PackedT)); only these bits change
++void gsk_store(uint a, uint n, uint v)
++{
++    uint sh = (a & 3u) * 8u;
++    uint i = a >> 2;
++    if (n >= 4u)
++    {
++        atomicExchange(vram[i], v);
++        return;
++    }
++    uint m = ((n == 2u) ? 0xFFFFu : 0xFFu) << sh;
++    atomicAnd(vram[i], ~m);
++    atomicOr(vram[i], (v << sh) & m);
++}
++
++// The texture page cache, eager (TexturePageCache::Resolve): a read of another page copies that page first.
++uint gsk_texLoad(uint a, uint n)
++{
++    uint pageBase = a & ~8191u;
++    if (cacheRec[0] != pageBase)
++    {
++        uint w0 = pageBase >> 2;
++        for (uint i = 0u; i < 2048u; ++i)
++            cacheRec[1u + i] = er277_word(w0 + i);
++        cacheRec[0] = pageBase;
++    }
++    uint w = cacheRec[1u + ((a & 8191u) >> 2)];
++    uint sh = (a & 3u) * 8u;
++    if (n >= 4u)
++        return w;
++    if (n == 2u)
++        return (w >> sh) & 0xFFFFu;
++    return (w >> sh) & 0xFFu;
++}
++
++uint g_clutSlot = 0u; // the CLUT version the kernel reads and writes
++uint gsk_clut(uint i) { return clutSlots[g_clutSlot * 512u + (i & 511u)]; }
++void gsk_clutStore(uint i, uint v) { clutSlots[g_clutSlot * 512u + (i & 511u)] = v & 0xFFFFu; }
++void gsk_noteAccess(uint kind, uint unmaskedByteAddr, int32_t x, uint fbw) {}
++
++#define GSKK_FN
++#include "gs_softfloat.h"
++#include "gs_exact_kernel.h"
++
++// One pixel written with exactly the bits WriteVramUnlocked / PixelStorageTraits<psm>::Write change (gsk_vramWrite's
++// rules: C24 / Z24 keep the top byte, the 4-bit formats keep the other nibble), as atomic AND / OR on the word, so
++// invocations that write disjoint bits of one word give the same memory in any order.
++void er277_writePixel(uint psm, uint block, uint bw, uint x, uint y, uint value)
++{
++    if (!gsk_psmValid(psm))
++        return;
++    uint bits = gsk_bits(psm, block, bw, x, y);
++    uint addr = gsk_maskAddr(psm, bits);
++    uint pos = (addr & 3u) * 8u;
++    uint width = gsk_packedBytes(psm) * 8u;
++    if (psm == GSK_PSM_CT24 || psm == GSK_PSM_Z24)
++        width = 24u;
++    else if (gsk_is4bit(psm))
++    {
++        width = 4u;
++        pos += bits % 8u;
++    }
++    uint i = addr >> 2;
++    if (width == 32u)
++    {
++        atomicExchange(vram[i], value);
++        return;
++    }
++    uint m = ((1u << width) - 1u) << pos;
++    atomicAnd(vram[i], ~m);
++    atomicOr(vram[i], (value << pos) & m);
++}
++
++// ReadVramUnlocked(psm, ...): 0 for psm values with no function
++uint er277_readPixel(uint psm, uint block, uint bw, uint x, uint y)
++{
++    return gsk_vramRead(psm, block, bw, x, y, 0u, 0, 0u);
++}
++
++uint er277_stagingByte(uint off)
++{
++    return (staging[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu;
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_copy.comp b/ps2xRuntime/shaders/gs/gs_copy.comp
+--- a/ps2xRuntime/shaders/gs/gs_copy.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_copy.comp	2026-11-29 23:08:57.742542200 -0500
+@@ -0,0 +1,53 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// ER-277 local (Ringsmith): local-to-local transfer (GSCpuBackend::PerformLocalToLocalTransfer; design 3.4).
++// Pixel i of the copy (the reference's loop order): x = i % rrw, y = i / rrw, mirrored by TRXPOS.DIR bits 1 / 0; it
++// reads the source pixel (ssax + x, ssay + y) and writes it to (dsax + x, dsay + y). Two-phase (the host proved that
++// no pixel reads bytes an earlier pixel of the copy wrote, and that no two pixels write the same bytes): phase 0 reads
++// every source pixel into scratch, phase 1 writes them. Otherwise phase 2: one invocation, read-then-write per pixel.
++#define ER277_ATOMIC
++#include "gs_common.glsl"
++
++layout(local_size_x = 64) in;
++layout(push_constant) uniform Pc
++{
++    uint phase, spsm, sbp, sbw, ssax, ssay, dpsm, dbp, dbw, dsax, dsay, rrw, rrh, dir, stride;
++} pc;
++
++void coords(uint i, out uint x, out uint y)
++{
++    x = i % pc.rrw;
++    y = i / pc.rrw;
++    if ((pc.dir & 2u) != 0u)
++        x = pc.rrw - x - 1u;
++    if ((pc.dir & 1u) != 0u)
++        y = pc.rrh - y - 1u;
++}
++
++void main()
++{
++    uint total = pc.rrw * pc.rrh;
++    uint gid = gl_GlobalInvocationID.x;
++    if (pc.phase == 2u)
++    {
++        if (gid != 0u)
++            return;
++        for (uint i = 0u; i < total; ++i)
++        {
++            uint x, y;
++            coords(i, x, y);
++            uint v = er277_readPixel(pc.spsm, pc.sbp, pc.sbw, x + pc.ssax, y + pc.ssay);
++            er277_writePixel(pc.dpsm, pc.dbp, pc.dbw, x + pc.dsax, y + pc.dsay, v);
++        }
++        return;
++    }
++    for (uint i = gid; i < total; i += pc.stride)
++    {
++        uint x, y;
++        coords(i, x, y);
++        if (pc.phase == 0u)
++            scratch[i] = er277_readPixel(pc.spsm, pc.sbp, pc.sbw, x + pc.ssax, y + pc.ssay);
++        else
++            er277_writePixel(pc.dpsm, pc.dbp, pc.dbw, x + pc.dsax, y + pc.dsay, scratch[i]);
++    }
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_draw.comp b/ps2xRuntime/shaders/gs/gs_draw.comp
+--- a/ps2xRuntime/shaders/gs/gs_draw.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_draw.comp	2026-11-29 23:08:58.115442700 -0500
+@@ -0,0 +1,109 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// ER-277 local (Ringsmith): the shared kernel's draw on the GPU, one invocation, primitives in order (the ordered
++// path of design 5.3, literally). In ER-277 only the start-up self-test uses it (design 6.1 step 8): fixed synthetic
++// primitives drawn here and by the same kernel on the CPU must leave the same local memory, CLUT and page cache.
++// Each primitive is 96 words in staging: GskState (54 words, the struct's field order), then three GskVtx of 14 words
++// (x, y, z lo, z hi, r, g, b, a, fog, q, s, t, u, v).
++#include "gs_common.glsl"
++
++layout(local_size_x = 1) in;
++layout(push_constant) uniform Pc
++{
++    uint inWord, count, clutSlot;
++} pc;
++
++GskVtx vtx(uint w)
++{
++    GskVtx v;
++    v.x = staging[w];
++    v.y = staging[w + 1u];
++    v.z = uint64_t(staging[w + 2u]) | (uint64_t(staging[w + 3u]) << 32);
++    v.r = staging[w + 4u];
++    v.g = staging[w + 5u];
++    v.b = staging[w + 6u];
++    v.a = staging[w + 7u];
++    v.fog = staging[w + 8u];
++    v.q = staging[w + 9u];
++    v.s = staging[w + 10u];
++    v.t = staging[w + 11u];
++    v.u = staging[w + 12u];
++    v.v = staging[w + 13u];
++    return v;
++}
++
++void main()
++{
++    g_clutSlot = pc.clutSlot;
++    for (uint p = 0u; p < pc.count; ++p)
++    {
++        uint w = pc.inWord + p * 96u;
++        GskState S;
++        S.mx = staging[w + 0u];
++        S.primType = staging[w + 1u];
++        S.iip = staging[w + 2u];
++        S.tme = staging[w + 3u];
++        S.fge = staging[w + 4u];
++        S.abe = staging[w + 5u];
++        S.fst = staging[w + 6u];
++        S.scX0 = int32_t(staging[w + 7u]);
++        S.scX1 = int32_t(staging[w + 8u]);
++        S.scY0 = int32_t(staging[w + 9u]);
++        S.scY1 = int32_t(staging[w + 10u]);
++        S.ofx = int32_t(staging[w + 11u]);
++        S.ofy = int32_t(staging[w + 12u]);
++        S.fbp = staging[w + 13u];
++        S.fbw = staging[w + 14u];
++        S.fpsm = staging[w + 15u];
++        S.fbmsk = staging[w + 16u];
++        S.zbp = staging[w + 17u];
++        S.zpsm = staging[w + 18u];
++        S.zmask = staging[w + 19u];
++        S.test = staging[w + 20u];
++        S.asel = staging[w + 21u];
++        S.bsel = staging[w + 22u];
++        S.csel = staging[w + 23u];
++        S.dsel = staging[w + 24u];
++        S.fix = staging[w + 25u];
++        S.fbaBit = staging[w + 26u];
++        S.pabe = staging[w + 27u];
++        S.fogR = staging[w + 28u];
++        S.fogG = staging[w + 29u];
++        S.fogB = staging[w + 30u];
++        S.tbp0 = staging[w + 31u];
++        S.tbw = staging[w + 32u];
++        S.tpsm = staging[w + 33u];
++        S.tcc = staging[w + 34u];
++        S.tfx = staging[w + 35u];
++        S.cpsm = staging[w + 36u];
++        S.csm = staging[w + 37u];
++        S.csa = staging[w + 38u];
++        S.ta0 = staging[w + 39u];
++        S.aem = staging[w + 40u];
++        S.ta1 = staging[w + 41u];
++        S.texW = int32_t(staging[w + 42u]);
++        S.texH = int32_t(staging[w + 43u]);
++        S.wrapU = staging[w + 44u];
++        S.wrapV = staging[w + 45u];
++        S.minU = staging[w + 46u];
++        S.maxU = staging[w + 47u];
++        S.minV = staging[w + 48u];
++        S.maxV = staging[w + 49u];
++        S.linear = staging[w + 50u];
++        S.er270 = staging[w + 51u];
++        S.er200Flip = staging[w + 52u];
++        S.er143 = staging[w + 53u];
++        GskVtx v0 = vtx(w + 54u);
++        GskVtx v1 = vtx(w + 68u);
++        GskVtx v2 = vtx(w + 82u);
++        uint t = S.primType;
++        if (t == GSK_PRIM_SPRITE)
++            gsk_drawSprite(S, v0, v1);
++        else if (t == GSK_PRIM_TRIANGLE || t == GSK_PRIM_TRISTRIP || t == GSK_PRIM_TRIFAN)
++            gsk_drawTriangle(S, v0, v1, v2);
++        else if (t == GSK_PRIM_LINE || t == GSK_PRIM_LINESTRIP)
++            gsk_drawLine(S, v0, v1);
++        else if (t == GSK_PRIM_POINT)
++            gsk_drawPoint(S, v0);
++    }
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_readback.comp b/ps2xRuntime/shaders/gs/gs_readback.comp
+--- a/ps2xRuntime/shaders/gs/gs_readback.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_readback.comp	2026-11-29 23:08:57.835462800 -0500
+@@ -0,0 +1,38 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// ER-277 local (Ringsmith): local-to-host packing (GSCpuBackend::PerformLocalToHostTransfer; design 3.5). Byte j of
++// the stream: 32 / 24 / 16 / 8 bits per pixel take byte j % (bpp / 8) of pixel j / (bpp / 8) (little-endian); 4 bits
++// per pixel take pixel 2j in the low nibble and pixel 2j + 1 (when < total, else 0) in the high nibble. Pixel p is
++// (ssax + p % rrw, ssay + p / rrw). The output words were zeroed by the host; each byte is OR-ed into its word.
++#include "gs_common.glsl"
++
++layout(local_size_x = 64) in;
++layout(push_constant) uniform Pc
++{
++    uint spsm, sbp, sbw, ssax, ssay, rrw, total, bpp, nbytes, outWord, stride;
++} pc;
++
++uint pix(uint p)
++{
++    return er277_readPixel(pc.spsm, pc.sbp, pc.sbw, p % pc.rrw + pc.ssax, p / pc.rrw + pc.ssay);
++}
++
++void main()
++{
++    for (uint j = gl_GlobalInvocationID.x; j < pc.nbytes; j += pc.stride)
++    {
++        uint b;
++        if (pc.bpp == 4u)
++        {
++            uint p = 2u * j;
++            uint next = (p + 1u < pc.total) ? pix(p + 1u) : 0u;
++            b = (pix(p) & 0x0Fu) | ((next & 0x0Fu) << 4);
++        }
++        else
++        {
++            uint per = pc.bpp / 8u;
++            b = (pix(j / per) >> (8u * (j % per))) & 0xFFu;
++        }
++        atomicOr(readback[pc.outWord + (j >> 2)], b << ((j & 3u) * 8u));
++    }
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_sftest.comp b/ps2xRuntime/shaders/gs/gs_sftest.comp
+--- a/ps2xRuntime/shaders/gs/gs_sftest.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_sftest.comp	2026-11-29 23:08:57.545403900 -0500
+@@ -0,0 +1,48 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// ER-277 local (Ringsmith): start-up self-test of the soft float on this GPU (design 6.1 step 8). Each case is 8 words
++// in staging (op, mx, a lo, a hi, b lo, b hi, 0, 0); the result (2 words) goes to readback. The host computes the same
++// cases with the same header in C++ and refuses the Hardware renderer if any word differs.
++#include "gs_common.glsl"
++
++layout(local_size_x = 64) in;
++layout(push_constant) uniform Pc
++{
++    uint count, inWord, outWord;
++} pc;
++
++void main()
++{
++    uint i = gl_GlobalInvocationID.x;
++    if (i >= pc.count)
++        return;
++    uint b0 = pc.inWord + i * 8u;
++    uint op = staging[b0];
++    uint mx = staging[b0 + 1u];
++    uint a = staging[b0 + 2u];
++    uint b = staging[b0 + 4u];
++    uint64_t A = uint64_t(staging[b0 + 2u]) | (uint64_t(staging[b0 + 3u]) << 32);
++    uint64_t B = uint64_t(staging[b0 + 4u]) | (uint64_t(staging[b0 + 5u]) << 32);
++    uint64_t r = uint64_t(0ul);
++    if (op == 0u) r = uint64_t(sf32_add(a, b, mx));
++    else if (op == 1u) r = uint64_t(sf32_sub(a, b, mx));
++    else if (op == 2u) r = uint64_t(sf32_mul(a, b, mx));
++    else if (op == 3u) r = uint64_t(sf32_div(a, b, mx));
++    else if (op == 4u) r = sf32_gt(a, b, mx) ? uint64_t(1ul) : uint64_t(0ul);
++    else if (op == 5u) r = sf32_ge(a, b, mx) ? uint64_t(1ul) : uint64_t(0ul);
++    else if (op == 6u) r = uint64_t(sf32_minss(a, b, mx));
++    else if (op == 7u) r = uint64_t(sf32_maxss(a, b, mx));
++    else if (op == 8u) r = uint64_t(uint32_t(sf32_toI32(a, mx)));
++    else if (op == 9u) r = uint64_t(sf32_fromI32(int32_t(a), mx));
++    else if (op == 10u) r = uint64_t(sf32_floor(a, mx));
++    else if (op == 11u) r = uint64_t(sf32_ceil(a, mx));
++    else if (op == 12u) r = sf32_toF64(a, mx);
++    else if (op == 13u) r = sf64_add(A, B, mx);
++    else if (op == 14u) r = sf64_sub(A, B, mx);
++    else if (op == 15u) r = sf64_mul(A, B, mx);
++    else if (op == 16u) r = sf64_eq(A, B, mx) ? uint64_t(1ul) : uint64_t(0ul);
++    else if (op == 17u) r = sf64_toI64(A, mx);
++    else if (op == 18u) r = uint64_t(sf32_fabs(a));
++    readback[pc.outWord + 2u * i] = uint32_t(r);
++    readback[pc.outWord + 2u * i + 1u] = uint32_t(r >> 32);
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_upload.comp b/ps2xRuntime/shaders/gs/gs_upload.comp
+--- a/ps2xRuntime/shaders/gs/gs_upload.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_upload.comp	2026-11-29 23:08:57.649113700 -0500
+@@ -0,0 +1,56 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// ER-277 local (Ringsmith): host-to-local upload (GSCpuBackend::UploadImage, ER-253's write rules; design 3.3).
++// Pixel first + k of the transfer gets the k-th value of this call's bytes. Wide formats (B = 1..4 bytes per pixel):
++// the call's first pixel is written at the transfer state's x / y, every later one at (dsax + p % rrw, dsay + p / rrw),
++// as advancePixel leaves them. T4 / T4HL / T4HH (B = 0): byte k holds pixels first + 2k (low nibble) and first + 2k + 1
++// (high nibble, only while < total), at the coordinates of their pixel index. The host checks that no two pixels of
++// the call change the same bits (then any order gives the reference's memory); otherwise ordered = 1 and one
++// invocation writes them in the reference's order.
++#define ER277_ATOMIC
++#include "gs_common.glsl"
++
++layout(local_size_x = 64) in;
++layout(push_constant) uniform Pc
++{
++    uint psm, dbp, dbw, rrw, dsax, dsay, first, count, stx, sty, bytesPer, srcOff, total, ordered, stride;
++} pc;
++
++void writeAt(uint p, bool callFirst, uint value)
++{
++    uint x = callFirst ? pc.stx : pc.dsax + p % pc.rrw;
++    uint y = callFirst ? pc.sty : pc.dsay + p / pc.rrw;
++    er277_writePixel(pc.psm, pc.dbp, pc.dbw, x, y, value);
++}
++
++void item(uint k)
++{
++    if (pc.bytesPer == 0u)
++    {
++        uint b = er277_stagingByte(pc.srcOff + k);
++        uint p = pc.first + 2u * k;
++        writeAt(p, false, b & 0x0Fu);
++        if (p + 1u < pc.total)
++            writeAt(p + 1u, false, (b >> 4) & 0x0Fu);
++        return;
++    }
++    uint off = pc.srcOff + k * pc.bytesPer;
++    uint v = 0u;
++    for (uint i = 0u; i < pc.bytesPer; ++i)
++        v |= er277_stagingByte(off + i) << (8u * i);
++    writeAt(pc.first + k, k == 0u, v);
++}
++
++void main()
++{
++    uint gid = gl_GlobalInvocationID.x;
++    if (pc.ordered != 0u)
++    {
++        if (gid == 0u)
++            for (uint k = 0u; k < pc.count; ++k)
++                item(k);
++        return;
++    }
++    for (uint k = gid; k < pc.count; k += pc.stride)
++        item(k);
++}
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl b/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl
+--- a/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl	2026-11-29 23:08:56.462859500 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl	2026-11-29 23:08:56.489169400 -0500
+@@ -221,7 +221,12 @@
+         std::memcpy(&v, B.m_vram + a, n);
+         return v;
+     }
+-    void gsk_store(uint32_t a, uint32_t n, uint32_t v) { std::memcpy(B.m_vram + a, &v, n); }
++    void gsk_store(uint32_t a, uint32_t n, uint32_t v)
++    {
++        std::memcpy(B.m_vram + a, &v, n);
++        if (B.m_er277Dirty) // ER-277 local: the page this write touches (a is below 4 MiB and aligned to n)
++            (*B.m_er277Dirty)[a >> 19] |= 1ull << ((a >> 13) & 63u);
++    }
+     uint32_t gsk_texLoad(uint32_t a, uint32_t n)
+     {
+         if (st && B.m_texturePageCache.PageBase() != (a & ~(GSMem::TexturePageCache::kPageSize - 1u)) && st->firstMiss == ~0ull)
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-11-29 23:08:57.354722800 -0500
+@@ -0,0 +1,586 @@
++// ER-277 local (Ringsmith): the Vulkan host of the Hardware GS renderer (er277_vk.h).
++#include "er277_vk.h"
++#include "runtime/gs/er142_gs_capture.h" // er142::sha256 / hex, for the module lines
++
++#include "er277_spv_gs_sftest.h"
++#include "er277_spv_gs_upload.h"
++#include "er277_spv_gs_copy.h"
++#include "er277_spv_gs_readback.h"
++#include "er277_spv_gs_clear.h"
++#include "er277_spv_gs_clut.h"
++#include "er277_spv_gs_draw.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <sstream>
++
++namespace er277
++{
++    namespace
++    {
++        const char *vkr(VkResult r)
++        {
++            switch (r)
++            {
++            case VK_SUCCESS: return "VK_SUCCESS";
++            case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
++            case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
++            case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
++            case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
++            case VK_ERROR_LAYER_NOT_PRESENT: return "VK_ERROR_LAYER_NOT_PRESENT";
++            case VK_ERROR_EXTENSION_NOT_PRESENT: return "VK_ERROR_EXTENSION_NOT_PRESENT";
++            case VK_ERROR_FEATURE_NOT_PRESENT: return "VK_ERROR_FEATURE_NOT_PRESENT";
++            case VK_ERROR_INCOMPATIBLE_DRIVER: return "VK_ERROR_INCOMPATIBLE_DRIVER";
++            default: return "VkResult (other)";
++            }
++        }
++
++        struct Module
++        {
++            const char *name;
++            const uint32_t *code;
++            size_t bytes;
++        };
++        const Module kModules[kPipeCount] = {
++            {"gs_sftest", er277_spv_gs_sftest, sizeof(er277_spv_gs_sftest)},
++            {"gs_upload", er277_spv_gs_upload, sizeof(er277_spv_gs_upload)},
++            {"gs_copy", er277_spv_gs_copy, sizeof(er277_spv_gs_copy)},
++            {"gs_readback", er277_spv_gs_readback, sizeof(er277_spv_gs_readback)},
++            {"gs_clear", er277_spv_gs_clear, sizeof(er277_spv_gs_clear)},
++            {"gs_clut", er277_spv_gs_clut, sizeof(er277_spv_gs_clut)},
++            {"gs_draw", er277_spv_gs_draw, sizeof(er277_spv_gs_draw)},
++        };
++
++        std::string driverVersionText(const VkPhysicalDeviceProperties &p)
++        {
++            std::ostringstream s;
++            const uint32_t v = p.driverVersion;
++            if (p.vendorID == 0x10DEu) // NVIDIA's packing: 10.8.8.6 bits
++                s << ((v >> 22) & 0x3FFu) << "." << ((v >> 14) & 0xFFu);
++            else
++                s << VK_API_VERSION_MAJOR(v) << "." << VK_API_VERSION_MINOR(v) << "." << VK_API_VERSION_PATCH(v);
++            s << " (raw 0x" << std::hex << v << std::dec << ")";
++            return s.str();
++        }
++    }
++
++    VkHost::~VkHost() { shutdown(); }
++
++    uint32_t VkHost::groupsFor(uint64_t items, uint32_t local, uint32_t maxGroups)
++    {
++        uint64_t g = (items + local - 1u) / local;
++        if (g == 0u)
++            g = 1u;
++        return static_cast<uint32_t>(std::min<uint64_t>(g, maxGroups));
++    }
++
++    bool VkHost::createBuffer(Buf &b, VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, std::string &why)
++    {
++        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++        bi.size = size;
++        bi.usage = usage | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++        VkResult r = vkCreateBuffer(m_device, &bi, nullptr, &b.buf);
++        if (r != VK_SUCCESS)
++        {
++            why = std::string("vkCreateBuffer: ") + vkr(r);
++            return false;
++        }
++        VkMemoryRequirements req{};
++        vkGetBufferMemoryRequirements(m_device, b.buf, &req);
++        const VkMemoryPropertyFlags want = hostVisible
++                                               ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
++                                               : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++        uint32_t type = UINT32_MAX;
++        // host-visible: prefer cached system memory (fast CPU reads of readbacks), then any; device-local: any
++        for (int pass = 0; pass < 2 && type == UINT32_MAX; ++pass)
++            for (uint32_t i = 0; i < m_memProps.memoryTypeCount; ++i)
++            {
++                const VkMemoryPropertyFlags f = m_memProps.memoryTypes[i].propertyFlags;
++                if (!(req.memoryTypeBits & (1u << i)) || (f & want) != want)
++                    continue;
++                if (hostVisible && pass == 0 &&
++                    (!(f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) || (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)))
++                    continue;
++                type = i;
++                break;
++            }
++        if (type == UINT32_MAX)
++        {
++            why = "no suitable memory type";
++            return false;
++        }
++        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++        ai.allocationSize = req.size;
++        ai.memoryTypeIndex = type;
++        r = vkAllocateMemory(m_device, &ai, nullptr, &b.mem);
++        if (r != VK_SUCCESS)
++        {
++            why = std::string("vkAllocateMemory: ") + vkr(r);
++            return false;
++        }
++        vkBindBufferMemory(m_device, b.buf, b.mem, 0);
++        b.size = size;
++        if (hostVisible)
++        {
++            void *p = nullptr;
++            r = vkMapMemory(m_device, b.mem, 0, VK_WHOLE_SIZE, 0, &p);
++            if (r != VK_SUCCESS)
++            {
++                why = std::string("vkMapMemory: ") + vkr(r);
++                return false;
++            }
++            b.map = static_cast<uint8_t *>(p);
++        }
++        return true;
++    }
++
++    bool VkHost::init(std::string &log, std::string &why)
++    {
++        std::ostringstream L;
++        struct Flush
++        {
++            std::ostringstream &L;
++            std::string &log;
++            ~Flush() { log = L.str() + log; }
++        } flushLog{L, log};
++
++        VkResult r = volkInitialize();
++        if (r != VK_SUCCESS)
++        {
++            why = "no Vulkan loader (vulkan-1.dll)";
++            return false;
++        }
++        m_volk = true;
++        uint32_t loaderVersion = VK_API_VERSION_1_0;
++        if (vkEnumerateInstanceVersion)
++            vkEnumerateInstanceVersion(&loaderVersion);
++        L << "[er277] Vulkan loader " << VK_API_VERSION_MAJOR(loaderVersion) << "." << VK_API_VERSION_MINOR(loaderVersion)
++          << "." << VK_API_VERSION_PATCH(loaderVersion) << "\n";
++        if (loaderVersion < VK_API_VERSION_1_3)
++        {
++            why = "the Vulkan loader is older than 1.3";
++            return false;
++        }
++        {
++            uint32_t n = 0;
++            vkEnumerateInstanceLayerProperties(&n, nullptr);
++            std::vector<VkLayerProperties> layers(n);
++            vkEnumerateInstanceLayerProperties(&n, layers.data());
++            L << "[er277] layers the loader knows (" << n << "):";
++            for (const auto &l : layers)
++                L << " " << l.layerName;
++            L << "\n";
++            const char *dis = std::getenv("VK_LOADER_LAYERS_DISABLE");
++            if (dis && *dis)
++                L << "[er277] VK_LOADER_LAYERS_DISABLE=" << dis << "\n";
++        }
++
++        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++        app.pApplicationName = "ps2x GS Hardware renderer";
++        app.apiVersion = VK_API_VERSION_1_3;
++        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++        ici.pApplicationInfo = &app;
++        r = vkCreateInstance(&ici, nullptr, &m_instance);
++        if (r != VK_SUCCESS)
++        {
++            why = std::string("vkCreateInstance: ") + vkr(r);
++            return false;
++        }
++        volkLoadInstanceOnly(m_instance);
++
++        uint32_t nd = 0;
++        vkEnumeratePhysicalDevices(m_instance, &nd, nullptr);
++        std::vector<VkPhysicalDevice> devs(nd);
++        vkEnumeratePhysicalDevices(m_instance, &nd, devs.data());
++        int pick = -1;
++        bool pickDiscrete = false;
++        const char *envDev = std::getenv("PS2X_GS_HW_DEVICE");
++        for (uint32_t i = 0; i < nd; ++i)
++        {
++            VkPhysicalDeviceProperties p{};
++            vkGetPhysicalDeviceProperties(devs[i], &p);
++            VkPhysicalDeviceFeatures f{};
++            vkGetPhysicalDeviceFeatures(devs[i], &f);
++            uint32_t nq = 0;
++            vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &nq, nullptr);
++            std::vector<VkQueueFamilyProperties> qs(nq);
++            vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &nq, qs.data());
++            bool compute = false;
++            for (const auto &q : qs)
++                compute = compute || (q.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0u;
++            const bool ok = p.apiVersion >= VK_API_VERSION_1_3 && f.shaderInt64 && compute;
++            L << "[er277] device " << i << ": " << p.deviceName << " (vendor 0x" << std::hex << p.vendorID << ", device 0x"
++              << p.deviceID << std::dec << ", type " << p.deviceType << ", API " << VK_API_VERSION_MAJOR(p.apiVersion) << "."
++              << VK_API_VERSION_MINOR(p.apiVersion) << "." << VK_API_VERSION_PATCH(p.apiVersion) << ", driver "
++              << driverVersionText(p) << ")" << (ok ? "" : " - lacks Vulkan 1.3 / shaderInt64 / a compute queue") << "\n";
++            if (!ok)
++                continue;
++            const bool discrete = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
++            if (envDev && *envDev)
++            {
++                if (static_cast<int>(i) == std::atoi(envDev))
++                    pick = static_cast<int>(i);
++            }
++            else if (pick < 0 || (discrete && !pickDiscrete))
++            {
++                pick = static_cast<int>(i);
++                pickDiscrete = discrete;
++            }
++        }
++        if (pick < 0)
++        {
++            why = "no Vulkan 1.3 device with shaderInt64 and a compute queue";
++            return false;
++        }
++        m_phys = devs[static_cast<size_t>(pick)];
++        vkGetPhysicalDeviceMemoryProperties(m_phys, &m_memProps);
++        {
++            VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
++            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
++            p2.pNext = &p12;
++            vkGetPhysicalDeviceProperties2(m_phys, &p2);
++            L << "[er277] using device " << pick << ": " << p2.properties.deviceName << ", driver " << p12.driverName << " "
++              << p12.driverInfo << " (conformance " << static_cast<int>(p12.conformanceVersion.major) << "."
++              << static_cast<int>(p12.conformanceVersion.minor) << "." << static_cast<int>(p12.conformanceVersion.subminor)
++              << "." << static_cast<int>(p12.conformanceVersion.patch) << ")\n";
++        }
++
++        uint32_t nq = 0;
++        vkGetPhysicalDeviceQueueFamilyProperties(m_phys, &nq, nullptr);
++        std::vector<VkQueueFamilyProperties> qs(nq);
++        vkGetPhysicalDeviceQueueFamilyProperties(m_phys, &nq, qs.data());
++        m_queueFamily = UINT32_MAX;
++        for (uint32_t i = 0; i < nq && m_queueFamily == UINT32_MAX; ++i) // a compute-only family first, else any compute
++            if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
++                m_queueFamily = i;
++        for (uint32_t i = 0; i < nq && m_queueFamily == UINT32_MAX; ++i)
++            if (qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
++                m_queueFamily = i;
++
++        const float prio = 1.0f;
++        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++        qci.queueFamilyIndex = m_queueFamily;
++        qci.queueCount = 1;
++        qci.pQueuePriorities = &prio;
++        VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
++        f12.timelineSemaphore = VK_TRUE;
++        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
++        f2.pNext = &f12;
++        f2.features.shaderInt64 = VK_TRUE;
++        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
++        dci.pNext = &f2;
++        dci.queueCreateInfoCount = 1;
++        dci.pQueueCreateInfos = &qci;
++        r = vkCreateDevice(m_phys, &dci, nullptr, &m_device);
++        if (r != VK_SUCCESS)
++        {
++            why = std::string("vkCreateDevice: ") + vkr(r);
++            return false;
++        }
++        volkLoadDevice(m_device);
++        vkGetDeviceQueue(m_device, m_queueFamily, 0, &m_queue);
++        {
++            // The loader answers this (deprecated) query with the layers active on the instance, implicit ones
++            // included (a reading of the loader's behaviour, Unconfirmed; VK_LOADER_DEBUG=layer prints its own view).
++            uint32_t n = 0;
++            vkEnumerateDeviceLayerProperties(m_phys, &n, nullptr);
++            std::vector<VkLayerProperties> layers(n);
++            vkEnumerateDeviceLayerProperties(m_phys, &n, layers.data());
++            L << "[er277] active layers (" << n << "):";
++            for (const auto &l : layers)
++                L << " " << l.layerName;
++            L << (n == 0u ? " none" : "") << "\n";
++        }
++        L << "[er277] queue family " << m_queueFamily << " (flags 0x" << std::hex << qs[m_queueFamily].queueFlags << std::dec
++          << ")\n";
++
++        VkSemaphoreTypeCreateInfo sti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
++        sti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
++        sti.initialValue = 0;
++        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++        sci.pNext = &sti;
++        if (vkCreateSemaphore(m_device, &sci, nullptr, &m_timeline) != VK_SUCCESS)
++        {
++            why = "timeline semaphore";
++            return false;
++        }
++
++        if (!createBuffer(vram, kVramBytes, 0, false, why) || !createBuffer(tables, kTableWords * 4u, 0, false, why) ||
++            !createBuffer(staging, kStagingBytes, 0, true, why) || !createBuffer(cache, kCacheBytes, 0, false, why) ||
++            !createBuffer(clut, static_cast<VkDeviceSize>(kClutSlots) * 512u * 4u, 0, false, why) ||
++            !createBuffer(scratch, kScratchBytes, 0, false, why) || !createBuffer(readback, kReadbackBytes, 0, true, why))
++            return false;
++
++        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++        pci.queueFamilyIndex = m_queueFamily;
++        vkCreateCommandPool(m_device, &pci, nullptr, &m_cmdPool);
++        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++        cai.commandPool = m_cmdPool;
++        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++        cai.commandBufferCount = kCmdRing;
++        vkAllocateCommandBuffers(m_device, &cai, m_cmds);
++
++        std::string plog;
++        const bool ok = createPipelines(plog, why);
++        L << plog;
++        return ok;
++    }
++
++    bool VkHost::createPipelines(std::string &log, std::string &why)
++    {
++        std::ostringstream L;
++        VkDescriptorSetLayoutBinding b[7]{};
++        for (uint32_t i = 0; i < 7; ++i)
++        {
++            b[i].binding = i;
++            b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++            b[i].descriptorCount = 1;
++            b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++        }
++        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++        dl.bindingCount = 7;
++        dl.pBindings = b;
++        vkCreateDescriptorSetLayout(m_device, &dl, nullptr, &m_setLayout);
++        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
++        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++        pl.setLayoutCount = 1;
++        pl.pSetLayouts = &m_setLayout;
++        pl.pushConstantRangeCount = 1;
++        pl.pPushConstantRanges = &pr;
++        vkCreatePipelineLayout(m_device, &pl, nullptr, &m_pipeLayout);
++        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7};
++        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++        dp.maxSets = 1;
++        dp.poolSizeCount = 1;
++        dp.pPoolSizes = &ps;
++        vkCreateDescriptorPool(m_device, &dp, nullptr, &m_pool);
++        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++        da.descriptorPool = m_pool;
++        da.descriptorSetCount = 1;
++        da.pSetLayouts = &m_setLayout;
++        vkAllocateDescriptorSets(m_device, &da, &m_set);
++        const Buf *bufs[7] = {&vram, &tables, &staging, &cache, &clut, &scratch, &readback};
++        VkDescriptorBufferInfo bi[7]{};
++        VkWriteDescriptorSet w[7]{};
++        for (uint32_t i = 0; i < 7; ++i)
++        {
++            bi[i].buffer = bufs[i]->buf;
++            bi[i].offset = 0;
++            bi[i].range = VK_WHOLE_SIZE;
++            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++            w[i].dstSet = m_set;
++            w[i].dstBinding = i;
++            w[i].descriptorCount = 1;
++            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++            w[i].pBufferInfo = &bi[i];
++        }
++        vkUpdateDescriptorSets(m_device, 7, w, 0, nullptr);
++
++        for (uint32_t i = 0; i < kPipeCount; ++i)
++        {
++            const Module &m = kModules[i];
++            uint8_t sha[32];
++            er142::sha256(reinterpret_cast<const uint8_t *>(m.code), m.bytes, sha);
++            L << "[er277] module " << m.name << ": " << m.bytes << " bytes, SHA-256 " << er142::hex(sha, 8) << "\n";
++            VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++            smi.codeSize = m.bytes;
++            smi.pCode = m.code;
++            VkShaderModule sm = VK_NULL_HANDLE;
++            VkResult r = vkCreateShaderModule(m_device, &smi, nullptr, &sm);
++            if (r != VK_SUCCESS)
++            {
++                why = std::string("vkCreateShaderModule ") + m.name + ": " + vkr(r);
++                log = L.str();
++                return false;
++            }
++            VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
++            cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++            cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++            cpi.stage.module = sm;
++            cpi.stage.pName = "main";
++            cpi.layout = m_pipeLayout;
++            r = vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &cpi, nullptr, &m_pipes[i]);
++            vkDestroyShaderModule(m_device, sm, nullptr);
++            if (r != VK_SUCCESS)
++            {
++                why = std::string("vkCreateComputePipelines ") + m.name + ": " + vkr(r);
++                log = L.str();
++                return false;
++            }
++        }
++        log = L.str();
++        return true;
++    }
++
++    void VkHost::shutdown()
++    {
++        if (m_device)
++        {
++            vkDeviceWaitIdle(m_device);
++            for (auto &p : m_pipes)
++                if (p)
++                {
++                    vkDestroyPipeline(m_device, p, nullptr);
++                    p = VK_NULL_HANDLE;
++                }
++            Buf *bufs[7] = {&vram, &tables, &staging, &cache, &clut, &scratch, &readback};
++            for (Buf *b : bufs)
++            {
++                if (b->buf)
++                    vkDestroyBuffer(m_device, b->buf, nullptr);
++                if (b->mem)
++                    vkFreeMemory(m_device, b->mem, nullptr);
++                *b = Buf{};
++            }
++            if (m_cmdPool)
++                vkDestroyCommandPool(m_device, m_cmdPool, nullptr);
++            if (m_pool)
++                vkDestroyDescriptorPool(m_device, m_pool, nullptr);
++            if (m_pipeLayout)
++                vkDestroyPipelineLayout(m_device, m_pipeLayout, nullptr);
++            if (m_setLayout)
++                vkDestroyDescriptorSetLayout(m_device, m_setLayout, nullptr);
++            if (m_timeline)
++                vkDestroySemaphore(m_device, m_timeline, nullptr);
++            vkDestroyDevice(m_device, nullptr);
++            m_device = VK_NULL_HANDLE;
++            m_cmdPool = VK_NULL_HANDLE;
++            m_pool = VK_NULL_HANDLE;
++            m_pipeLayout = VK_NULL_HANDLE;
++            m_setLayout = VK_NULL_HANDLE;
++            m_timeline = VK_NULL_HANDLE;
++        }
++        if (m_instance)
++        {
++            vkDestroyInstance(m_instance, nullptr);
++            m_instance = VK_NULL_HANDLE;
++        }
++    }
++
++    VkCommandBuffer VkHost::cmd()
++    {
++        if (!m_recording)
++        {
++            m_cmdIndex = (m_cmdIndex + 1u) % kCmdRing;
++            wait(m_cmdValue[m_cmdIndex]); // that buffer's previous submission is finished
++            VkCommandBuffer c = m_cmds[m_cmdIndex];
++            vkResetCommandBuffer(c, 0);
++            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++            vkBeginCommandBuffer(c, &bi);
++            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeLayout, 0, 1, &m_set, 0, nullptr);
++            m_recording = true;
++            m_commands = 0;
++        }
++        return m_cmds[m_cmdIndex];
++    }
++
++    // Every command waits for every earlier one (memory barrier over compute, transfer and host writes): the stream
++    // order of the reference, before any pass analysis (ER-279) relaxes it.
++    void VkHost::barrier()
++    {
++        VkCommandBuffer c = cmd();
++        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
++        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
++                           VK_ACCESS_TRANSFER_WRITE_BIT;
++        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
++                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0,
++                             nullptr);
++    }
++
++    void VkHost::dispatch(Pipe p, const void *push, uint32_t pushBytes, uint32_t groups)
++    {
++        VkCommandBuffer c = cmd();
++        barrier();
++        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipes[p]);
++        if (pushBytes)
++            vkCmdPushConstants(c, m_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes, push);
++        vkCmdDispatch(c, groups, 1, 1);
++        ++m_commands;
++    }
++
++    void VkHost::copy(const Buf &src, VkDeviceSize srcOff, const Buf &dst, VkDeviceSize dstOff, VkDeviceSize bytes)
++    {
++        if (bytes == 0u)
++            return;
++        VkCommandBuffer c = cmd();
++        barrier();
++        VkBufferCopy bc{srcOff, dstOff, bytes};
++        vkCmdCopyBuffer(c, src.buf, dst.buf, 1, &bc);
++        ++m_commands;
++    }
++
++    void VkHost::fill(const Buf &dst, VkDeviceSize off, VkDeviceSize bytes, uint32_t value)
++    {
++        if (bytes == 0u)
++            return;
++        VkCommandBuffer c = cmd();
++        barrier();
++        vkCmdFillBuffer(c, dst.buf, off, bytes, value);
++        ++m_commands;
++    }
++
++    uint64_t VkHost::submit()
++    {
++        if (!m_recording)
++            return m_timelineValue;
++        VkCommandBuffer c = m_cmds[m_cmdIndex];
++        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; // results visible to the host after the wait
++        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++                             0, 1, &mb, 0, nullptr, 0, nullptr);
++        vkEndCommandBuffer(c);
++        const uint64_t value = ++m_timelineValue;
++        VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
++        ts.signalSemaphoreValueCount = 1;
++        ts.pSignalSemaphoreValues = &value;
++        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++        si.pNext = &ts;
++        si.commandBufferCount = 1;
++        si.pCommandBuffers = &c;
++        si.signalSemaphoreCount = 1;
++        si.pSignalSemaphores = &m_timeline;
++        vkQueueSubmit(m_queue, 1, &si, VK_NULL_HANDLE);
++        m_cmdValue[m_cmdIndex] = value;
++        m_recording = false;
++        m_commands = 0;
++        ++m_submitCount;
++        return value;
++    }
++
++    void VkHost::wait(uint64_t value)
++    {
++        if (value == 0u || !m_timeline)
++            return;
++        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
++        wi.semaphoreCount = 1;
++        wi.pSemaphores = &m_timeline;
++        wi.pValues = &value;
++        vkWaitSemaphores(m_device, &wi, UINT64_MAX);
++    }
++
++    VkDeviceSize VkHost::stageReserve(VkDeviceSize bytes)
++    {
++        bytes = (bytes + 15u) & ~VkDeviceSize(15u);
++        if (m_stagingHead + bytes > staging.size)
++        {
++            submitAndWait(); // everything that reads the ring has finished (one queue, a monotonic timeline)
++            m_stagingHead = 0;
++        }
++        const VkDeviceSize off = m_stagingHead;
++        m_stagingHead += bytes;
++        return off;
++    }
++
++    VkDeviceSize VkHost::stage(const void *data, VkDeviceSize bytes)
++    {
++        const VkDeviceSize off = stageReserve(bytes);
++        std::memcpy(staging.map + off, data, static_cast<size_t>(bytes));
++        return off;
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-11-29 23:08:57.255653300 -0500
+@@ -0,0 +1,103 @@
++// ER-277 local (Ringsmith): the Vulkan host of the Hardware GS renderer (docs/gs_compute_design.md 2.2, 5.4): a
++// headless compute device created by the backend on its own thread (no window, no swapchain), the buffers every
++// shader shares (shaders/gs/gs_common.glsl), one pipeline per shader, command recording with a full barrier between
++// dependent commands, and a timeline semaphore whose values the readbacks wait on.
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#ifndef VK_NO_PROTOTYPES
++#define VK_NO_PROTOTYPES
++#endif
++#include "volk.h"
++
++namespace er277
++{
++    struct Buf
++    {
++        VkBuffer buf = VK_NULL_HANDLE;
++        VkDeviceMemory mem = VK_NULL_HANDLE;
++        uint8_t *map = nullptr; // host-visible buffers only
++        VkDeviceSize size = 0;
++    };
++
++    enum Pipe : uint32_t
++    {
++        kPipeSftest = 0,
++        kPipeUpload,
++        kPipeCopy,
++        kPipeReadback,
++        kPipeClear,
++        kPipeClut,
++        kPipeDraw,
++        kPipeCount
++    };
++
++    class VkHost
++    {
++    public:
++        static constexpr VkDeviceSize kVramBytes = 4u << 20;
++        static constexpr VkDeviceSize kTableWords = 1441792u / 2u; // eight GSMem page tables, two u16 per word
++        static constexpr VkDeviceSize kStagingBytes = 64u << 20;
++        static constexpr VkDeviceSize kCacheBytes = 4u + 8192u;
++        static constexpr uint32_t kClutSlots = 1024u;
++        static constexpr VkDeviceSize kScratchBytes = 64u << 20;
++        static constexpr VkDeviceSize kReadbackBytes = 72u << 20;
++
++        ~VkHost();
++        // Creates the instance, picks the device, creates buffers and pipelines. `log` receives the adapter, driver,
++        // layers and module lines; on failure `why` says what was missing.
++        bool init(std::string &log, std::string &why);
++        void shutdown();
++
++        Buf vram, tables, staging, cache, clut, scratch, readback;
++
++        // Recording: commands go into the current command buffer, which submit() sends.
++        void dispatch(Pipe p, const void *push, uint32_t pushBytes, uint32_t groups);
++        void barrier();
++        void copy(const Buf &src, VkDeviceSize srcOff, const Buf &dst, VkDeviceSize dstOff, VkDeviceSize bytes);
++        void fill(const Buf &dst, VkDeviceSize off, VkDeviceSize bytes, uint32_t value);
++        bool recording() const { return m_recording && m_commands != 0u; }
++        uint64_t submit();       // the timeline value the work signals (the last value if nothing was recorded)
++        void wait(uint64_t value);
++        void submitAndWait() { wait(submit()); }
++        uint64_t submits() const { return m_submitCount; }
++
++        // Staging ring: host bytes the GPU reads. Returns the byte offset; when the ring is full, everything
++        // queued is finished first and the ring starts again.
++        VkDeviceSize stage(const void *data, VkDeviceSize bytes);
++        VkDeviceSize stageReserve(VkDeviceSize bytes); // aligned to 16
++        static uint32_t groupsFor(uint64_t items, uint32_t local = 64u, uint32_t maxGroups = 4096u);
++
++    private:
++        bool createBuffer(Buf &b, VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, std::string &why);
++        bool createPipelines(std::string &log, std::string &why);
++        VkCommandBuffer cmd();
++
++        bool m_volk = false;
++        VkInstance m_instance = VK_NULL_HANDLE;
++        VkPhysicalDevice m_phys = VK_NULL_HANDLE;
++        VkDevice m_device = VK_NULL_HANDLE;
++        VkQueue m_queue = VK_NULL_HANDLE;
++        uint32_t m_queueFamily = 0;
++        VkPhysicalDeviceMemoryProperties m_memProps{};
++        VkDescriptorSetLayout m_setLayout = VK_NULL_HANDLE;
++        VkPipelineLayout m_pipeLayout = VK_NULL_HANDLE;
++        VkDescriptorPool m_pool = VK_NULL_HANDLE;
++        VkDescriptorSet m_set = VK_NULL_HANDLE;
++        VkPipeline m_pipes[kPipeCount]{};
++        VkCommandPool m_cmdPool = VK_NULL_HANDLE;
++        static constexpr uint32_t kCmdRing = 4u;
++        VkCommandBuffer m_cmds[kCmdRing]{};
++        uint64_t m_cmdValue[kCmdRing]{};
++        uint32_t m_cmdIndex = 0;
++        bool m_recording = false;
++        uint32_t m_commands = 0;
++        VkSemaphore m_timeline = VK_NULL_HANDLE;
++        uint64_t m_timelineValue = 0;
++        uint64_t m_submitCount = 0;
++        VkDeviceSize m_stagingHead = 0;
++    };
++}
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h b/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h	2026-11-29 23:08:56.777738100 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h	2026-11-29 23:08:56.814749400 -0500
+@@ -55,7 +55,7 @@
+ #define GSK_F_MIN_DENOM 0x3A83126Fu
+ #define GSK_F_Q_EPS 0x322BCC77u
+ #define GSK_F_ZERO 0x00000000u
+-#define GSK_D_HALF GSK_U64(0x3FE0000000000000)
++#define GSK_D_HALF GSK_U64(0x3FE0000000000000ul)
+ 
+ struct GskVtx
+ {
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 23:08:57.159522400 -0500
+@@ -0,0 +1,1705 @@
++// ER-277 local (Ringsmith): the Hardware GS renderer, build card b of ER-144's design (docs/gs_compute_design.md):
++// the Vulkan host (er277_vk.cpp) and the non-draw commands on the GPU, exactly as the Software renderer
++// (GSCpuBackend) does them; draws go through the ordered path, which in this card is the shared exact kernel on the
++// CPU (ER-276's diagnostic draw path, gpu/er276_kernel_backend.inl); ER-278 moves them to the GPU.
++//
++// Where the bytes live. The GPU buffer (4 MiB, GSCpuBackend's layout) is where every non-draw command reads and
++// writes local memory: uploads, local-to-local copies, local-to-host packing, clears, CLUT loads (through the texture
++// page cache record on the GPU), the presenter's page snapshot, SnapshotVram and the capture state. The frontend's
++// own 4 MiB (the hand-off format, GS::setRasterBackend) is the host mirror the CPU-kernel draws use. Each 8 KiB page
++// is in one of three states: on both sides, newer on the host (a draw or WriteVram wrote it), newer on the GPU (a GPU
++// command wrote it). Before any GPU command every host-newer page is uploaded; before a draw or a host read every
++// GPU-newer page is read back. The CLUT (GPU versions, design 3.6) and the texture page cache (GPU record, design 4.5)
++// move the same way between the GPU and the draw engine (a GSCpuBackend in ER-276's kernel mode, via its "CPU1"
++// state blob). Every command waits for the previous one (one queue, a full barrier between commands): the
++// reference's stream order, before ER-279's passes relax it.
++//
++// Exactness of the parallel kernels (design 3.3 / 3.4 / 3.7): an upload or clear runs one invocation per pixel only
++// when the host proved that no two of its pixels change the same bits (every pixel's x / page width below the
++// buffer's pages per row, and the unwrapped page span within 4 MiB; within a page the swizzle tables are one to one,
++// and a block base that is not page aligned only shifts addresses by a constant); otherwise one invocation writes the
++// pixels in the reference's order. A local-to-local copy runs read-all-then-write-all only when a walk of its pixels
++// in the reference's order shows that no pixel reads bytes an earlier pixel wrote and no two pixels write the same
++// bytes; otherwise one invocation copies pixel by pixel. Every write changes only the bits the reference changes
++// (atomic AND / OR), so invocations writing other bits of the same word do not interfere.
++#include "runtime/gs/gs_gpu_backend.h"
++#include "runtime/gs/gs_cpu_backend.h"
++#include "runtime/gs/ps2_gs_common.h"
++#include "runtime/gs/ps2_gs_memory.h"
++#include "er277_vk.h"
++#include "gs_softfloat.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace er277
++{
++    Renderer rendererFromEnv()
++    {
++        const char *v = std::getenv("PS2X_GS_RENDERER");
++        if (v && (std::strcmp(v, "hardware") == 0 || std::strcmp(v, "Hardware") == 0 || std::strcmp(v, "hw") == 0))
++            return Renderer::Hardware;
++        return Renderer::Software;
++    }
++
++    const char *rendererName(Renderer r) { return r == Renderer::Hardware ? "hardware" : "software"; }
++
++    namespace
++    {
++        constexpr uint32_t kPages = 512u;
++        constexpr uint32_t kPageBytes = 8192u;
++        constexpr uint32_t kClutSlotWords = 512u;
++        // readback layout: [0, 4 MiB) local memory at its own offsets (pulls, snapshots); then the CLUT slot and the
++        // cache record; then local-to-host bytes and self-test results
++        constexpr VkDeviceSize kRbClut = 4u << 20;
++        constexpr VkDeviceSize kRbCache = kRbClut + 2048u;
++        constexpr VkDeviceSize kRbL2h = 8u << 20;
++        constexpr VkDeviceSize kRbL2hMax = VkHost::kReadbackBytes - kRbL2h;
++        constexpr VkDeviceSize kUploadChunk = 16u << 20;
++
++        // "CPU1" blob layout (GSCpuBackend::SaveCaptureState)
++        constexpr size_t kBlobClut = 4u;
++        constexpr size_t kBlobCbp = kBlobClut + 1024u;
++        constexpr size_t kBlobCache = kBlobCbp + 8u;
++        constexpr size_t kBlobCacheBase = kBlobCache + 8192u;
++        constexpr size_t kBlobTransfer = kBlobCacheBase + 4u;
++        constexpr uint32_t kCpuStateTag = 0x31555043u; // "CPU1"
++
++        template <typename T>
++        void put(std::vector<uint8_t> &out, const T &v)
++        {
++            const uint8_t *p = reinterpret_cast<const uint8_t *>(&v);
++            out.insert(out.end(), p, p + sizeof(T));
++        }
++        template <typename T>
++        bool get(const uint8_t *&p, const uint8_t *end, T &v)
++        {
++            if (static_cast<size_t>(end - p) < sizeof(T))
++                return false;
++            std::memcpy(&v, p, sizeof(T));
++            p += sizeof(T);
++            return true;
++        }
++
++        // The shared kernel on the host (the same functions the shaders run): with no memory set, its addressing for
++        // page sets and checks; with memory, the self-test's CPU side of the GPU draw (eager page cache). One struct:
++        // gs_exact_kernel.h's include guard lets it be included once per file.
++        struct HostKernel
++        {
++            uint8_t *vram = nullptr;
++            uint32_t *cacheRec = nullptr; // [0] base, [1..2048] bytes
++            uint32_t *clut = nullptr;     // 512 entries
++            uint32_t gsk_pageTable(uint32_t t, uint32_t block, uint32_t y, uint32_t x) const
++            {
++                using namespace GSMem;
++                switch (t)
++                {
++                case 1: return PageTable<C16>()[block][y][x];
++                case 2: return PageTable<C16S>()[block][y][x];
++                case 3: return PageTable<P8>()[block][y][x];
++                case 4: return PageTable<P4>()[block][y][x];
++                case 5: return PageTable<Z32>()[block][y][x];
++                case 6: return PageTable<Z16>()[block][y][x];
++                case 7: return PageTable<Z16S>()[block][y][x];
++                default: return PageTable<C32>()[block][y][x];
++                }
++            }
++            uint32_t gsk_load(uint32_t a, uint32_t n) const
++            {
++                uint32_t v = 0u;
++                std::memcpy(&v, vram + a, n);
++                return v;
++            }
++            void gsk_store(uint32_t a, uint32_t n, uint32_t v) { std::memcpy(vram + a, &v, n); }
++            uint32_t gsk_texLoad(uint32_t a, uint32_t n)
++            {
++                const uint32_t base = a & ~(kPageBytes - 1u);
++                if (cacheRec[0] != base)
++                {
++                    std::memcpy(cacheRec + 1, vram + base, kPageBytes);
++                    cacheRec[0] = base;
++                }
++                uint32_t v = 0u;
++                std::memcpy(&v, reinterpret_cast<const uint8_t *>(cacheRec + 1) + (a & (kPageBytes - 1u)), n);
++                return v;
++            }
++            uint32_t gsk_clut(uint32_t i) const { return clut[i & 511u]; }
++            void gsk_clutStore(uint32_t i, uint32_t v) { clut[i & 511u] = v & 0xFFFFu; }
++            void gsk_noteAccess(uint32_t, uint32_t, int32_t, uint32_t) {}
++#define GSKK_FN
++#include "gs_exact_kernel.h"
++#undef GSKK_FN
++        };
++        using HostAddr = HostKernel; // used without memory: addressing only
++        static_assert(sizeof(HostAddr::GskState) == 54u * 4u, "GskState is 54 words (gs_draw.comp)");
++        static_assert(sizeof(HostAddr::GskVtx) == 14u * 4u, "GskVtx is 14 words (gs_draw.comp)");
++
++        bool validPsm(uint32_t psm)
++        {
++            HostAddr h;
++            return h.gsk_psmValid(psm);
++        }
++
++        uint32_t bitsPerPixel(uint32_t psm) // GSMem::BitsPerPixel (32 for values with no format)
++        {
++            return static_cast<uint32_t>(GSMem::BitsPerPixel(static_cast<GSMem::PixelStorageMode>(psm)));
++        }
++
++        // Pages a rectangle of pixels in `psm` at `block` / `bw` can touch (each page's grid cell and the next page,
++        // since a block base that is not page aligned spills into it), and whether its pixels are pairwise disjoint
++        // in memory (see the file comment). x / y ranges are inclusive.
++        struct RectInfo
++        {
++            bool disjoint = false;
++            std::array<uint64_t, 8> pages{};
++        };
++        RectInfo rectInfo(uint32_t psm, uint32_t block, uint32_t bw, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1)
++        {
++            RectInfo r{};
++            HostAddr h;
++            if (!h.gsk_psmValid(psm))
++            {
++                r.disjoint = true;
++                return r;
++            }
++            const uint32_t pw = h.gsk_pageW(psm);
++            const uint32_t ph = h.gsk_pageH(psm);
++            const uint32_t perRow = (bw * 64u) / pw;
++            const uint64_t pyMin = y0 / ph, pyMax = y1 / ph, pxMin = x0 / pw, pxMax = x1 / pw;
++            const uint64_t basePage = block / 32u;
++            const uint64_t pMin = basePage + pyMin * perRow + pxMin;
++            const uint64_t pMax = basePage + pyMax * perRow + pxMax;
++            r.disjoint = pxMax < perRow && (pMax - pMin + 1u) <= kPages;
++            const uint64_t cells = (pyMax - pyMin + 1u) * (pxMax - pxMin + 1u);
++            if (cells >= kPages)
++            {
++                r.pages.fill(~0ull);
++                return r;
++            }
++            for (uint64_t py = pyMin; py <= pyMax; ++py)
++                for (uint64_t px = pxMin; px <= pxMax; ++px)
++                    for (uint64_t k = 0; k < 2u; ++k)
++                    {
++                        const uint32_t p = static_cast<uint32_t>((basePage + py * perRow + px + k) % kPages);
++                        r.pages[p >> 6] |= 1ull << (p & 63u);
++                    }
++            return r;
++        }
++
++        uint32_t xorshift(uint32_t &s)
++        {
++            s ^= s << 13;
++            s ^= s >> 17;
++            s ^= s << 5;
++            return s;
++        }
++    }
++
++    class GSGpuBackend final : public GSRasterBackend
++    {
++    public:
++        GSGpuBackend() = default;
++        ~GSGpuBackend() override;
++
++        bool start(std::string &log, std::string &why);
++
++        void Initialize(uint8_t *vram, uint32_t vramSize) override;
++        void Reset() override;
++        void Submit(const GSPrimitiveBatch &batch) override;
++        void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
++        void BeginTransfer(const GSTransferCommand &command) override;
++        void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
++        void Flush() override;
++        void TextureFlush() override;
++        void Sync(GSSyncReason reason) override;
++        PresentationFrame Present(const GSPresentationRequest &request) override;
++        bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
++        uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override;
++        uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override;
++        void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override;
++        void SnapshotVram(std::vector<uint8_t> &out) const override;
++        GSTransferSnapshot GetTransferSnapshot() const override;
++        bool SaveCaptureState(std::vector<uint8_t> &out) const override;
++        bool LoadCaptureState(const uint8_t *data, size_t size) override;
++        bool SupportsWorkerThread() const override { return true; }
++        bool PredictClearFramebuffer(const GSContext &context) const override;
++        PresentationFrame PresentFromSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request) override;
++        bool PresentPagesSupported() const override { return true; }
++        void SnapshotPresentPages(std::vector<uint8_t> &out, const GSPresentPageMask &mask, bool poison) const override;
++        PresentationFrame PresentFromPageSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request,
++                                                  std::vector<uint8_t> &recycle) override;
++
++    private:
++        enum : uint8_t
++        {
++            kBoth = 0,
++            kHostNewer = 1,
++            kGpuNewer = 2,
++        };
++
++        // coherence (all under m_mutex; const readers cast it away: the observable state does not change)
++        void hostWroteAllPendingCheck();
++        void pushHostPages();
++        void pullGpuPages();
++        void markGpu(const std::array<uint64_t, 8> &pages);
++        void markHost(const std::array<uint64_t, 8> &pages);
++        void ensureEngineState();
++        void ensureGpuCache();
++        void afterCall();
++        std::vector<uint8_t> engineBlob() const;
++
++        void resetUnlocked();
++        void writeClutSlot(const uint16_t *entries);
++        void uploadRun(uint32_t psm, uint32_t first, uint32_t count, uint32_t stx, uint32_t sty, uint32_t bytesPer,
++                       const uint8_t *data, uint32_t dataBytes, bool ordered);
++        void localToLocal();
++        void localToHost();
++        void finishL2h() const;
++        bool selfTest(std::string &log);
++
++        mutable std::mutex m_mutex;
++        VkHost m_vk;
++        uint8_t *m_host = nullptr;
++        uint32_t m_hostSize = 0u;
++        std::unique_ptr<GSCpuBackend> m_engine; // the draws (ER-276's kernel) on the host mirror
++        GSCpuBackend m_presenter;               // the presenter's conversion (thread-local snapshot backends inside)
++        std::array<uint64_t, 8> m_engineDirty{};
++
++        std::array<uint8_t, kPages> m_page{};
++        uint32_t m_hostNewer = 0u, m_gpuNewer = 0u;
++        bool m_clutHostValid = true;
++        uint8_t m_cacheState = kBoth;
++        bool m_hostAllPending = false; // LoadCaptureState: the frontend copies local memory into the mirror next
++        uint32_t m_clutSlot = 0u;
++        std::array<uint32_t, 2> m_cbp{};
++        bool m_eager = false; // PS2X_GS_THREAD=check: the mirror is kept whole after every call (the check compares it)
++
++        GSTransferCommand m_transfer{};
++        GSTransferSnapshot m_transferState{};
++        mutable std::vector<uint8_t> m_l2h;
++        size_t m_l2hReadPos = 0u;
++        mutable uint64_t m_l2hValue = 0u; // the timeline value the packing finishes at (0: bytes are in m_l2h)
++        mutable size_t m_l2hBytes = 0u;
++
++        struct Stats
++        {
++            uint64_t draws = 0, uploads = 0, uploadsOrdered = 0, copies = 0, copiesOrdered = 0, l2h = 0, clears = 0,
++                     clearsOrdered = 0, cluts = 0, clutSkips = 0, texflush = 0, pushedPages = 0, pulledPages = 0,
++                     pulls = 0, snapshots = 0, pageSnapshots = 0, engineSyncs = 0, cachePushes = 0, readVram = 0,
++                     writeVram = 0;
++        };
++        mutable Stats m_st{};
++    };
++
++    GSGpuBackend::~GSGpuBackend()
++    {
++        if (m_st.draws || m_st.uploads || m_st.clears)
++            std::cerr << "[er277] stats: draws " << m_st.draws << " (CPU kernel), uploads " << m_st.uploads << " ("
++                      << m_st.uploadsOrdered << " ordered), local-to-local " << m_st.copies << " (" << m_st.copiesOrdered
++                      << " ordered), local-to-host " << m_st.l2h << ", clears " << m_st.clears << " (" << m_st.clearsOrdered
++                      << " ordered), CLUT loads " << m_st.cluts << " (" << m_st.clutSkips << " skipped by CLD), TEXFLUSH "
++                      << m_st.texflush << ", pages pushed " << m_st.pushedPages << ", pages pulled " << m_st.pulledPages
++                      << " in " << m_st.pulls << " pulls, engine syncs " << m_st.engineSyncs << ", cache pushes "
++                      << m_st.cachePushes << ", snapshots " << m_st.snapshots << " full / " << m_st.pageSnapshots
++                      << " presenter, GPU submits " << m_vk.submits() << std::endl;
++    }
++
++    // ---- coherence ----------------------------------------------------------------------------------------------------
++
++    void GSGpuBackend::hostWroteAllPendingCheck()
++    {
++        if (!m_hostAllPending)
++            return;
++        m_hostAllPending = false; // the frontend wrote the whole mirror after LoadCaptureState
++        for (uint32_t p = 0; p < kPages; ++p)
++            m_page[p] = kHostNewer;
++        m_hostNewer = kPages;
++        m_gpuNewer = 0u;
++    }
++
++    void GSGpuBackend::pushHostPages()
++    {
++        hostWroteAllPendingCheck();
++        if (m_hostNewer == 0u || !m_host)
++            return;
++        uint32_t p = 0u;
++        while (p < kPages)
++        {
++            if (m_page[p] != kHostNewer)
++            {
++                ++p;
++                continue;
++            }
++            uint32_t e = p + 1u;
++            while (e < kPages && m_page[e] == kHostNewer)
++                ++e;
++            const VkDeviceSize n = static_cast<VkDeviceSize>(e - p) * kPageBytes;
++            const VkDeviceSize off = m_vk.stage(m_host + static_cast<size_t>(p) * kPageBytes, n);
++            m_vk.copy(m_vk.staging, off, m_vk.vram, static_cast<VkDeviceSize>(p) * kPageBytes, n);
++            for (uint32_t i = p; i < e; ++i)
++                m_page[i] = kBoth;
++            m_st.pushedPages += e - p;
++            p = e;
++        }
++        m_hostNewer = 0u;
++    }
++
++    void GSGpuBackend::pullGpuPages()
++    {
++        hostWroteAllPendingCheck();
++        if (m_gpuNewer == 0u || !m_host)
++            return;
++        for (uint32_t p = 0; p < kPages;)
++        {
++            if (m_page[p] != kGpuNewer)
++            {
++                ++p;
++                continue;
++            }
++            uint32_t e = p + 1u;
++            while (e < kPages && m_page[e] == kGpuNewer)
++                ++e;
++            m_vk.copy(m_vk.vram, static_cast<VkDeviceSize>(p) * kPageBytes, m_vk.readback,
++                      static_cast<VkDeviceSize>(p) * kPageBytes, static_cast<VkDeviceSize>(e - p) * kPageBytes);
++            p = e;
++        }
++        m_vk.submitAndWait();
++        for (uint32_t p = 0; p < kPages; ++p)
++            if (m_page[p] == kGpuNewer)
++            {
++                std::memcpy(m_host + static_cast<size_t>(p) * kPageBytes, m_vk.readback.map + static_cast<size_t>(p) * kPageBytes,
++                            kPageBytes);
++                m_page[p] = kBoth;
++                ++m_st.pulledPages;
++            }
++        m_gpuNewer = 0u;
++        ++m_st.pulls;
++    }
++
++    void GSGpuBackend::markGpu(const std::array<uint64_t, 8> &pages)
++    {
++        for (uint32_t p = 0; p < kPages; ++p)
++            if ((pages[p >> 6] >> (p & 63u)) & 1ull)
++            {
++                if (m_page[p] == kHostNewer) // cannot happen: every host-newer page was pushed before the command
++                    --m_hostNewer;
++                if (m_page[p] != kGpuNewer)
++                    ++m_gpuNewer;
++                m_page[p] = kGpuNewer;
++            }
++    }
++
++    void GSGpuBackend::markHost(const std::array<uint64_t, 8> &pages)
++    {
++        for (uint32_t p = 0; p < kPages; ++p)
++            if ((pages[p >> 6] >> (p & 63u)) & 1ull)
++            {
++                if (m_page[p] == kGpuNewer) // cannot happen: every GPU-newer page was pulled before the host wrote
++                    --m_gpuNewer;
++                if (m_page[p] != kHostNewer)
++                    ++m_hostNewer;
++                m_page[p] = kHostNewer;
++            }
++    }
++
++    std::vector<uint8_t> GSGpuBackend::engineBlob() const
++    {
++        std::vector<uint8_t> b;
++        m_engine->SaveCaptureState(b);
++        return b;
++    }
++
++    // The draw engine gets the current CLUT version and texture page cache before it draws.
++    void GSGpuBackend::ensureEngineState()
++    {
++        if (m_clutHostValid && m_cacheState != kGpuNewer)
++            return;
++        if (!m_clutHostValid)
++            m_vk.copy(m_vk.clut, static_cast<VkDeviceSize>(m_clutSlot) * kClutSlotWords * 4u, m_vk.readback, kRbClut,
++                      kClutSlotWords * 4u);
++        if (m_cacheState == kGpuNewer)
++            m_vk.copy(m_vk.cache, 0, m_vk.readback, kRbCache, VkHost::kCacheBytes);
++        m_vk.submitAndWait();
++        std::vector<uint8_t> blob = engineBlob();
++        if (!m_clutHostValid)
++        {
++            const uint32_t *w = reinterpret_cast<const uint32_t *>(m_vk.readback.map + kRbClut);
++            for (uint32_t i = 0; i < kClutSlotWords; ++i)
++            {
++                const uint16_t e = static_cast<uint16_t>(w[i]);
++                std::memcpy(blob.data() + kBlobClut + i * 2u, &e, 2u);
++            }
++        }
++        if (m_cacheState == kGpuNewer)
++        {
++            const uint8_t *rec = m_vk.readback.map + kRbCache;
++            std::memcpy(blob.data() + kBlobCache, rec + 4u, kPageBytes);
++            std::memcpy(blob.data() + kBlobCacheBase, rec, 4u);
++        }
++        std::memcpy(blob.data() + kBlobCbp, m_cbp.data(), 8u);
++        m_engine->LoadCaptureState(blob.data(), blob.size());
++        m_clutHostValid = true;
++        m_cacheState = kBoth;
++        ++m_st.engineSyncs;
++    }
++
++    // The GPU's page cache record gets the engine's (after draws) before a GPU command reads through it.
++    void GSGpuBackend::ensureGpuCache()
++    {
++        if (m_cacheState != kHostNewer)
++            return;
++        const std::vector<uint8_t> blob = engineBlob();
++        uint8_t rec[VkHost::kCacheBytes];
++        std::memcpy(rec, blob.data() + kBlobCacheBase, 4u);
++        std::memcpy(rec + 4u, blob.data() + kBlobCache, kPageBytes);
++        const VkDeviceSize off = m_vk.stage(rec, sizeof(rec));
++        m_vk.copy(m_vk.staging, off, m_vk.cache, 0, sizeof(rec));
++        m_cacheState = kBoth;
++        ++m_st.cachePushes;
++    }
++
++    // PS2X_GS_THREAD=check compares the frontend's local memory with the Software shadow after drains: keep it whole.
++    void GSGpuBackend::afterCall()
++    {
++        if (m_eager)
++            pullGpuPages();
++    }
++
++    // ---- start-up -----------------------------------------------------------------------------------------------------
++
++    bool GSGpuBackend::start(std::string &log, std::string &why)
++    {
++        std::string vlog;
++        const bool ok = m_vk.init(vlog, why);
++        log += vlog;
++        if (!ok)
++            return false;
++        // the eight page tables, two u16 entries per word, at the offsets gs_common.glsl reads them at
++        {
++            std::vector<uint32_t> words(static_cast<size_t>(VkHost::kTableWords), 0u);
++            HostAddr h;
++            const uint32_t ph[8] = {32u, 64u, 64u, 64u, 128u, 32u, 64u, 64u};
++            const uint32_t pw[8] = {64u, 64u, 64u, 128u, 128u, 64u, 64u, 64u};
++            uint32_t idx = 0u;
++            for (uint32_t t = 0; t < 8u; ++t)
++                for (uint32_t b = 0; b < 32u; ++b)
++                    for (uint32_t y = 0; y < ph[t]; ++y)
++                        for (uint32_t x = 0; x < pw[t]; ++x, ++idx)
++                            words[idx >> 1] |= (h.gsk_pageTable(t, b, y, x) & 0xFFFFu) << ((idx & 1u) * 16u);
++            if (idx != 1441792u)
++            {
++                why = "page table size";
++                return false;
++            }
++            const VkDeviceSize off = m_vk.stage(words.data(), words.size() * 4u);
++            m_vk.copy(m_vk.staging, off, m_vk.tables, 0, words.size() * 4u);
++            m_vk.submitAndWait();
++        }
++        m_engine = std::make_unique<GSCpuBackend>();
++        m_engine->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
++        m_engine->Er277SetDirtyPages(&m_engineDirty);
++        std::string tlog;
++        const bool pass = selfTest(tlog);
++        log += tlog;
++        if (!pass)
++        {
++            why = "the start-up self-test found a difference";
++            return false;
++        }
++        // a clean state after the self-test: zero CLUT versions and cache record, a fresh draw engine
++        m_vk.fill(m_vk.clut, 0, m_vk.clut.size, 0u);
++        m_vk.fill(m_vk.cache, 0, VkHost::kCacheBytes, 0u);
++        m_vk.fill(m_vk.cache, 0, 4u, 0xFFFFFFFFu);
++        m_vk.submitAndWait();
++        m_engine = std::make_unique<GSCpuBackend>();
++        m_engine->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
++        m_engine->Er277SetDirtyPages(&m_engineDirty);
++        m_clutSlot = 0u;
++        m_clutHostValid = true;
++        m_cacheState = kBoth;
++        const char *th = std::getenv("PS2X_GS_THREAD");
++        m_eager = th && std::strcmp(th, "check") == 0;
++        return true;
++    }
++
++    // ---- interface ----------------------------------------------------------------------------------------------------
++
++    void GSGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
++    {
++        if (vram && vramSize < GSMem::MEMORY_SIZE)
++            throw std::invalid_argument("GS Hardware backend requires at least 4 MiB of VRAM");
++        std::lock_guard<std::mutex> lock(m_mutex);
++        m_vk.submitAndWait();
++        finishL2h();
++        m_host = vram;
++        m_hostSize = vramSize;
++        m_engine->Initialize(vram, vramSize);
++        // the caller's local memory is the truth now
++        m_hostAllPending = false;
++        for (uint32_t p = 0; p < kPages; ++p)
++            m_page[p] = kHostNewer;
++        m_hostNewer = vram ? kPages : 0u;
++        m_gpuNewer = 0u;
++        if (!vram)
++            m_page.fill(kBoth);
++        resetUnlocked();
++    }
++
++    void GSGpuBackend::Reset()
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        resetUnlocked();
++        afterCall();
++    }
++
++    // GSCpuBackend::ResetUnlocked: CLUT and CBPs zero, the page cache invalidated (its bytes kept), transfers reset.
++    void GSGpuBackend::resetUnlocked()
++    {
++        finishL2h();
++        // the engine resets its own CLUT and cache; the GPU gets a zero CLUT version and an invalid cache base
++        if (m_cacheState == kGpuNewer)
++            ensureEngineState(); // keep the GPU record's bytes: the engine takes them first
++        m_engine->Reset();
++        m_clutSlot = (m_clutSlot + 1u) % VkHost::kClutSlots;
++        m_vk.fill(m_vk.clut, static_cast<VkDeviceSize>(m_clutSlot) * kClutSlotWords * 4u, kClutSlotWords * 4u, 0u);
++        m_vk.fill(m_vk.cache, 0, 4u, 0xFFFFFFFFu);
++        m_clutHostValid = true;
++        m_cacheState = kHostNewer; // the engine's record (bytes kept, base invalid) is the one to push before use
++        m_cbp.fill(0u);
++        m_transfer = {};
++        m_transfer.direction = 3u;
++        m_transferState = {};
++        m_transferState.direction = 3u;
++        m_l2h.clear();
++        m_l2hReadPos = 0u;
++        m_l2hValue = 0u;
++        m_l2hBytes = 0u;
++    }
++
++    void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (!m_host || batch.vertexCount == 0u)
++            return;
++        pullGpuPages();
++        ensureEngineState();
++        m_engineDirty.fill(0ull);
++        m_engine->Submit(batch);
++        markHost(m_engineDirty);
++        if (batch.state.prim.tme)
++            m_cacheState = kHostNewer;
++        ++m_st.draws;
++    }
++
++    void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        HostAddr h;
++        if (!m_host || (!h.gsk_is4bit(tex0.psm) && !h.gsk_is8bit(tex0.psm)))
++            return;
++        uint32_t cbp0 = m_cbp[0], cbp1 = m_cbp[1];
++        const bool load = h.gsk_clutDecide(tex0.psm, tex0.cld, tex0.cbp, cbp0, cbp1);
++        m_cbp[0] = cbp0;
++        m_cbp[1] = cbp1;
++        if (!load)
++        {
++            ++m_st.clutSkips;
++            return;
++        }
++        const bool sixteen = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S;
++        const bool thirtyTwo = tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
++        if (!sixteen && !thirtyTwo)
++            return; // LoadClutUnlocked returns before reading anything
++        pushHostPages();
++        ensureGpuCache();
++        const uint32_t dst = (m_clutSlot + 1u) % VkHost::kClutSlots;
++        const uint32_t pc[10] = {tex0.psm, tex0.cpsm, tex0.csm, tex0.csa, tex0.cbp, texclut.cbw, texclut.cou,
++                                 texclut.cov, m_clutSlot, dst};
++        m_vk.dispatch(kPipeClut, pc, sizeof(pc), 1u);
++        m_clutSlot = dst;
++        m_clutHostValid = false;
++        m_cacheState = kGpuNewer;
++        ++m_st.cluts;
++        afterCall();
++    }
++
++    void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        m_transfer = command;
++        m_transferState.x = command.trxpos.dsax;
++        m_transferState.y = command.trxpos.dsay;
++        m_transferState.totalPixels = static_cast<uint32_t>(command.trxreg.rrw) * static_cast<uint32_t>(command.trxreg.rrh);
++        m_transferState.copiedPixels = 0u;
++        m_transferState.direction = command.direction;
++        m_transferState.localToHostPendingBytes = 0u;
++        if (command.direction == 2u)
++            localToLocal();
++        else if (command.direction == 1u)
++            localToHost();
++        afterCall();
++    }
++
++    void GSGpuBackend::uploadRun(uint32_t psm, uint32_t first, uint32_t count, uint32_t stx, uint32_t sty,
++                                 uint32_t bytesPer, const uint8_t *data, uint32_t dataBytes, bool ordered)
++    {
++        const VkDeviceSize off = m_vk.stage(data, dataBytes);
++        const uint32_t stride = 64u * VkHost::groupsFor(count);
++        const uint32_t pc[15] = {psm,
++                                 m_transfer.bitbltbuf.dbp,
++                                 std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u),
++                                 m_transfer.trxreg.rrw,
++                                 m_transfer.trxpos.dsax,
++                                 m_transfer.trxpos.dsay,
++                                 first,
++                                 count,
++                                 stx,
++                                 sty,
++                                 bytesPer,
++                                 static_cast<uint32_t>(off),
++                                 m_transferState.totalPixels,
++                                 ordered ? 1u : 0u,
++                                 stride};
++        m_vk.dispatch(kPipeUpload, pc, sizeof(pc), ordered ? 1u : VkHost::groupsFor(count));
++    }
++
++    // GSCpuBackend::UploadImage (ER-253's loops and the original one write the same pixels and leave the same state)
++    void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (!data || sizeBytes == 0u || !m_host || m_transferState.direction != 0u)
++            return;
++        if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
++            return;
++        const uint32_t dpsm = m_transfer.bitbltbuf.dpsm;
++        uint32_t bytesPer = 0u;
++        switch (dpsm)
++        {
++        case GS_PSM_CT32: case GS_PSM_Z32: bytesPer = 4u; break;
++        case GS_PSM_CT24: case GS_PSM_Z24: bytesPer = 3u; break;
++        case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_Z16: case GS_PSM_Z16S: bytesPer = 2u; break;
++        case GS_PSM_T8: case GS_PSM_T8H: bytesPer = 1u; break;
++        case GS_PSM_T4: case GS_PSM_T4HL: case GS_PSM_T4HH: bytesPer = 0u; break;
++        default: return; // no write, no state change
++        }
++        const uint32_t rrw = m_transfer.trxreg.rrw;
++        const uint32_t dsax = m_transfer.trxpos.dsax;
++        const uint32_t dsay = m_transfer.trxpos.dsay;
++        const uint32_t total = m_transferState.totalPixels;
++        const uint32_t copied = m_transferState.copiedPixels;
++        if (copied >= total)
++            return;
++        const uint32_t remaining = total - copied;
++        uint32_t pixels = 0u, bytes = 0u, lastPixel = 0u;
++        if (bytesPer != 0u)
++        {
++            pixels = std::min<uint32_t>(sizeBytes / bytesPer, remaining);
++            bytes = pixels * bytesPer;
++            if (pixels == 0u)
++                return; // fewer bytes than one pixel: nothing written
++            lastPixel = copied + pixels - 1u;
++        }
++        else
++        {
++            bytes = std::min<uint32_t>(sizeBytes, (remaining + 1u) / 2u);
++            pixels = std::min<uint32_t>(remaining, bytes * 2u);
++            lastPixel = copied + pixels - 1u;
++        }
++        // the rectangle the call writes (and the transfer state's own x / y for a wide format's first pixel)
++        const uint32_t r0 = copied / rrw, r1 = lastPixel / rrw;
++        uint32_t x0 = dsax + ((r0 == r1) ? copied % rrw : 0u);
++        uint32_t x1 = dsax + ((r0 == r1) ? lastPixel % rrw : rrw - 1u);
++        uint32_t y0 = dsay + r0, y1 = dsay + r1;
++        const uint32_t stx = m_transferState.x, sty = m_transferState.y;
++        if (bytesPer != 0u)
++        {
++            x0 = std::min(x0, stx);
++            x1 = std::max(x1, stx);
++            y0 = std::min(y0, sty);
++            y1 = std::max(y1, sty);
++        }
++        const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
++        const RectInfo ri = rectInfo(dpsm, m_transfer.bitbltbuf.dbp, dbw, x0, x1, y0, y1);
++        const bool ordered = !ri.disjoint;
++
++        pushHostPages();
++        if (bytesPer != 0u)
++        {
++            const uint32_t chunk = static_cast<uint32_t>(kUploadChunk / bytesPer);
++            for (uint32_t done = 0u; done < pixels; done += chunk)
++            {
++                const uint32_t n = std::min(chunk, pixels - done);
++                const uint32_t p = copied + done;
++                const uint32_t cx = done == 0u ? stx : dsax + p % rrw;
++                const uint32_t cy = done == 0u ? sty : dsay + p / rrw;
++                uploadRun(dpsm, p, n, cx, cy, bytesPer, data + static_cast<size_t>(done) * bytesPer, n * bytesPer, ordered);
++            }
++        }
++        else
++        {
++            const uint32_t chunk = static_cast<uint32_t>(kUploadChunk);
++            for (uint32_t done = 0u; done < bytes; done += chunk)
++            {
++                const uint32_t n = std::min(chunk, bytes - done);
++                uploadRun(dpsm, copied + 2u * done, n, 0u, 0u, 0u, data + done, n, ordered);
++            }
++        }
++        markGpu(ri.pages);
++        ++m_st.uploads;
++        m_st.uploadsOrdered += ordered ? 1u : 0u;
++
++        // the transfer state as the reference leaves it
++        const uint32_t now = copied + pixels;
++        auto at = [&](uint32_t p, uint32_t &x, uint32_t &y) {
++            x = dsax + p % rrw;
++            y = dsay + p / rrw;
++        };
++        if (now >= total)
++        {
++            m_transferState.direction = 3u;
++            m_transferState.totalPixels = 0u;
++            // x / y stay where the last advance left them
++            if (bytesPer != 0u)
++            {
++                if (pixels > 1u)
++                    at(lastPixel, m_transferState.x, m_transferState.y);
++            }
++            else if (bytes > 1u)
++                at(copied + 2u * (bytes - 1u), m_transferState.x, m_transferState.y);
++        }
++        else
++            at(now, m_transferState.x, m_transferState.y);
++        m_transferState.copiedPixels = now;
++        afterCall();
++    }
++
++    // GSCpuBackend::PerformLocalToLocalTransfer
++    void GSGpuBackend::localToLocal()
++    {
++        if (!m_host)
++            return;
++        const uint32_t rrw = m_transfer.trxreg.rrw, rrh = m_transfer.trxreg.rrh;
++        const uint32_t total = rrw * rrh;
++        if (total == 0u)
++        {
++            m_transferState.direction = 3u;
++            return;
++        }
++        const GSBitBltBuf &bb = m_transfer.bitbltbuf;
++        const GSTrxPos &tp = m_transfer.trxpos;
++        const uint32_t spsm = bb.spsm & 0x3Fu, dpsm = bb.dpsm & 0x3Fu;
++        const uint32_t sbw = std::max<uint32_t>(bb.sbw, 1u), dbw = std::max<uint32_t>(bb.dbw, 1u);
++        // two-phase only if no pixel reads bytes written earlier in the copy and no two pixels write the same bytes
++        // (a walk in the reference's order, for copies up to 1 M pixels; larger ones copy in order)
++        bool twoPhase = total <= (1u << 20) && total <= VkHost::kScratchBytes / 4u;
++        HostAddr h;
++        if (twoPhase)
++        {
++            static thread_local std::vector<uint32_t> stamp;
++            static thread_local uint32_t epoch = 0u;
++            if (stamp.empty())
++                stamp.assign(GSMem::MEMORY_SIZE, 0u);
++            if (++epoch == 0u)
++            {
++                std::fill(stamp.begin(), stamp.end(), 0u);
++                epoch = 1u;
++            }
++            const bool sValid = h.gsk_psmValid(spsm), dValid = h.gsk_psmValid(dpsm);
++            const uint32_t sn = sValid ? h.gsk_packedBytes(spsm) : 0u, dn = dValid ? h.gsk_packedBytes(dpsm) : 0u;
++            for (uint32_t i = 0; i < total && twoPhase; ++i)
++            {
++                uint32_t x = i % rrw, y = i / rrw;
++                if ((tp.dir & 2u) != 0u)
++                    x = rrw - x - 1u;
++                if ((tp.dir & 1u) != 0u)
++                    y = rrh - y - 1u;
++                if (sValid)
++                {
++                    const uint32_t a = h.gsk_maskAddr(spsm, h.gsk_bits(spsm, bb.sbp, sbw, x + tp.ssax, y + tp.ssay));
++                    for (uint32_t k = 0; k < sn; ++k)
++                        if (stamp[a + k] == epoch)
++                            twoPhase = false;
++                }
++                if (dValid)
++                {
++                    const uint32_t a = h.gsk_maskAddr(dpsm, h.gsk_bits(dpsm, bb.dbp, dbw, x + tp.dsax, y + tp.dsay));
++                    for (uint32_t k = 0; k < dn; ++k)
++                    {
++                        if (stamp[a + k] == epoch)
++                            twoPhase = false;
++                        stamp[a + k] = epoch;
++                    }
++                }
++            }
++        }
++        pushHostPages();
++        uint32_t pc[15] = {0u, spsm, bb.sbp, sbw, tp.ssax, tp.ssay, dpsm, bb.dbp, dbw, tp.dsax, tp.dsay, rrw, rrh, tp.dir, 0u};
++        if (twoPhase)
++        {
++            pc[14] = 64u * VkHost::groupsFor(total);
++            m_vk.dispatch(kPipeCopy, pc, sizeof(pc), VkHost::groupsFor(total));
++            pc[0] = 1u;
++            m_vk.dispatch(kPipeCopy, pc, sizeof(pc), VkHost::groupsFor(total));
++        }
++        else
++        {
++            pc[0] = 2u;
++            pc[14] = 1u;
++            m_vk.dispatch(kPipeCopy, pc, sizeof(pc), 1u);
++        }
++        const uint32_t ox = (tp.dsax), oy = (tp.dsay);
++        const RectInfo ri = rectInfo(dpsm, bb.dbp, dbw, ox, ox + rrw - 1u, oy, oy + rrh - 1u);
++        markGpu(ri.pages);
++        ++m_st.copies;
++        m_st.copiesOrdered += twoPhase ? 0u : 1u;
++        m_transferState.copiedPixels = total;
++        m_transferState.direction = 3u;
++    }
++
++    // GSCpuBackend::PerformLocalToHostTransfer: packed on the GPU now, handed out by ConsumeLocalToHostBytes later
++    void GSGpuBackend::localToHost()
++    {
++        finishL2h();
++        m_l2h.clear();
++        m_l2hReadPos = 0u;
++        m_l2hBytes = 0u;
++        if (!m_host)
++            return;
++        const uint32_t rrw = m_transfer.trxreg.rrw, rrh = m_transfer.trxreg.rrh;
++        const uint32_t total = rrw * rrh;
++        const uint32_t spsm = m_transfer.bitbltbuf.spsm;
++        const uint32_t bpp = bitsPerPixel(spsm);
++        uint64_t nbytes = 0u;
++        if (bpp == 4u)
++            nbytes = (static_cast<uint64_t>(total) + 1u) / 2u;
++        else if (bpp == 8u || bpp == 16u || bpp == 24u || bpp == 32u)
++            nbytes = static_cast<uint64_t>(total) * (bpp / 8u);
++        if (nbytes > kRbL2hMax)
++        {
++            std::cerr << "[er277] local-to-host transfer of " << nbytes << " bytes is larger than the readback area" << std::endl;
++            nbytes = 0u;
++        }
++        if (nbytes != 0u)
++        {
++            pushHostPages();
++            m_vk.fill(m_vk.readback, kRbL2h, (nbytes + 3u) & ~uint64_t(3u), 0u);
++            const uint32_t pc[11] = {spsm & 0x3Fu,
++                                     m_transfer.bitbltbuf.sbp,
++                                     std::max<uint32_t>(m_transfer.bitbltbuf.sbw, 1u),
++                                     m_transfer.trxpos.ssax,
++                                     m_transfer.trxpos.ssay,
++                                     rrw,
++                                     total,
++                                     bpp,
++                                     static_cast<uint32_t>(nbytes),
++                                     static_cast<uint32_t>(kRbL2h / 4u),
++                                     64u * VkHost::groupsFor(nbytes)};
++            m_vk.dispatch(kPipeReadback, pc, sizeof(pc), VkHost::groupsFor(nbytes));
++            m_l2hValue = m_vk.submit();
++            m_l2hBytes = static_cast<size_t>(nbytes);
++        }
++        ++m_st.l2h;
++        m_transferState.copiedPixels = total;
++        m_transferState.localToHostPendingBytes = static_cast<size_t>(nbytes);
++    }
++
++    // The packed bytes into m_l2h once the GPU has written them.
++    void GSGpuBackend::finishL2h() const
++    {
++        if (m_l2hValue == 0u)
++            return;
++        auto *self = const_cast<GSGpuBackend *>(this);
++        self->m_vk.wait(m_l2hValue);
++        m_l2h.assign(m_vk.readback.map + kRbL2h, m_vk.readback.map + kRbL2h + m_l2hBytes);
++        m_l2hValue = 0u;
++    }
++
++    uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        finishL2h();
++        if (!dst || maxBytes == 0u || m_l2hReadPos >= m_l2h.size())
++            return 0u;
++        const size_t count = std::min<size_t>(maxBytes, m_l2h.size() - m_l2hReadPos);
++        std::memcpy(dst, m_l2h.data() + m_l2hReadPos, count);
++        m_l2hReadPos += count;
++        m_transferState.localToHostPendingBytes = m_l2h.size() - m_l2hReadPos;
++        return static_cast<uint32_t>(count);
++    }
++
++    void GSGpuBackend::Flush()
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        m_vk.submit(); // the GPU starts on what is recorded; readbacks wait on their own timeline values
++    }
++
++    void GSGpuBackend::TextureFlush()
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        // TexturePageCache::Invalidate on whichever side holds the record (the bytes stay)
++        if (m_cacheState != kGpuNewer)
++            m_engine->TextureFlush();
++        if (m_cacheState != kHostNewer)
++            m_vk.fill(m_vk.cache, 0, 4u, 0xFFFFFFFFu);
++        ++m_st.texflush;
++        afterCall();
++    }
++
++    void GSGpuBackend::Sync(GSSyncReason)
++    {
++    }
++
++    bool GSGpuBackend::PredictClearFramebuffer(const GSContext &context) const
++    {
++        if (context.frame.fbw == 0u)
++            return false;
++        return m_host != nullptr && (context.frame.psm == GS_PSM_CT32 || context.frame.psm == GS_PSM_CT24 ||
++                                     context.frame.psm == GS_PSM_CT16 || context.frame.psm == GS_PSM_CT16S);
++    }
++
++    bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (!PredictClearFramebuffer(context))
++            return false;
++        const uint32_t x0 = context.scissor.x0;
++        const uint32_t x1 = std::max<uint32_t>(x0, context.scissor.x1);
++        const uint32_t y0 = context.scissor.y0;
++        const uint32_t y1 = std::max<uint32_t>(y0, context.scissor.y1);
++        const uint8_t r = static_cast<uint8_t>(rgba), g = static_cast<uint8_t>(rgba >> 8u), b = static_cast<uint8_t>(rgba >> 16u);
++        uint8_t a = static_cast<uint8_t>(rgba >> 24u);
++        if ((context.fba & 1ull) != 0ull && context.frame.psm != GS_PSM_CT24)
++            a |= 0x80u;
++        const uint32_t psm = context.frame.psm;
++        const uint32_t fbp = GSInternal::framePageBaseToBlock(context.frame.fbp);
++        const uint32_t fbw = std::max<uint32_t>(context.frame.fbw, 1u);
++        const bool sixteen = psm == GS_PSM_CT16 || psm == GS_PSM_CT16S;
++        uint32_t source, mask;
++        if (!sixteen)
++        {
++            source = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8u) | (static_cast<uint32_t>(b) << 16u) |
++                     (static_cast<uint32_t>(a) << 24u);
++            mask = context.frame.fbmsk;
++        }
++        else
++        {
++            // encodeFramePixelPSMCT16 (gs_cpu_backend.cpp)
++            source = ((r >> 3) & 0x1Fu) | (((g >> 3) & 0x1Fu) << 5) | (((b >> 3) & 0x1Fu) << 10) | ((a >= 0x40u) ? 0x8000u : 0u);
++            mask = context.frame.fbmsk & 0xFFFFu;
++        }
++        const uint32_t w = x1 - x0 + 1u, hgt = y1 - y0 + 1u;
++        const RectInfo ri = rectInfo(psm, fbp, fbw, x0, x1, y0, y1);
++        const bool ordered = !ri.disjoint;
++        pushHostPages();
++        const uint64_t n = static_cast<uint64_t>(w) * hgt;
++        const uint32_t pc[12] = {psm, fbp, fbw, x0, y0, w, hgt, source, mask, sixteen ? 1u : 0u, ordered ? 1u : 0u,
++                                 64u * VkHost::groupsFor(n)};
++        m_vk.dispatch(kPipeClear, pc, sizeof(pc), ordered ? 1u : VkHost::groupsFor(n));
++        markGpu(ri.pages);
++        ++m_st.clears;
++        m_st.clearsOrdered += ordered ? 1u : 0u;
++        afterCall();
++        return true;
++    }
++
++    uint32_t GSGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (!m_host)
++            return 0u;
++        auto *self = const_cast<GSGpuBackend *>(this);
++        self->pullGpuPages(); // the GPU's bytes into the mirror, then the reference's own read of them
++        ++m_st.readVram;
++        return m_engine->ReadVram(psm, base, bw, x, y);
++    }
++
++    void GSGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (!m_host)
++            return;
++        pullGpuPages();
++        m_engine->WriteVram(psm, base, bw, x, y, value);
++        HostAddr h;
++        const uint32_t p6 = psm & 0x3Fu;
++        if (h.gsk_psmValid(p6))
++        {
++            std::array<uint64_t, 8> pages{};
++            const uint32_t pg = h.gsk_maskAddr(p6, h.gsk_bits(p6, base, bw, x, y)) >> 13;
++            pages[pg >> 6] |= 1ull << (pg & 63u);
++            markHost(pages);
++        }
++        ++m_st.writeVram;
++        afterCall();
++    }
++
++    // The whole of local memory from the GPU buffer (host-newer pages uploaded first).
++    void GSGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (!m_host || m_hostSize == 0u)
++        {
++            out.clear();
++            return;
++        }
++        auto *self = const_cast<GSGpuBackend *>(this);
++        self->pushHostPages();
++        self->m_vk.copy(m_vk.vram, 0, m_vk.readback, 0, VkHost::kVramBytes);
++        self->m_vk.submitAndWait();
++        out.resize(m_hostSize);
++        std::memcpy(out.data(), m_vk.readback.map, std::min<size_t>(m_hostSize, VkHost::kVramBytes));
++        // the mirror is whole now too
++        for (uint32_t p = 0; p < kPages; ++p)
++            if (m_page[p] == kGpuNewer)
++            {
++                std::memcpy(m_host + static_cast<size_t>(p) * kPageBytes, m_vk.readback.map + static_cast<size_t>(p) * kPageBytes,
++                            kPageBytes);
++                self->m_page[p] = kBoth;
++            }
++        self->m_gpuNewer = 0u;
++        ++m_st.snapshots;
++    }
++
++    // Er145SnapshotPages: the marked pages, copied out of the GPU buffer at this point of the stream.
++    void GSGpuBackend::SnapshotPresentPages(std::vector<uint8_t> &out, const GSPresentPageMask &mask, bool poison) const
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (!m_host || m_hostSize == 0u)
++        {
++            out.clear();
++            return;
++        }
++        auto *self = const_cast<GSGpuBackend *>(this);
++        self->pushHostPages();
++        out.resize(m_hostSize);
++        if (poison)
++            std::memset(out.data(), 0xA5, out.size());
++        for (uint32_t p = 0u; p < kPages;)
++        {
++            if (!((mask[p >> 6u] >> (p & 63u)) & 1ull))
++            {
++                ++p;
++                continue;
++            }
++            uint32_t e = p + 1u;
++            while (e < kPages && ((mask[e >> 6u] >> (e & 63u)) & 1ull))
++                ++e;
++            self->m_vk.copy(m_vk.vram, static_cast<VkDeviceSize>(p) * kPageBytes, m_vk.readback,
++                            static_cast<VkDeviceSize>(p) * kPageBytes, static_cast<VkDeviceSize>(e - p) * kPageBytes);
++            p = e;
++        }
++        self->m_vk.submitAndWait();
++        for (uint32_t p = 0u; p < kPages; ++p)
++            if ((mask[p >> 6u] >> (p & 63u)) & 1ull)
++                std::memcpy(out.data() + static_cast<size_t>(p) * kPageBytes, m_vk.readback.map + static_cast<size_t>(p) * kPageBytes,
++                            kPageBytes);
++        ++m_st.pageSnapshots;
++    }
++
++    PresentationFrame GSGpuBackend::PresentFromPageSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request,
++                                                            std::vector<uint8_t> &recycle)
++    {
++        return m_presenter.Er145PresentFromSnapshot(snapshot, request, recycle); // the same conversion as Software
++    }
++
++    PresentationFrame GSGpuBackend::PresentFromSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request)
++    {
++        return m_presenter.PresentFromSnapshot(snapshot, request);
++    }
++
++    PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
++    {
++        thread_local std::vector<uint8_t> snapshot;
++        SnapshotVram(snapshot);
++        return PresentFromSnapshot(snapshot, request);
++    }
++
++    GSTransferSnapshot GSGpuBackend::GetTransferSnapshot() const
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        GSTransferSnapshot result = m_transferState;
++        const size_t size = m_l2hValue != 0u ? m_l2hBytes : m_l2h.size();
++        result.localToHostPendingBytes = m_l2hReadPos < size ? size - m_l2hReadPos : 0u;
++        return result;
++    }
++
++    // The "CPU1" blob, field for field as GSCpuBackend::SaveCaptureState writes it.
++    bool GSGpuBackend::SaveCaptureState(std::vector<uint8_t> &out) const
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        auto *self = const_cast<GSGpuBackend *>(this);
++        finishL2h();
++        self->ensureEngineState(); // the engine holds the current CLUT and page cache record now
++        const std::vector<uint8_t> e = engineBlob();
++        out.clear();
++        put(out, kCpuStateTag);
++        out.insert(out.end(), e.begin() + kBlobClut, e.begin() + kBlobCbp); // CLUT
++        put(out, m_cbp);
++        out.insert(out.end(), e.begin() + kBlobCache, e.begin() + kBlobTransfer); // page bytes and base
++        put(out, m_transfer);
++        put(out, m_transferState);
++        put(out, static_cast<uint64_t>(m_l2h.size()));
++        out.insert(out.end(), m_l2h.begin(), m_l2h.end());
++        put(out, static_cast<uint64_t>(m_l2hReadPos));
++        return true;
++    }
++
++    bool GSGpuBackend::LoadCaptureState(const uint8_t *data, size_t size)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        const uint8_t *p = data;
++        const uint8_t *end = data + size;
++        uint32_t tag = 0u;
++        if (!get(p, end, tag) || tag != kCpuStateTag)
++            return false;
++        std::array<uint16_t, 512> clut{};
++        std::array<uint32_t, 2> cbp{};
++        if (!get(p, end, clut) || !get(p, end, cbp))
++            return false;
++        if (static_cast<size_t>(end - p) < kPageBytes)
++            return false;
++        const uint8_t *pageBytes = p;
++        p += kPageBytes;
++        uint32_t pageBase = 0u;
++        if (!get(p, end, pageBase))
++            return false;
++        GSTransferCommand transfer{};
++        GSTransferSnapshot state{};
++        uint64_t l2hSize = 0u;
++        if (!get(p, end, transfer) || !get(p, end, state) || !get(p, end, l2hSize))
++            return false;
++        if (static_cast<uint64_t>(end - p) < l2hSize)
++            return false;
++        finishL2h();
++        // the engine takes the CLUT and the cache (GSCpuBackend::LoadCaptureState), the GPU the same
++        m_engine->LoadCaptureState(data, size);
++        writeClutSlot(clut.data());
++        uint8_t rec[VkHost::kCacheBytes];
++        std::memcpy(rec, &pageBase, 4u);
++        std::memcpy(rec + 4u, pageBytes, kPageBytes);
++        const VkDeviceSize off = m_vk.stage(rec, sizeof(rec));
++        m_vk.copy(m_vk.staging, off, m_vk.cache, 0, sizeof(rec));
++        m_clutHostValid = true;
++        m_cacheState = kBoth;
++        m_cbp = cbp;
++        m_transfer = transfer;
++        m_transferState = state;
++        m_l2h.assign(p, p + l2hSize);
++        p += l2hSize;
++        uint64_t readPos = 0u;
++        if (!get(p, end, readPos))
++            return false;
++        m_l2hReadPos = static_cast<size_t>(readPos);
++        m_hostAllPending = true; // GS::er142LoadState copies local memory into the mirror right after this call
++        return p == end;
++    }
++
++    void GSGpuBackend::writeClutSlot(const uint16_t *entries)
++    {
++        uint32_t words[kClutSlotWords];
++        for (uint32_t i = 0; i < kClutSlotWords; ++i)
++            words[i] = entries[i];
++        m_clutSlot = (m_clutSlot + 1u) % VkHost::kClutSlots;
++        const VkDeviceSize off = m_vk.stage(words, sizeof(words));
++        m_vk.copy(m_vk.staging, off, m_vk.clut, static_cast<VkDeviceSize>(m_clutSlot) * kClutSlotWords * 4u, sizeof(words));
++    }
++
++    // ---- the start-up self-test (design 6.1 step 8) -------------------------------------------------------------------
++    // (a) soft float on this GPU against the same header on the CPU; (b) the shared kernel's ordered draw on this GPU
++    // against the same kernel on the CPU, on the same random local memory, CLUT and page cache; (c) every non-draw
++    // command of this backend against Software (GSCpuBackend) on the same random local memory, through the backend
++    // interface. Any difference: the Hardware renderer refuses to start. Fixed seeds: the same test every start.
++    bool GSGpuBackend::selfTest(std::string &log)
++    {
++        std::ostringstream L;
++        bool pass = true;
++
++        // (a) soft float
++        {
++            static const uint32_t modes[] = {0x1F80u, 0x3F80u, 0x5F80u, 0x7F80u, 0x9F80u, 0x1FC0u, 0x7FB2u, 0xFFC0u};
++            static const uint32_t edge[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x807FFFFFu, 0x00800000u, 0x3F800000u,
++                                            0xBF800000u, 0x3F000000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u, 0xFF800000u,
++                                            0x7FC00000u, 0x7F800001u, 0xFFC00001u, 0x4B000000u, 0x4AFFFFFFu, 0x3EFFFFFFu,
++                                            0x4F000000u, 0xCF000000u, 0x34000000u, 0x3A83126Fu, 0xB8D1B717u, 0x322BCC77u};
++            constexpr uint32_t kCases = 16384u;
++            std::vector<uint32_t> in(static_cast<size_t>(kCases) * 8u, 0u);
++            uint32_t s = 0x2770001u;
++            auto f32 = [&](uint32_t k) -> uint32_t {
++                const uint32_t r = xorshift(s);
++                if ((k & 3u) == 0u)
++                    return edge[r % (sizeof(edge) / 4u)];
++                if ((k & 3u) == 1u)
++                    return (r & 0x807FFFFFu) | ((120u + (xorshift(s) % 16u)) << 23); // close exponents
++                return r;
++            };
++            for (uint32_t i = 0; i < kCases; ++i)
++            {
++                uint32_t *c = &in[static_cast<size_t>(i) * 8u];
++                c[0] = i % 19u;
++                c[1] = modes[(i / 19u) % 8u];
++                c[2] = f32(i);
++                c[3] = (c[0] >= 13u) ? xorshift(s) : 0u;
++                c[4] = f32(i + 1u);
++                c[5] = (c[0] >= 13u) ? xorshift(s) : 0u;
++                if (c[0] == 12u)
++                    c[3] = 0u;
++            }
++            const VkDeviceSize off = m_vk.stage(in.data(), in.size() * 4u);
++            const uint32_t pc[3] = {kCases, static_cast<uint32_t>(off / 4u), static_cast<uint32_t>(kRbL2h / 4u)};
++            m_vk.dispatch(kPipeSftest, pc, sizeof(pc), VkHost::groupsFor(kCases));
++            m_vk.submitAndWait();
++            const uint32_t *out = reinterpret_cast<const uint32_t *>(m_vk.readback.map + kRbL2h);
++            uint32_t diffs = 0u;
++            for (uint32_t i = 0; i < kCases; ++i)
++            {
++                const uint32_t *c = &in[static_cast<size_t>(i) * 8u];
++                const uint32_t op = c[0], mx = c[1], a = c[2], b = c[4];
++                const uint64_t A = c[2] | (static_cast<uint64_t>(c[3]) << 32), B = c[4] | (static_cast<uint64_t>(c[5]) << 32);
++                uint64_t r = 0u;
++                switch (op)
++                {
++                case 0: r = sf32_add(a, b, mx); break;
++                case 1: r = sf32_sub(a, b, mx); break;
++                case 2: r = sf32_mul(a, b, mx); break;
++                case 3: r = sf32_div(a, b, mx); break;
++                case 4: r = sf32_gt(a, b, mx) ? 1u : 0u; break;
++                case 5: r = sf32_ge(a, b, mx) ? 1u : 0u; break;
++                case 6: r = sf32_minss(a, b, mx); break;
++                case 7: r = sf32_maxss(a, b, mx); break;
++                case 8: r = static_cast<uint32_t>(sf32_toI32(a, mx)); break;
++                case 9: r = sf32_fromI32(static_cast<int32_t>(a), mx); break;
++                case 10: r = sf32_floor(a, mx); break;
++                case 11: r = sf32_ceil(a, mx); break;
++                case 12: r = sf32_toF64(a, mx); break;
++                case 13: r = sf64_add(A, B, mx); break;
++                case 14: r = sf64_sub(A, B, mx); break;
++                case 15: r = sf64_mul(A, B, mx); break;
++                case 16: r = sf64_eq(A, B, mx) ? 1u : 0u; break;
++                case 17: r = sf64_toI64(A, mx); break;
++                case 18: r = sf32_fabs(a); break;
++                default: break;
++                }
++                const uint64_t g = out[2u * i] | (static_cast<uint64_t>(out[2u * i + 1u]) << 32);
++                if (g != r && diffs++ < 4u)
++                    L << "[er277] self-test: soft float case " << i << " op " << op << " mx 0x" << std::hex << mx << " a 0x" << A
++                      << " b 0x" << B << ": GPU 0x" << g << ", CPU 0x" << r << std::dec << "\n";
++            }
++            L << "[er277] self-test: soft float " << kCases << " cases, " << diffs << " differences\n";
++            pass = pass && diffs == 0u;
++        }
++
++        // (b) the ordered draw: random local memory, CLUT and cache; 96 small random primitives
++        {
++            std::vector<uint8_t> mem(GSMem::MEMORY_SIZE);
++            uint32_t s = 0x2770002u;
++            for (size_t i = 0; i < mem.size(); i += 4)
++            {
++                const uint32_t r = xorshift(s);
++                std::memcpy(mem.data() + i, &r, 4);
++            }
++            std::vector<uint32_t> clut(512), rec(2049, 0u);
++            for (auto &c : clut)
++                c = xorshift(s) & 0xFFFFu;
++            rec[0] = 0xFFFFFFFFu;
++            constexpr uint32_t kPrims = 96u;
++            std::vector<uint32_t> prims(static_cast<size_t>(kPrims) * 96u, 0u);
++            static const uint32_t fpsms[] = {GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_CT16S};
++            static const uint32_t zpsms[] = {GS_PSM_Z32, GS_PSM_Z24, GS_PSM_Z16, GS_PSM_Z16S};
++            static const uint32_t tpsms[] = {GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_T8, GS_PSM_T4, GS_PSM_T8H, GS_PSM_T4HL, GS_PSM_T4HH};
++            static const uint32_t mxs[] = {0x1FA0u, 0x7FB2u, 0x1F80u, 0x7F80u, 0x3F80u, 0x5F80u, 0x9F80u, 0x1FC0u};
++            static const uint32_t types[] = {GS_PRIM_TRIANGLE, GS_PRIM_TRISTRIP, GS_PRIM_SPRITE, GS_PRIM_SPRITE, GS_PRIM_LINE, GS_PRIM_POINT};
++            auto fbits = [](float f) {
++                uint32_t u;
++                std::memcpy(&u, &f, 4);
++                return u;
++            };
++            for (uint32_t p = 0; p < kPrims; ++p)
++            {
++                HostAddr::GskState S{};
++                const uint32_t r = xorshift(s);
++                S.mx = mxs[r % 8u];
++                S.primType = types[(r >> 3) % 6u];
++                S.iip = (r >> 6) & 1u;
++                S.tme = ((r >> 7) & 3u) != 0u ? 1u : 0u;
++                S.fge = (r >> 9) & 1u;
++                S.abe = (r >> 10) & 1u;
++                S.fst = (r >> 11) & 1u;
++                const int32_t bx = static_cast<int32_t>(xorshift(s) % 600u), by = static_cast<int32_t>(xorshift(s) % 400u);
++                S.scX0 = bx;
++                S.scX1 = bx + 15;
++                S.scY0 = by;
++                S.scY1 = by + 15;
++                S.ofx = static_cast<int32_t>(xorshift(s) % 64u);
++                S.ofy = static_cast<int32_t>(xorshift(s) % 64u);
++                S.fbp = (xorshift(s) % 256u) * 32u;
++                S.fbw = 1u + xorshift(s) % 10u;
++                S.fpsm = fpsms[xorshift(s) % 4u];
++                S.fbmsk = (xorshift(s) & 1u) ? xorshift(s) : 0u;
++                S.zbp = (xorshift(s) % 256u) * 32u;
++                S.zpsm = zpsms[xorshift(s) % 4u];
++                S.zmask = xorshift(s) & 1u;
++                S.test = xorshift(s) & 0x7FFFFu;
++                S.asel = xorshift(s) % 3u;
++                S.bsel = xorshift(s) % 3u;
++                S.csel = xorshift(s) % 3u;
++                S.dsel = xorshift(s) % 3u;
++                S.fix = xorshift(s) & 0xFFu;
++                S.fbaBit = (S.fpsm != GS_PSM_CT24) ? (xorshift(s) & 1u) : 0u;
++                S.pabe = xorshift(s) & 1u;
++                S.fogR = xorshift(s) & 0xFFu;
++                S.fogG = xorshift(s) & 0xFFu;
++                S.fogB = xorshift(s) & 0xFFu;
++                S.tbp0 = xorshift(s) % 16384u;
++                S.tbw = 1u + xorshift(s) % 10u;
++                S.tpsm = tpsms[xorshift(s) % 8u];
++                S.tcc = xorshift(s) & 1u;
++                S.tfx = xorshift(s) & 3u;
++                S.cpsm = (xorshift(s) & 1u) ? GS_PSM_CT32 : GS_PSM_CT16;
++                S.csm = xorshift(s) & 1u;
++                S.csa = xorshift(s) & 31u;
++                S.ta0 = xorshift(s) & 0xFFu;
++                S.aem = xorshift(s) & 1u;
++                S.ta1 = xorshift(s) & 0xFFu;
++                S.texW = 1 << (xorshift(s) % 11u);
++                S.texH = 1 << (xorshift(s) % 11u);
++                S.wrapU = xorshift(s) & 3u;
++                S.wrapV = xorshift(s) & 3u;
++                S.minU = xorshift(s) & 0x3FFu;
++                S.maxU = xorshift(s) & 0x3FFu;
++                S.minV = xorshift(s) & 0x3FFu;
++                S.maxV = xorshift(s) & 0x3FFu;
++                S.linear = xorshift(s) & 1u;
++                S.er270 = xorshift(s) & 1u;
++                S.er200Flip = xorshift(s) & 1u;
++                S.er143 = xorshift(s) & 1u;
++                uint32_t *w = &prims[static_cast<size_t>(p) * 96u];
++                std::memcpy(w, &S, sizeof(S));
++                const bool same = (xorshift(s) & 3u) == 0u;
++                const uint32_t sameC = xorshift(s);
++                for (uint32_t v = 0; v < 3u; ++v)
++                {
++                    HostAddr::GskVtx V{};
++                    V.x = fbits(static_cast<float>(S.ofx + bx - 4) + static_cast<float>(xorshift(s) % 384u) / 16.0f);
++                    V.y = fbits(static_cast<float>(S.ofy + by - 4) + static_cast<float>(xorshift(s) % 384u) / 16.0f);
++                    const double z = static_cast<double>(xorshift(s) % 16777216u) + ((xorshift(s) & 1u) ? 0.25 : 0.0);
++                    std::memcpy(&V.z, &z, 8);
++                    const uint32_t c = same ? sameC : xorshift(s);
++                    V.r = c & 0xFFu;
++                    V.g = (c >> 8) & 0xFFu;
++                    V.b = (c >> 16) & 0xFFu;
++                    V.a = (c >> 24) & 0xFFu;
++                    V.fog = same ? 0x80u : (xorshift(s) & 0xFFu);
++                    V.q = fbits(0.25f + static_cast<float>(xorshift(s) % 1024u) / 256.0f);
++                    V.s = fbits(static_cast<float>(static_cast<int32_t>(xorshift(s) % 4096u) - 2048) / 1024.0f);
++                    V.t = fbits(static_cast<float>(static_cast<int32_t>(xorshift(s) % 4096u) - 2048) / 1024.0f);
++                    V.u = xorshift(s) & 0xFFFFu;
++                    V.v = xorshift(s) & 0xFFFFu;
++                    std::memcpy(w + 54u + v * 14u, &V, sizeof(V));
++                }
++            }
++            // GPU side: memory, CLUT slot 0, cache record, primitives
++            VkDeviceSize off = m_vk.stage(mem.data(), mem.size());
++            m_vk.copy(m_vk.staging, off, m_vk.vram, 0, mem.size());
++            off = m_vk.stage(clut.data(), clut.size() * 4u);
++            m_vk.copy(m_vk.staging, off, m_vk.clut, 0, clut.size() * 4u);
++            off = m_vk.stage(rec.data(), rec.size() * 4u);
++            m_vk.copy(m_vk.staging, off, m_vk.cache, 0, rec.size() * 4u);
++            off = m_vk.stage(prims.data(), prims.size() * 4u);
++            const uint32_t pc[3] = {static_cast<uint32_t>(off / 4u), kPrims, 0u};
++            m_vk.dispatch(kPipeDraw, pc, sizeof(pc), 1u);
++            m_vk.copy(m_vk.vram, 0, m_vk.readback, 0, mem.size());
++            m_vk.copy(m_vk.cache, 0, m_vk.readback, kRbCache, rec.size() * 4u);
++            m_vk.copy(m_vk.clut, 0, m_vk.readback, kRbClut, clut.size() * 4u);
++            m_vk.submitAndWait();
++            // CPU side: the same kernel
++            HostKernel K;
++            K.vram = mem.data();
++            K.cacheRec = rec.data();
++            K.clut = clut.data();
++            for (uint32_t p = 0; p < kPrims; ++p)
++            {
++                const uint32_t *w = &prims[static_cast<size_t>(p) * 96u];
++                HostAddr::GskState hs;
++                std::memcpy(&hs, w, sizeof(hs));
++                HostKernel::GskState S;
++                std::memcpy(&S, &hs, sizeof(S));
++                HostKernel::GskVtx V[3];
++                for (uint32_t v = 0; v < 3u; ++v)
++                    std::memcpy(&V[v], w + 54u + v * 14u, sizeof(V[v]));
++                const uint32_t t = S.primType;
++                if (t == GS_PRIM_SPRITE)
++                    K.gsk_drawSprite(S, V[0], V[1]);
++                else if (t == GS_PRIM_TRIANGLE || t == GS_PRIM_TRISTRIP || t == GS_PRIM_TRIFAN)
++                    K.gsk_drawTriangle(S, V[0], V[1], V[2]);
++                else if (t == GS_PRIM_LINE || t == GS_PRIM_LINESTRIP)
++                    K.gsk_drawLine(S, V[0], V[1]);
++                else
++                    K.gsk_drawPoint(S, V[0]);
++            }
++            uint32_t vdiff = 0u, first = 0u;
++            for (size_t i = 0; i < mem.size(); ++i)
++                if (mem[i] != m_vk.readback.map[i] && vdiff++ == 0u)
++                    first = static_cast<uint32_t>(i);
++            const bool recSame = std::memcmp(rec.data(), m_vk.readback.map + kRbCache, rec.size() * 4u) == 0;
++            const bool clutSame = std::memcmp(clut.data(), m_vk.readback.map + kRbClut, clut.size() * 4u) == 0;
++            // a measure that the test drew something: bytes it changed
++            L << "[er277] self-test: ordered draw on the GPU, " << kPrims << " primitives: local memory "
++              << (vdiff == 0u ? "equal" : "DIFFERS") << " to the CPU kernel";
++            if (vdiff)
++                L << " (" << vdiff << " bytes, first at 0x" << std::hex << first << std::dec << ")";
++            L << ", page cache record " << (recSame ? "equal" : "DIFFERS") << ", CLUT " << (clutSame ? "equal" : "DIFFERS")
++              << "\n";
++            pass = pass && vdiff == 0u && recSame && clutSame;
++        }
++
++        // (c) the non-draw commands (and one draw) through this backend, against Software
++        {
++            std::vector<uint8_t> hwMem(GSMem::MEMORY_SIZE), swMem(GSMem::MEMORY_SIZE);
++            uint32_t s = 0x2770003u;
++            for (size_t i = 0; i < hwMem.size(); i += 4)
++            {
++                const uint32_t r = xorshift(s);
++                std::memcpy(hwMem.data() + i, &r, 4);
++            }
++            swMem = hwMem;
++            GSCpuBackend sw;
++            sw.Initialize(swMem.data(), static_cast<uint32_t>(swMem.size()));
++            Initialize(hwMem.data(), static_cast<uint32_t>(hwMem.size()));
++            uint32_t step = 0u, failStep = 0u;
++            std::string failWhat;
++            auto both = [&](auto &&fn) {
++                fn(static_cast<GSRasterBackend &>(sw));
++                fn(static_cast<GSRasterBackend &>(*this));
++            };
++            auto compare = [&](const char *what) {
++                ++step;
++                if (failStep)
++                    return;
++                std::vector<uint8_t> a, b, sa, sb;
++                sw.SnapshotVram(a);
++                SnapshotVram(b);
++                sw.SaveCaptureState(sa);
++                SaveCaptureState(sb);
++                const GSTransferSnapshot ta = sw.GetTransferSnapshot(), tb = GetTransferSnapshot();
++                const bool stateSame = sa.size() == sb.size() && std::memcmp(sa.data(), sb.data(), kBlobTransfer) == 0 &&
++                                       std::memcmp(sa.data() + kBlobTransfer + sizeof(GSTransferCommand) + sizeof(GSTransferSnapshot),
++                                                   sb.data() + kBlobTransfer + sizeof(GSTransferCommand) + sizeof(GSTransferSnapshot),
++                                                   sa.size() - kBlobTransfer - sizeof(GSTransferCommand) - sizeof(GSTransferSnapshot)) == 0;
++                const bool tSame = ta.x == tb.x && ta.y == tb.y && ta.totalPixels == tb.totalPixels &&
++                                   ta.copiedPixels == tb.copiedPixels && ta.direction == tb.direction &&
++                                   ta.localToHostPendingBytes == tb.localToHostPendingBytes;
++                if (a != b || !stateSame || !tSame)
++                {
++                    failStep = step;
++                    failWhat = std::string(what) + (a != b ? ": local memory" : "") + (!stateSame ? ": state blob" : "") +
++                               (!tSame ? ": transfer state" : "");
++                }
++            };
++            auto xfer = [&](uint32_t dir, uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t dbp, uint32_t dbw, uint32_t dpsm,
++                            uint32_t ssax, uint32_t ssay, uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh, uint32_t tdir) {
++                GSTransferCommand c{};
++                c.bitbltbuf.sbp = sbp;
++                c.bitbltbuf.sbw = static_cast<uint8_t>(sbw);
++                c.bitbltbuf.spsm = static_cast<uint8_t>(spsm);
++                c.bitbltbuf.dbp = dbp;
++                c.bitbltbuf.dbw = static_cast<uint8_t>(dbw);
++                c.bitbltbuf.dpsm = static_cast<uint8_t>(dpsm);
++                c.trxpos.ssax = static_cast<uint16_t>(ssax);
++                c.trxpos.ssay = static_cast<uint16_t>(ssay);
++                c.trxpos.dsax = static_cast<uint16_t>(dsax);
++                c.trxpos.dsay = static_cast<uint16_t>(dsay);
++                c.trxpos.dir = static_cast<uint8_t>(tdir);
++                c.trxreg.rrw = static_cast<uint16_t>(rrw);
++                c.trxreg.rrh = static_cast<uint16_t>(rrh);
++                c.direction = dir;
++                both([&](GSRasterBackend &be) { be.BeginTransfer(c); });
++            };
++            std::vector<uint8_t> bytes(1u << 16);
++            for (auto &b : bytes)
++                b = static_cast<uint8_t>(xorshift(s));
++            auto upload = [&](uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
++                              std::initializer_list<uint32_t> pieces) {
++                xfer(0u, 0u, 0u, 0u, dbp, dbw, dpsm, 0u, 0u, x, y, w, h, 0u);
++                uint32_t at = 0u;
++                for (uint32_t n : pieces)
++                {
++                    both([&](GSRasterBackend &be) { be.UploadImage(bytes.data() + at, n); });
++                    at += n;
++                }
++                compare("upload");
++            };
++            upload(64u, 2u, GS_PSM_CT32, 3u, 5u, 64u, 16u, {1000u, 3u, 3093u, 100u});          // tails shorter than a pixel
++            upload(4000u + 5u, 3u, GS_PSM_T8, 0u, 0u, 192u, 100u, {9000u, 10200u});           // odd block base, odd bw: page rows alias
++            upload(6000u, 4u, GS_PSM_T4, 1u, 2u, 77u, 9u, {100u, 247u, 9u});                   // odd total, nibbles
++            upload(8000u, 2u, GS_PSM_CT24, 0u, 0u, 33u, 7u, {693u});
++            upload(9000u, 2u, GS_PSM_CT16S, 2u, 0u, 40u, 30u, {2400u});
++            upload(10000u, 2u, GS_PSM_T4HH, 0u, 0u, 64u, 8u, {256u});
++            upload(10000u, 2u, GS_PSM_T8H, 0u, 8u, 64u, 8u, {512u});
++            upload(11000u, 1u, GS_PSM_T8, 0u, 0u, 128u, 130u, {16640u});                       // bw 1: no full T8 page row, rows alias
++            upload(12864u, 2u, GS_PSM_T8, 0u, 0u, 128u, 128u, {16384u});                       // the game's scrolling texture
++            // local-to-local: the game's in-place shift (DIR 3), a disjoint copy, and an overlapping forward copy
++            xfer(2u, 12864u, 2u, GS_PSM_T8, 12864u, 2u, GS_PSM_T8, 0u, 0u, 0u, 1u, 128u, 127u, 3u);
++            compare("local-to-local (DIR 3 shift)");
++            xfer(2u, 64u, 2u, GS_PSM_CT32, 2000u, 4u, GS_PSM_CT32, 0u, 0u, 7u, 3u, 50u, 20u, 0u);
++            compare("local-to-local (disjoint)");
++            xfer(2u, 12864u, 2u, GS_PSM_T8, 12864u, 2u, GS_PSM_T8, 0u, 0u, 0u, 1u, 128u, 127u, 0u);
++            compare("local-to-local (overlapping, ordered)");
++            xfer(2u, 6000u, 4u, GS_PSM_T4, 7000u, 4u, GS_PSM_T4, 1u, 1u, 3u, 0u, 21u, 5u, 1u);
++            compare("local-to-local (T4)");
++            // local-to-host, read in pieces
++            auto l2h = [&](uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
++                xfer(1u, sbp, sbw, spsm, 0u, 0u, 0u, x, y, 0u, 0u, w, h, 0u);
++                compare("local-to-host (packed)");
++                std::vector<uint8_t> a(70000u), b(70000u);
++                uint32_t na = sw.ConsumeLocalToHostBytes(a.data(), 37u);
++                uint32_t nb = ConsumeLocalToHostBytes(b.data(), 37u);
++                na += sw.ConsumeLocalToHostBytes(a.data() + na, 69000u);
++                nb += ConsumeLocalToHostBytes(b.data() + nb, 69000u);
++                ++step;
++                if (!failStep && (na != nb || std::memcmp(a.data(), b.data(), na) != 0))
++                {
++                    failStep = step;
++                    failWhat = "local-to-host bytes";
++                }
++                compare("local-to-host (consumed)");
++            };
++            l2h(12864u, 2u, GS_PSM_T8, 0u, 127u, 128u, 1u);
++            l2h(64u, 2u, GS_PSM_CT32, 1u, 1u, 16u, 4u);
++            l2h(6000u, 4u, GS_PSM_T4, 0u, 0u, 13u, 3u);
++            l2h(8000u, 2u, GS_PSM_CT24, 0u, 0u, 9u, 2u);
++            l2h(9000u, 2u, GS_PSM_CT16S, 0u, 0u, 7u, 3u);
++            // clears
++            auto clear = [&](uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t fbmsk, uint32_t x0, uint32_t x1, uint32_t y0,
++                             uint32_t y1, uint64_t fba, uint32_t rgba) {
++                GSContext c{};
++                c.frame.fbp = fbp;
++                c.frame.fbw = fbw;
++                c.frame.psm = static_cast<uint8_t>(psm);
++                c.frame.fbmsk = fbmsk;
++                c.scissor = {static_cast<uint16_t>(x0), static_cast<uint16_t>(x1), static_cast<uint16_t>(y0), static_cast<uint16_t>(y1)};
++                c.fba = fba;
++                bool ra = false, rb = false;
++                ra = sw.ClearFramebuffer(c, rgba);
++                rb = ClearFramebuffer(c, rgba);
++                ++step;
++                if (!failStep && ra != rb)
++                {
++                    failStep = step;
++                    failWhat = "clear answer";
++                }
++                compare("clear");
++            };
++            clear(100u, 10u, GS_PSM_CT32, 0u, 0u, 639u, 0u, 223u, 0u, 0x80402010u);
++            clear(150u, 4u, GS_PSM_CT32, 0xFF00FF00u, 3u, 200u, 1u, 60u, 1u, 0x01020304u);
++            clear(200u, 4u, GS_PSM_CT16, 0x0000F00Fu, 0u, 255u, 0u, 63u, 0u, 0xFFFFFFFFu);
++            clear(250u, 3u, GS_PSM_CT24, 0x00FFFFFFu, 0u, 191u, 0u, 40u, 1u, 0x55AA55AAu);
++            clear(300u, 1u, GS_PSM_CT16S, 0u, 0u, 100u, 0u, 9u, 0u, 0x12345678u);              // wider than the buffer: ordered
++            // CLUT loads, TEXFLUSH, the page cache
++            auto clutLoad = [&](uint32_t psm, uint32_t cpsm, uint32_t csm, uint32_t csa, uint32_t cbp, uint32_t cld,
++                                uint32_t cbw, uint32_t cou, uint32_t cov) {
++                GSTex0Reg t{};
++                t.psm = static_cast<uint8_t>(psm);
++                t.cpsm = static_cast<uint8_t>(cpsm);
++                t.csm = static_cast<uint8_t>(csm);
++                t.csa = static_cast<uint8_t>(csa);
++                t.cbp = cbp;
++                t.cld = static_cast<uint8_t>(cld);
++                GSTexClutReg tc{};
++                tc.cbw = static_cast<uint8_t>(cbw);
++                tc.cou = static_cast<uint8_t>(cou);
++                tc.cov = static_cast<uint16_t>(cov);
++                both([&](GSRasterBackend &be) { be.LoadClut(t, tc); });
++                compare("CLUT load");
++            };
++            clutLoad(GS_PSM_T8, GS_PSM_CT32, 0u, 0u, 3000u, 1u, 0u, 0u, 0u);
++            clutLoad(GS_PSM_T4, GS_PSM_CT32, 0u, 3u, 3004u, 2u, 0u, 0u, 0u);
++            clutLoad(GS_PSM_T4, GS_PSM_CT16, 1u, 17u, 3100u, 3u, 2u, 1u, 3u);
++            clutLoad(GS_PSM_T8, GS_PSM_CT32, 0u, 0u, 3000u, 4u, 0u, 0u, 0u);                    // CBP0 differs: loads
++            clutLoad(GS_PSM_T8, GS_PSM_CT32, 0u, 0u, 3000u, 4u, 0u, 0u, 0u);                    // the same CBP0: skipped
++            upload(3000u, 1u, GS_PSM_CT32, 0u, 0u, 16u, 16u, {1024u});                          // the cached page changes
++            clutLoad(GS_PSM_T8, GS_PSM_CT32, 0u, 0u, 3000u, 1u, 0u, 0u, 0u);                    // stale cache bytes
++            both([&](GSRasterBackend &be) { be.TextureFlush(); });
++            compare("TEXFLUSH");
++            clutLoad(GS_PSM_T8, GS_PSM_CT32, 0u, 0u, 3000u, 1u, 0u, 0u, 0u);
++            // one textured draw through the engine (an indexed sprite), then a GPU command on its pages
++            {
++                GSPrimitiveBatch b{};
++                b.vertexCount = 2u;
++                b.state.prim.type = GS_PRIM_SPRITE;
++                b.state.prim.tme = true;
++                b.state.prim.fst = true;
++                GSContext &c = b.state.context;
++                c.frame.fbp = 100u;
++                c.frame.fbw = 10u;
++                c.frame.psm = GS_PSM_CT32;
++                c.scissor = {0u, 639u, 0u, 223u};
++                c.tex0.tbp0 = 12864u;
++                c.tex0.tbw = 2u;
++                c.tex0.psm = GS_PSM_T8;
++                c.tex0.cpsm = GS_PSM_CT32;
++                c.tex0.tcc = 1u;
++                c.tex0.tfx = 1u;
++                c.zbuf.zbp = 50u;
++                c.zbuf.psm = GS_PSM_Z24;
++                c.test = 0u;
++                b.state.textureWidth = 128u;
++                b.state.textureHeight = 128u;
++                b.vertices[0].x = 10.0f;
++                b.vertices[0].y = 12.0f;
++                b.vertices[1].x = 90.0f;
++                b.vertices[1].y = 70.0f;
++                b.vertices[0].u = 0u;
++                b.vertices[0].v = 0u;
++                b.vertices[1].u = 128u * 16u;
++                b.vertices[1].v = 100u * 16u;
++                b.vertices[1].r = b.vertices[1].g = b.vertices[1].b = b.vertices[1].a = 0x80u;
++                both([&](GSRasterBackend &be) { be.Submit(b); });
++                compare("draw (CPU kernel)");
++                clear(100u, 10u, GS_PSM_CT32, 0x00FFFF00u, 20u, 300u, 30u, 100u, 0u, 0x00000000u);
++                clutLoad(GS_PSM_T8, GS_PSM_CT32, 0u, 1u, 100u, 1u, 0u, 0u, 0u);                // CLUT from the drawn page
++                both([&](GSRasterBackend &be) { be.Submit(b); });
++                compare("draw after a GPU CLUT load");
++            }
++            // single pixels
++            both([&](GSRasterBackend &be) { be.WriteVram(GS_PSM_CT16, 400u, 2u, 5u, 6u, 0xBEEFu); });
++            both([&](GSRasterBackend &be) { be.WriteVram(GS_PSM_T4HL, 400u, 2u, 7u, 1u, 0x9u); });
++            ++step;
++            if (!failStep && (sw.ReadVram(GS_PSM_CT32, 100u * 32u, 10u, 50u, 40u) != ReadVram(GS_PSM_CT32, 100u * 32u, 10u, 50u, 40u) ||
++                              sw.ReadVram(GS_PSM_T8, 12864u, 2u, 3u, 100u) != ReadVram(GS_PSM_T8, 12864u, 2u, 3u, 100u)))
++            {
++                failStep = step;
++                failWhat = "ReadVram";
++            }
++            compare("WriteVram");
++            both([&](GSRasterBackend &be) { be.Reset(); });
++            compare("Reset");
++            {
++                std::vector<uint8_t> blob;
++                sw.SaveCaptureState(blob);
++                both([&](GSRasterBackend &be) { be.LoadCaptureState(blob.data(), blob.size()); });
++                compare("LoadCaptureState");
++            }
++            L << "[er277] self-test: non-draw commands against Software, " << step << " steps: "
++              << (failStep ? "DIFFERENCE at step " + std::to_string(failStep) + " (" + failWhat + ")" : std::string("equal")) << "\n";
++            pass = pass && failStep == 0u;
++            Initialize(nullptr, 0u);
++        }
++        log = L.str();
++        return pass;
++    }
++
++    std::unique_ptr<GSRasterBackend> createHardwareBackend(std::string &log, std::string &why)
++    {
++        auto be = std::make_unique<GSGpuBackend>();
++        if (!be->start(log, why))
++            return nullptr;
++        return be;
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_softfloat.h b/ps2xRuntime/src/lib/gs/gpu/gs_softfloat.h
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_softfloat.h	2026-11-29 23:08:56.618982200 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_softfloat.h	2026-11-29 23:08:56.651764600 -0500
+@@ -25,11 +25,11 @@
+ #include <cstdint>
+ #define GSK_FN static inline
+ #define GSK_INOUT(T) T &
+-#define GSK_U64(x) uint64_t(x##ull)
++#define GSK_U64(x) uint64_t(x) // x carries the ul suffix (64-bit in GLSL; C++ widens it): no ## paste, which glslang rejects
+ #else
+ #define GSK_FN
+ #define GSK_INOUT(T) inout T
+-#define GSK_U64(x) uint64_t(x##ul)
++#define GSK_U64(x) uint64_t(x)
+ #endif
+ 
+ // ---- MXCSR control bits -------------------------------------------------------------------------------------------
+@@ -70,8 +70,8 @@
+     if (dist == 0u)
+         return a;
+     if (dist < 64u)
+-        return (a >> dist) | (((a << (64u - dist)) != GSK_U64(0)) ? GSK_U64(1) : GSK_U64(0));
+-    return (a != GSK_U64(0)) ? GSK_U64(1) : GSK_U64(0);
++        return (a >> dist) | (((a << (64u - dist)) != GSK_U64(0ul)) ? GSK_U64(1ul) : GSK_U64(0ul));
++    return (a != GSK_U64(0ul)) ? GSK_U64(1ul) : GSK_U64(0ul);
+ }
+ 
+ // ---- binary32 -----------------------------------------------------------------------------------------------------
+@@ -191,7 +191,7 @@
+     else
+     {
+         S = A - B;
+-        if (S == GSK_U64(0))
++        if (S == GSK_U64(0ul))
+             return (sf_rc(mx) == SF_RDN) ? 0x80000000u : 0u;
+     }
+     return sf32_normRoundPack(sa, ea - 188, S, mx);
+@@ -252,8 +252,8 @@
+     uint64_t N = uint64_t(na) << 40;
+     uint64_t Q = N / uint64_t(nb);
+     uint64_t R = N - Q * uint64_t(nb);
+-    if (R != GSK_U64(0))
+-        Q |= GSK_U64(1);
++    if (R != GSK_U64(0ul))
++        Q |= GSK_U64(1ul);
+     return sf32_normRoundPack(sgn, ea - eb - 40, Q, mx);
+ }
+ 
+@@ -350,20 +350,20 @@
+ GSK_FN uint32_t sf32_ceil(uint32_t a, uint32_t mx) { return sf32_roundInt(a, true, mx); }
+ 
+ // ---- binary64 -----------------------------------------------------------------------------------------------------
+-#define SF64_DEFAULT_NAN GSK_U64(0xFFF8000000000000)
+-#define SF64_INF GSK_U64(0x7FF0000000000000)
+-#define SF64_ABS GSK_U64(0x7FFFFFFFFFFFFFFF)
+-#define SF64_SIGN GSK_U64(0x8000000000000000)
+-#define SF64_FRAC GSK_U64(0x000FFFFFFFFFFFFF)
+-#define SF64_HIDDEN GSK_U64(0x0010000000000000)
++#define SF64_DEFAULT_NAN GSK_U64(0xFFF8000000000000ul)
++#define SF64_INF GSK_U64(0x7FF0000000000000ul)
++#define SF64_ABS GSK_U64(0x7FFFFFFFFFFFFFFFul)
++#define SF64_SIGN GSK_U64(0x8000000000000000ul)
++#define SF64_FRAC GSK_U64(0x000FFFFFFFFFFFFFul)
++#define SF64_HIDDEN GSK_U64(0x0010000000000000ul)
+ 
+ GSK_FN bool sf64_isnan(uint64_t a) { return (a & SF64_ABS) > SF64_INF; }
+-GSK_FN uint64_t sf64_quiet(uint64_t a) { return a | GSK_U64(0x0008000000000000); }
++GSK_FN uint64_t sf64_quiet(uint64_t a) { return a | GSK_U64(0x0008000000000000ul); }
+ GSK_FN uint64_t sf64_nan2(uint64_t a, uint64_t b) { return sf64_isnan(a) ? sf64_quiet(a) : sf64_quiet(b); }
+ 
+ GSK_FN uint64_t sf64_daz(uint64_t a, uint32_t mx)
+ {
+-    if (sf_daz(mx) && (a & SF64_INF) == GSK_U64(0))
++    if (sf_daz(mx) && (a & SF64_INF) == GSK_U64(0ul))
+         return a & SF64_SIGN;
+     return a;
+ }
+@@ -372,13 +372,13 @@
+ GSK_FN uint64_t sf64_roundPack(uint32_t sgn, int32_t e, uint64_t sig, uint32_t mx)
+ {
+     uint32_t rm = sf_rc(mx);
+-    uint64_t inc = GSK_U64(0x200);
++    uint64_t inc = GSK_U64(0x200ul);
+     if (rm == SF_RTZ)
+-        inc = GSK_U64(0);
++        inc = GSK_U64(0ul);
+     else if (rm == SF_RDN)
+-        inc = (sgn != 0u) ? GSK_U64(0x3FF) : GSK_U64(0);
++        inc = (sgn != 0u) ? GSK_U64(0x3FFul) : GSK_U64(0ul);
+     else if (rm == SF_RUP)
+-        inc = (sgn != 0u) ? GSK_U64(0) : GSK_U64(0x3FF);
++        inc = (sgn != 0u) ? GSK_U64(0ul) : GSK_U64(0x3FFul);
+     uint64_t s64 = uint64_t(sgn) << 63;
+ 
+     if (uint32_t(e) >= 0x7FDu)
+@@ -393,14 +393,14 @@
+         }
+         else if (e > 0x7FD || sig + inc >= SF64_SIGN)
+         {
+-            return (s64 | SF64_INF) - ((inc == GSK_U64(0)) ? GSK_U64(1) : GSK_U64(0));
++            return (s64 | SF64_INF) - ((inc == GSK_U64(0ul)) ? GSK_U64(1ul) : GSK_U64(0ul));
+         }
+     }
+-    uint64_t roundBits = sig & GSK_U64(0x3FF);
++    uint64_t roundBits = sig & GSK_U64(0x3FFul);
+     sig = (sig + inc) >> 10;
+-    if (rm == SF_RNE && roundBits == GSK_U64(0x200))
+-        sig &= ~GSK_U64(1);
+-    if (sig == GSK_U64(0))
++    if (rm == SF_RNE && roundBits == GSK_U64(0x200ul))
++        sig &= ~GSK_U64(1ul);
++    if (sig == GSK_U64(0ul))
+         e = 0;
+     return s64 + (uint64_t(uint32_t(e)) << 52) + sig;
+ }
+@@ -408,7 +408,7 @@
+ // value = (hi x 2^64 + lo) x 2^scale, not zero.
+ GSK_FN uint64_t sf64_normRoundPack128(uint32_t sgn, int32_t scale, uint64_t hi, uint64_t lo, uint32_t mx)
+ {
+-    if (hi == GSK_U64(0))
++    if (hi == GSK_U64(0ul))
+     {
+         // value = lo x 2^scale
+         int32_t p = 63 - int32_t(sf_clz64(lo));
+@@ -428,27 +428,27 @@
+     if (sh < 64u)
+     {
+         sig = (hi << (64u - sh)) | (lo >> sh);
+-        if ((lo << (64u - sh)) != GSK_U64(0))
+-            sig |= GSK_U64(1);
++        if ((lo << (64u - sh)) != GSK_U64(0ul))
++            sig |= GSK_U64(1ul);
+     }
+     else
+     {
+         sig = hi >> (sh - 64u);
+-        uint64_t lost = (sh == 64u) ? GSK_U64(0) : (hi << (128u - sh));
+-        if (lost != GSK_U64(0) || lo != GSK_U64(0))
+-            sig |= GSK_U64(1);
++        uint64_t lost = (sh == 64u) ? GSK_U64(0ul) : (hi << (128u - sh));
++        if (lost != GSK_U64(0ul) || lo != GSK_U64(0ul))
++            sig |= GSK_U64(1ul);
+     }
+     return sf64_roundPack(sgn, e, sig, mx);
+ }
+ 
+ GSK_FN uint64_t sf64_mant(uint64_t a)
+ {
+-    uint64_t ex = (a >> 52) & GSK_U64(0x7FF);
+-    return (ex == GSK_U64(0)) ? (a & SF64_FRAC) : ((a & SF64_FRAC) | SF64_HIDDEN);
++    uint64_t ex = (a >> 52) & GSK_U64(0x7FFul);
++    return (ex == GSK_U64(0ul)) ? (a & SF64_FRAC) : ((a & SF64_FRAC) | SF64_HIDDEN);
+ }
+ GSK_FN int32_t sf64_exp(uint64_t a)
+ {
+-    int32_t ex = int32_t((a >> 52) & GSK_U64(0x7FF));
++    int32_t ex = int32_t((a >> 52) & GSK_U64(0x7FFul));
+     return (ex == 0) ? 1 : ex;
+ }
+ 
+@@ -470,11 +470,11 @@
+             return SF64_DEFAULT_NAN;
+         return (ma == SF64_INF) ? a : b;
+     }
+-    if (ma == GSK_U64(0) && mb == GSK_U64(0))
++    if (ma == GSK_U64(0ul) && mb == GSK_U64(0ul))
+     {
+         if (sa == sb)
+             return a;
+-        return (sf_rc(mx) == SF_RDN) ? SF64_SIGN : GSK_U64(0);
++        return (sf_rc(mx) == SF_RDN) ? SF64_SIGN : GSK_U64(0ul);
+     }
+     if (mb > ma)
+     {
+@@ -491,11 +491,11 @@
+     else
+     {
+         S = A - B;
+-        if (S == GSK_U64(0))
+-            return (sf_rc(mx) == SF_RDN) ? SF64_SIGN : GSK_U64(0);
++        if (S == GSK_U64(0ul))
++            return (sf_rc(mx) == SF_RDN) ? SF64_SIGN : GSK_U64(0ul);
+     }
+     // value = S x 2^(ea - 1075 - 9)
+-    return sf64_normRoundPack128(sa, ea - 1084, GSK_U64(0), S, mx);
++    return sf64_normRoundPack128(sa, ea - 1084, GSK_U64(0ul), S, mx);
+ }
+ 
+ GSK_FN uint64_t sf64_add(uint64_t a, uint64_t b, uint32_t mx) { return sf64_addCore(a, b, false, mx); }
+@@ -512,23 +512,23 @@
+     uint64_t mb = b & SF64_ABS;
+     if (ma == SF64_INF || mb == SF64_INF)
+     {
+-        if (ma == GSK_U64(0) || mb == GSK_U64(0))
++        if (ma == GSK_U64(0ul) || mb == GSK_U64(0ul))
+             return SF64_DEFAULT_NAN;
+         return (uint64_t(sgn) << 63) | SF64_INF;
+     }
+-    if (ma == GSK_U64(0) || mb == GSK_U64(0))
++    if (ma == GSK_U64(0ul) || mb == GSK_U64(0ul))
+         return uint64_t(sgn) << 63;
+     uint64_t x = sf64_mant(a);
+     uint64_t y = sf64_mant(b);
+     // 128-bit product from 32-bit limbs
+-    uint64_t x0 = x & GSK_U64(0xFFFFFFFF), x1 = x >> 32;
+-    uint64_t y0 = y & GSK_U64(0xFFFFFFFF), y1 = y >> 32;
++    uint64_t x0 = x & GSK_U64(0xFFFFFFFFul), x1 = x >> 32;
++    uint64_t y0 = y & GSK_U64(0xFFFFFFFFul), y1 = y >> 32;
+     uint64_t p00 = x0 * y0;
+     uint64_t p01 = x0 * y1;
+     uint64_t p10 = x1 * y0;
+     uint64_t p11 = x1 * y1;
+-    uint64_t mid = (p00 >> 32) + (p01 & GSK_U64(0xFFFFFFFF)) + (p10 & GSK_U64(0xFFFFFFFF));
+-    uint64_t lo = (p00 & GSK_U64(0xFFFFFFFF)) | (mid << 32);
++    uint64_t mid = (p00 >> 32) + (p01 & GSK_U64(0xFFFFFFFFul)) + (p10 & GSK_U64(0xFFFFFFFFul));
++    uint64_t lo = (p00 & GSK_U64(0xFFFFFFFFul)) | (mid << 32);
+     uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+     // value = P x 2^(ea + eb - 2150)
+     return sf64_normRoundPack128(sgn, sf64_exp(a) + sf64_exp(b) - 2150, hi, lo, mx);
+@@ -541,7 +541,7 @@
+     b = sf64_daz(b, mx);
+     if (sf64_isnan(a) || sf64_isnan(b))
+         return false;
+-    if (((a | b) & SF64_ABS) == GSK_U64(0))
++    if (((a | b) & SF64_ABS) == GSK_U64(0ul))
+         return true;
+     return a == b;
+ }
+@@ -557,7 +557,7 @@
+     {
+         if (fr == 0u)
+             return s64 | SF64_INF;
+-        return s64 | SF64_INF | GSK_U64(0x0008000000000000) | (uint64_t(fr) << 29);
++        return s64 | SF64_INF | GSK_U64(0x0008000000000000ul) | (uint64_t(fr) << 29);
+     }
+     if (ex == 0u)
+     {
+@@ -575,14 +575,14 @@
+ GSK_FN uint64_t sf64_toI64(uint64_t a, uint32_t mx)
+ {
+     a = sf64_daz(a, mx);
+-    uint32_t ex = uint32_t((a >> 52) & GSK_U64(0x7FF));
++    uint32_t ex = uint32_t((a >> 52) & GSK_U64(0x7FFul));
+     if (ex < 1023u)
+-        return GSK_U64(0);
++        return GSK_U64(0ul);
+     if (ex >= 1086u) // |a| >= 2^63, Inf, NaN
+         return SF64_SIGN;
+     uint64_t m = (a & SF64_FRAC) | SF64_HIDDEN;
+     uint64_t v = (ex >= 1075u) ? (m << (ex - 1075u)) : (m >> (1075u - ex));
+-    return ((a >> 63) != GSK_U64(0)) ? (GSK_U64(0) - v) : v;
++    return ((a >> 63) != GSK_U64(0ul)) ? (GSK_U64(0ul) - v) : v;
+ }
+ 
+ #endif // GS_SOFTFLOAT_H
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-29 23:08:56.307285600 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-29 23:08:56.331695300 -0500
+@@ -2,6 +2,7 @@
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/gs/er142_gs_capture.h"
+ #include "runtime/gs/er141_gs_thread.h"
++#include "runtime/gs/gs_gpu_backend.h" // ER-277 local
+ #include "ps2_log.h"
+ #include "runtime/ps2_memory.h"
+ #include <atomic>
+@@ -171,6 +172,28 @@
+     m_privRegs = privRegs;
+     if (!m_backend)
+         m_backend = std::make_unique<GSCpuBackend>();
++#ifdef PS2X_GS_HARDWARE
++    // ER-277 local: PS2X_GS_RENDERER=hardware chooses the Hardware renderer (Software stays the default); tried once
++    // per process, and if it cannot start (no Vulkan 1.3 device, a self-test difference) Software runs, with the reason.
++    {
++        static int er277Tried = 0;
++        if (!er277Tried && er277::rendererFromEnv() == er277::Renderer::Hardware &&
++            dynamic_cast<GSCpuBackend *>(m_backend.get()) != nullptr)
++        {
++            er277Tried = 1;
++            std::string log, why;
++            std::unique_ptr<GSRasterBackend> hw = er277::createHardwareBackend(log, why);
++            std::cerr << log;
++            if (hw)
++            {
++                m_backend = std::move(hw);
++                std::cerr << "[er277] renderer: hardware" << std::endl;
++            }
++            else
++                std::cerr << "[er277] renderer: software (the Hardware renderer did not start: " << why << ")" << std::endl;
++        }
++    }
++#endif
+     m_backend->Initialize(vram, vramSize);
+     reset();
+     er141Start(); // ER-141 local
+@@ -655,8 +678,8 @@
+     // and the frame buffer is reused (er145_gs_present.inl); check mode also converts a full snapshot the original way.
+     const GSCpuBackend::Er145Mode er145Mode = GSCpuBackend::Er145ModeFromEnv();
+     const bool er145Check = er145Mode == GSCpuBackend::Er145Mode::Check;
+-    GSCpuBackend *er145Cpu = nullptr;
+-    GSCpuBackend::Er145PageMask er145Mask{};
++    GSRasterBackend *er145Cpu = nullptr; // ER-277 local: any backend that serves the page snapshot (gs_backend.h)
++    GSRasterBackend::GSPresentPageMask er145Mask{};
+     thread_local std::vector<uint8_t> er145Full;  // check mode: the full snapshot
+     thread_local std::vector<uint8_t> er145Spare; // the last presented frame's buffer, for reuse
+     {
+@@ -670,8 +693,8 @@
+             return;
+         }
+         request = buildPresentationRequestUnlocked();
+-        if (er145Mode != GSCpuBackend::Er145Mode::Off)
+-            er145Cpu = dynamic_cast<GSCpuBackend *>(m_backend.get());
++        if (er145Mode != GSCpuBackend::Er145Mode::Off && m_backend->PresentPagesSupported())
++            er145Cpu = m_backend.get();
+         if (er145Cpu)
+             GSCpuBackend::Er145PresentPages(request, er145Mask);
+         if (m_er141)
+@@ -701,7 +724,7 @@
+         er141Worker->waitConsumed(er141End);
+         if (er145Cpu)
+         {
+-            frame = er145Cpu->Er145PresentFromSnapshot(er141Snapshot, request, er145Spare);
++            frame = er145Cpu->PresentFromPageSnapshot(er141Snapshot, request, er145Spare);
+             if (er145Check)
+                 er145CheckFrame(frame, m_backend->PresentFromSnapshot(er145Full, request), m_er145Checks, m_er145Mismatches);
+         }
+@@ -738,11 +761,11 @@
+                 std::unique_lock<std::recursive_mutex> both(m_stateMutex, std::defer_lock);
+                 if (er145Check)
+                     both.lock();
+-                er145Cpu->Er145SnapshotPages(er141Snapshot, er145Mask, er145Check);
++                er145Cpu->SnapshotPresentPages(er141Snapshot, er145Mask, er145Check);
+                 if (er145Check)
+                     er145Cpu->SnapshotVram(er145Full);
+             }
+-            frame = er145Cpu->Er145PresentFromSnapshot(er141Snapshot, request, er145Spare);
++            frame = er145Cpu->PresentFromPageSnapshot(er141Snapshot, request, er145Spare);
+             if (er145Check)
+                 er145CheckFrame(frame, er145Cpu->PresentFromSnapshot(er145Full, request), m_er145Checks, m_er145Mismatches);
+         }
+@@ -2370,13 +2393,13 @@
+         be->SnapshotVram(*target);
+         break;
+     }
+-    case kEr145SnapshotPages: // ER-145 local: queued only when the backend is the CPU backend
++    case kEr145SnapshotPages: // ER-145 local: queued only when the backend serves page snapshots (ER-277: any backend)
+     {
+         std::vector<uint8_t> *target = nullptr, *full = nullptr;
+-        GSCpuBackend::Er145PageMask mask{};
++        GSRasterBackend::GSPresentPageMask mask{};
+         uint8_t poison = 0u;
+         er141Get(er141Get(er141Get(er141Get(p, target), full), mask), poison);
+-        static_cast<GSCpuBackend *>(be)->Er145SnapshotPages(*target, mask, poison != 0u);
++        be->SnapshotPresentPages(*target, mask, poison != 0u);
+         if (full)
+             be->SnapshotVram(*full);
+         break;
+diff -ruN a/ps2xRuntime/tools/er276_gs_fuzz.cpp b/ps2xRuntime/tools/er276_gs_fuzz.cpp
+--- a/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-11-29 23:08:56.945581000 -0500
++++ b/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-11-29 23:08:56.974188600 -0500
+@@ -6,14 +6,25 @@
+ // every call local memory and the backend state blob (CLUT, CBPs, texture page cache, transfer state) are compared.
+ // No game data: everything is synthetic.
+ //
+-// er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big]
++// er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer]
+ //   --er143 0: both backends with ER-143's rasteriser off (the original paths); default 1 (as shipped)
+ //   --mx game: only the MXCSR values the game uses (nearest / toward zero, FTZ = DAZ = 0); default all 16 modes
++//   --hw (ER-277 local): B is the Hardware renderer (PS2X_GS_RENDERER=hardware's backend, gs_gpu_backend.h) instead
++//        of the kernel inside GSCpuBackend; its local memory is read with SnapshotVram (from the GPU buffer). Its draws
++//        are the CPU kernel until ER-278 moves them to the GPU, so the same run then compares the GPU with Software.
++//   --xfer (ER-277 local): the stream also has random uploads, local-to-local copies, local-to-host transfers (their
++//        bytes compared), clears (their answers compared) and single-pixel writes; the transfer state is compared
++//        through GetTransferSnapshot.
++//   --every N (ER-277 local): local memory and the state blob are compared after every N-th step only (returned
++//        values still after every step), so state builds up between comparisons; default 1.
+ //   PS2X_SPRITE_FLIP / PS2X_GS_EXACT_CONSTANT apply to both backends as in the game.
+ // Exit code 0 = no difference; 1 = a difference (the first is printed, with the primitive).
+ 
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/gs/ps2_gs_memory.h"
++#ifdef PS2X_GS_HARDWARE
++#include "runtime/gs/gs_gpu_backend.h" // ER-277 local
++#endif
+ 
+ #include <xmmintrin.h>
+ #include <cstdio>
+@@ -246,6 +257,11 @@
+     int er143 = 1;
+     bool allModes = true;
+     bool big = false;
++    bool hw = false;   // ER-277 local
++    bool xfer = false; // ER-277 local
++    uint32_t every = 1u; // ER-277 local
++    bool sideAll = true;
++    uint64_t firstSide = ~0ull;
+     for (int i = 1; i < argc; ++i)
+     {
+         const std::string a = argv[i];
+@@ -254,7 +270,10 @@
+         else if (a == "--er143" && i + 1 < argc) er143 = std::atoi(argv[++i]);
+         else if (a == "--mx" && i + 1 < argc) allModes = std::string(argv[++i]) != "game";
+         else if (a == "--big") big = true;
+-        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big]\n"); return 2; }
++        else if (a == "--hw") hw = true;
++        else if (a == "--xfer") xfer = true;
++        else if (a == "--every" && i + 1 < argc) every = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
++        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N]\n"); return 2; }
+     }
+ 
+     const size_t kMem = GSMem::MEMORY_SIZE;
+@@ -270,24 +289,132 @@
+     memB = memA;
+ 
+     auto A = std::make_unique<GSCpuBackend>();
+-    auto B = std::make_unique<GSCpuBackend>();
+     A->Er276SetMode(GSCpuBackend::Er276Mode::Off);
+-    B->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
+     A->Er143SetFastRaster(er143 != 0);
+-    B->Er143SetFastRaster(er143 != 0);
++    std::unique_ptr<GSRasterBackend> B;
++    if (hw)
++    {
++#ifdef PS2X_GS_HARDWARE
++        if (er143 == 0) // the Hardware backend's draw engine reads PS2X_GS_RASTER when it is made
++            _putenv("PS2X_GS_RASTER=0");
++        std::string log, why;
++        B = er277::createHardwareBackend(log, why);
++        std::fputs(log.c_str(), stdout);
++        if (!B)
++        {
++            std::printf("the Hardware renderer did not start: %s\n", why.c_str());
++            return 2;
++        }
++#else
++        std::printf("--hw: this build has no Hardware renderer (PS2X_GS_HARDWARE off)\n");
++        return 2;
++#endif
++    }
++    else
++    {
++        auto K = std::make_unique<GSCpuBackend>();
++        K->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
++        K->Er143SetFastRaster(er143 != 0);
++        B = std::move(K);
++    }
+     A->Initialize(memA.data(), static_cast<uint32_t>(kMem));
+     B->Initialize(memB.data(), static_cast<uint32_t>(kMem));
+ 
+     const uint32_t toolMx = _mm_getcsr();
+-    std::vector<uint8_t> stA, stB;
+-    uint64_t prims = 0, cluts = 0, flushes = 0;
++    std::vector<uint8_t> stA, stB, snapB;
++    std::vector<uint8_t> bytes(1u << 18), l2hA(1u << 18), l2hB(1u << 18);
++    uint64_t prims = 0, cluts = 0, flushes = 0, xfers = 0;
+     for (uint64_t step = 0; step < count; ++step)
+     {
+         const uint32_t kind = fz.r.below(100);
+         GSPrimitiveBatch b{};
+         uint32_t mx = toolMx;
+         const char *what = "prim";
+-        if (kind < 8)
++        bool sideOk = true; // ER-277 local: returned values (local-to-host bytes, clear answers) equal
++        if (xfer && kind >= 10 && kind < 22) // ER-277 local: transfers, clears, single pixels
++        {
++            static const uint8_t kXPsms[] = {GS_PSM_CT32, GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_CT16S, GS_PSM_T8,
++                                             GS_PSM_T8, GS_PSM_T4, GS_PSM_T8H, GS_PSM_T4HL, GS_PSM_T4HH, GS_PSM_Z32,
++                                             GS_PSM_Z24, GS_PSM_Z16, GS_PSM_Z16S, 0x05};
++            GSTransferCommand c{};
++            c.bitbltbuf.sbp = fz.r.below(2048);
++            c.bitbltbuf.sbw = static_cast<uint8_t>(fz.r.below(11));
++            c.bitbltbuf.spsm = kXPsms[fz.r.below(sizeof(kXPsms))];
++            c.bitbltbuf.dbp = fz.r.chance(30) ? c.bitbltbuf.sbp : fz.r.below(2048);
++            c.bitbltbuf.dbw = static_cast<uint8_t>(fz.r.chance(50) ? c.bitbltbuf.sbw : fz.r.below(11));
++            c.bitbltbuf.dpsm = fz.r.chance(50) ? c.bitbltbuf.spsm : kXPsms[fz.r.below(sizeof(kXPsms))];
++            c.trxpos.ssax = static_cast<uint16_t>(fz.r.below(200));
++            c.trxpos.ssay = static_cast<uint16_t>(fz.r.below(200));
++            c.trxpos.dsax = static_cast<uint16_t>(fz.r.chance(30) ? c.trxpos.ssax + fz.r.below(3) : fz.r.below(200));
++            c.trxpos.dsay = static_cast<uint16_t>(fz.r.chance(30) ? c.trxpos.ssay + fz.r.below(3) : fz.r.below(200));
++            c.trxpos.dir = static_cast<uint8_t>(fz.r.below(4));
++            c.trxreg.rrw = static_cast<uint16_t>(fz.r.chance(3) ? 0u : 1u + fz.r.below(big ? 300u : 90u));
++            c.trxreg.rrh = static_cast<uint16_t>(fz.r.chance(3) ? 0u : 1u + fz.r.below(big ? 200u : 50u));
++            const uint32_t x = fz.r.below(100);
++            ++xfers;
++            if (x < 40)
++            {
++                what = "upload";
++                c.direction = 0u;
++                A->BeginTransfer(c);
++                B->BeginTransfer(c);
++                const uint32_t pieces = 1u + fz.r.below(4);
++                for (uint32_t k = 0; k < pieces; ++k)
++                {
++                    const uint32_t n = fz.r.chance(20) ? fz.r.below(8) : fz.r.below(static_cast<uint32_t>(bytes.size()) / 4u);
++                    for (uint32_t i = 0; i < n; ++i)
++                        bytes[i] = static_cast<uint8_t>(fz.r.u32());
++                    A->UploadImage(bytes.data(), n);
++                    B->UploadImage(bytes.data(), n);
++                }
++            }
++            else if (x < 60)
++            {
++                what = "local-to-local";
++                c.direction = 2u;
++                A->BeginTransfer(c);
++                B->BeginTransfer(c);
++            }
++            else if (x < 75)
++            {
++                what = "local-to-host";
++                c.direction = 1u;
++                A->BeginTransfer(c);
++                B->BeginTransfer(c);
++                const uint32_t first = fz.r.below(64);
++                uint32_t na = A->ConsumeLocalToHostBytes(l2hA.data(), first);
++                uint32_t nb = B->ConsumeLocalToHostBytes(l2hB.data(), first);
++                if (fz.r.chance(70))
++                {
++                    na += A->ConsumeLocalToHostBytes(l2hA.data() + na, static_cast<uint32_t>(l2hA.size()) - na);
++                    nb += B->ConsumeLocalToHostBytes(l2hB.data() + nb, static_cast<uint32_t>(l2hB.size()) - nb);
++                }
++                sideOk = na == nb && std::memcmp(l2hA.data(), l2hB.data(), na) == 0;
++            }
++            else if (x < 92)
++            {
++                what = "clear";
++                GSContext ctx = fz.state().context;
++                ctx.frame.fbmsk = fz.r.chance(40) ? fz.r.u32() : 0u;
++                const uint32_t rgba = fz.r.u32();
++                sideOk = A->ClearFramebuffer(ctx, rgba) == B->ClearFramebuffer(ctx, rgba);
++            }
++            else
++            {
++                what = "WriteVram";
++                const uint32_t psm = kXPsms[fz.r.below(sizeof(kXPsms))];
++                const uint32_t base = fz.r.below(2048), bw = fz.r.below(11), px = fz.r.below(300), py = fz.r.below(300);
++                const uint32_t v = fz.r.u32();
++                A->WriteVram(psm, base, bw, px, py, v);
++                B->WriteVram(psm, base, bw, px, py, v);
++                sideOk = A->ReadVram(psm, base, bw, px + 1u, py) == B->ReadVram(psm, base, bw, px + 1u, py);
++            }
++            const GSTransferSnapshot ta = A->GetTransferSnapshot(), tb = B->GetTransferSnapshot();
++            sideOk = sideOk && ta.x == tb.x && ta.y == tb.y && ta.totalPixels == tb.totalPixels &&
++                     ta.copiedPixels == tb.copiedPixels && ta.direction == tb.direction &&
++                     ta.localToHostPendingBytes == tb.localToHostPendingBytes;
++        }
++        else if (kind < 8)
+         {
+             what = "clut";
+             const GSDrawState s = fz.state();
+@@ -318,10 +445,29 @@
+             _mm_setcsr(toolMx);
+             ++prims;
+         }
++        // ER-277 local: --every N compares memory and state after every N-th step only (returned values every step),
++        // so the Hardware backend's pages stay on the GPU or the host in between, as in a replay
++        sideAll = sideAll && sideOk;
++        if (!sideAll && firstSide == ~0ull)
++            firstSide = step;
++        if (every > 1u && (step + 1u) % every != 0u && step + 1u != count && sideAll)
++            continue;
++        sideOk = sideAll;
+         A->SaveCaptureState(stA);
+         B->SaveCaptureState(stB);
+-        if (std::memcmp(memA.data(), memB.data(), kMem) != 0 || !blobsEqual(stA, stB))
++        if (hw) // ER-277 local: the Hardware backend's local memory, from its GPU buffer
++        {
++            B->SnapshotVram(snapB);
++            std::memcpy(memB.data(), snapB.data(), kMem);
++        }
++        if (std::memcmp(memA.data(), memB.data(), kMem) != 0 || !blobsEqual(stA, stB) || !sideOk)
+         {
++            if (!sideOk)
++                std::printf("DIFFERENCE at step %llu (%s): a returned value or the transfer state differs\n",
++                            static_cast<unsigned long long>(firstSide), what);
++            if (every > 1u)
++                std::printf("(compared every %u steps: the difference arose at or before step %llu)\n", every,
++                            static_cast<unsigned long long>(step));
+             size_t first = 0;
+             size_t diffs = 0;
+             for (size_t k = 0; k < kMem; ++k)
+@@ -349,9 +495,11 @@
+             std::printf("  step %llu: prims %llu, CLUT loads %llu, TEXFLUSH %llu, 0 differences\n", static_cast<unsigned long long>(step + 1),
+                         static_cast<unsigned long long>(prims), static_cast<unsigned long long>(cluts), static_cast<unsigned long long>(flushes));
+     }
+-    std::printf("PASS seed %llu er143 %d mx %s%s: %llu steps (%llu primitives, %llu CLUT loads, %llu TEXFLUSH), 0 differences\n",
+-                static_cast<unsigned long long>(seed), er143, allModes ? "all" : "game", big ? " big" : "",
+-                static_cast<unsigned long long>(count), static_cast<unsigned long long>(prims), static_cast<unsigned long long>(cluts),
+-                static_cast<unsigned long long>(flushes));
++    std::printf("PASS seed %llu er143 %d mx %s%s%s%s: %llu steps (%llu primitives, %llu CLUT loads, %llu TEXFLUSH, %llu transfers / "
++                "clears / writes), 0 differences\n",
++                static_cast<unsigned long long>(seed), er143, allModes ? "all" : "game", big ? " big" : "", hw ? " hw" : "",
++                xfer ? " xfer" : "", static_cast<unsigned long long>(count), static_cast<unsigned long long>(prims),
++                static_cast<unsigned long long>(cluts), static_cast<unsigned long long>(flushes),
++                static_cast<unsigned long long>(xfers));
+     return 0;
+ }
