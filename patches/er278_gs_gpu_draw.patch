@@ -1,0 +1,3756 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-01 13:28:48.250632300 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-01 13:28:48.276455600 -0500
+@@ -1,780 +1,780 @@
+-cmake_minimum_required(VERSION 3.20)
+-
+-project(PS2Runtime VERSION 0.1.0 LANGUAGES CXX)
+-
+-set(CMAKE_CXX_STANDARD 20)
+-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+-
+-option(PS2X_ENABLE_RUNNER_UNITY_BUILD "Build ps2EntryRunner with CMake unity build" ON)
+-set(PS2X_RUNNER_UNITY_BUILD_BATCH_SIZE 32 CACHE STRING "Unity build batch size for ps2EntryRunner")
+-option(PS2X_ENABLE_RUNNER_PCH "Precompile the heavy runtime headers for ps2EntryRunner" ON)
+-option(PS2X_ENABLE_SCCACHE "Use sccache as compiler launcher when available" ON)
+-
+-option(PS2X_ENABLE_RUNTIME_LOGS "Enable PS2 runtime logs" ON)
+-option(PS2X_ENABLE_AGRESSIVE_LOGS "Enable very verbose/agressive PS2 runtime logs" ON)
+-option(PS2X_ENABLE_IOP_RPC_TRACE "Log unhandled IOP/SIF RPC trace suggestions" ON)
+-option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
+-option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
+-option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
+-
+-if(PS2X_ENABLE_SCCACHE)
+-    find_program(PS2X_SCCACHE_PROGRAM sccache)
+-
+-    if(PS2X_SCCACHE_PROGRAM)
+-        if(CMAKE_C_COMPILER)
+-            set(CMAKE_C_COMPILER_LAUNCHER "${PS2X_SCCACHE_PROGRAM}")
+-        endif()
+-
+-        set(CMAKE_CXX_COMPILER_LAUNCHER "${PS2X_SCCACHE_PROGRAM}")
+-        message(STATUS "Using sccache: ${PS2X_SCCACHE_PROGRAM}")
+-    else()
+-        message(STATUS "sccache not found; continuing without compiler launcher")
+-    endif()
+-endif()
+-
+-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseMode.cmake")
+-
+-set(PS2X_IS_VITA OFF)
+-
+-if((CMAKE_C_COMPILER MATCHES "arm-vita-eabi") OR
+-    (CMAKE_CXX_COMPILER MATCHES "arm-vita-eabi"))
+-    set(PS2X_IS_VITA ON)
+-endif()
+-
+-set(PS2X_IS_ANDROID OFF)
+-
+-if(ANDROID)
+-    set(PS2X_IS_ANDROID ON)
+-endif()
+-
+-option(PS2X_VITA_CREATE_PACKAGE "Create Vita eboot/vpk targets" ON)
+-set(PS2X_VITA_APP_NAME "PS2 Retro X" CACHE STRING "Display name for the Vita bubble")
+-set(PS2X_VITA_TITLEID "RANJ00001" CACHE STRING "9-character Vita title id")
+-set(PS2X_VITA_VERSION "01.00" CACHE STRING "Vita app version")
+-set(PS2X_DEFAULT_BOOT_ELF "" CACHE STRING "Guest ELF path passed directly to main() when argv is unavailable")
+-
+-if(PS2X_IS_VITA)
+-    if(NOT DEFINED ENV{VITASDK})
+-        message(FATAL_ERROR "VITASDK is not defined. Configure inside the VitaSDK environment or pass the Vita toolchain file.")
+-    endif()
+-
+-    set(PS2X_VITASDK "$ENV{VITASDK}")
+-
+-    if(NOT EXISTS "${PS2X_VITASDK}/share/vita.cmake")
+-        message(FATAL_ERROR "Could not find vita.cmake under ${PS2X_VITASDK}/share.")
+-    endif()
+-
+-    include("${PS2X_VITASDK}/share/vita.cmake" REQUIRED)
+-else()
+-    include(FetchContent)
+-    set(FETCHCONTENT_QUIET FALSE)
+-    set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+-    set(BUILD_GAMES OFF CACHE BOOL "" FORCE)
+-
+-    if(PS2X_IS_ANDROID)
+-        set(PLATFORM "Android" CACHE STRING "" FORCE)
+-    endif()
+-
+-    FetchContent_Declare(
+-        raylib
+-        GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
+-        GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
+-        GIT_PROGRESS TRUE
+-    )
+-    FetchContent_MakeAvailable(raylib)
+-
+-    if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
+-        FetchContent_Declare(
+-            imgui
+-            GIT_REPOSITORY https://github.com/ocornut/imgui.git
+-            GIT_TAG "v1.92.7-docking"
+-            GIT_SHALLOW TRUE
+-        )
+-        FetchContent_GetProperties(imgui)
+-
+-        if(NOT imgui_POPULATED)
+-            FetchContent_Populate(imgui)
+-        endif()
+-
+-        set(PS2X_IMGUI_SOURCE_DIR "${imgui_SOURCE_DIR}")
+-
+-        add_library(imgui STATIC
+-            "${PS2X_IMGUI_SOURCE_DIR}/imgui.cpp"
+-            "${PS2X_IMGUI_SOURCE_DIR}/imgui_draw.cpp"
+-            "${PS2X_IMGUI_SOURCE_DIR}/imgui_tables.cpp"
+-            "${PS2X_IMGUI_SOURCE_DIR}/imgui_widgets.cpp"
+-            "${PS2X_IMGUI_SOURCE_DIR}/imgui_demo.cpp"
+-        )
+-        target_include_directories(imgui PUBLIC "${PS2X_IMGUI_SOURCE_DIR}")
+-
+-        FetchContent_Declare(
+-            rlImGui
+-            GIT_REPOSITORY https://github.com/raylib-extras/rlImGui.git
+-            GIT_TAG "Raylib_5_5"
+-            GIT_SHALLOW TRUE
+-        )
+-        FetchContent_GetProperties(rlImGui)
+-
+-        if(NOT rlimgui_POPULATED)
+-            FetchContent_Populate(rlImGui)
+-        endif()
+-
+-        set(PS2X_RLIMGUI_SOURCE_DIR "${rlimgui_SOURCE_DIR}")
+-
+-        add_library(rlImGui STATIC
+-            "${PS2X_RLIMGUI_SOURCE_DIR}/rlImGui.cpp"
+-        )
+-        target_include_directories(rlImGui PUBLIC "${PS2X_RLIMGUI_SOURCE_DIR}")
+-        target_link_libraries(rlImGui PUBLIC raylib imgui)
+-    endif()
+-endif()
+-
+-add_library(ps2_host_backend INTERFACE)
+-
+-set(PS2X_DEFAULT_BOOT_ELF_DEFINE "")
+-
+-if(PS2X_DEFAULT_BOOT_ELF)
+-    set(PS2X_DEFAULT_BOOT_ELF_DEFINE "${PS2X_DEFAULT_BOOT_ELF}")
+-    string(REPLACE "\\" "\\\\" PS2X_DEFAULT_BOOT_ELF_DEFINE "${PS2X_DEFAULT_BOOT_ELF_DEFINE}")
+-    string(REPLACE "\"" "\\\"" PS2X_DEFAULT_BOOT_ELF_DEFINE "${PS2X_DEFAULT_BOOT_ELF_DEFINE}")
+-endif()
+-
+-if(PS2X_IS_VITA)
+-    set(PS2X_VITA_PREFIX "${PS2X_VITASDK}/arm-vita-eabi")
+-    set(PS2X_VITA_EXTRA_INCLUDE_DIRS "" CACHE STRING "Extra include directories for Vita host dependencies")
+-    set(PS2X_VITA_LIBRARY_DIR "${PS2X_VITA_PREFIX}/lib")
+-    set(PS2X_VITA_REQUIRED_LIBRARY_NAMES
+-        raylib
+-        SDL2
+-        OpenSLES
+-        taihen_stub
+-        SceAppMgr_stub
+-        SceCtrl_stub
+-        SceGxm_stub
+-        SceCommonDialog_stub
+-        SceLibKernel_stub
+-        SceAudio_stub
+-        SceTouch_stub
+-        SceHid_stub
+-        SceMotion_stub
+-        SceSysmodule_stub
+-        SceIofilemgr_stub
+-        SceNetCtl_stub
+-        SceNet_stub
+-        SceDisplay_stub
+-        SceAppUtil_stub
+-        SceAudioIn_stub
+-        ScePower_stub
+-        SceProcessmgr_stub
+-        SceIme_stub
+-        libIMGEGL_stub_weak
+-        libgpu_es4_ext_stub_weak
+-        libGLESv2_stub_weak
+-        libGL_stub_weak
+-        libGLESv1_CM_stub_weak
+-    )
+-
+-    set(PS2X_VITA_INCLUDE_DIRS
+-        "${PS2X_VITA_PREFIX}/include"
+-    )
+-
+-    foreach(PS2X_VITA_OPTIONAL_INCLUDE_DIR IN ITEMS
+-        "${PS2X_VITA_PREFIX}/include/raylib"
+-        "${PS2X_VITA_PREFIX}/include/SDL2")
+-        if(EXISTS "${PS2X_VITA_OPTIONAL_INCLUDE_DIR}")
+-            list(APPEND PS2X_VITA_INCLUDE_DIRS "${PS2X_VITA_OPTIONAL_INCLUDE_DIR}")
+-        endif()
+-    endforeach()
+-
+-    if(PS2X_VITA_EXTRA_INCLUDE_DIRS)
+-        list(APPEND PS2X_VITA_INCLUDE_DIRS ${PS2X_VITA_EXTRA_INCLUDE_DIRS})
+-    endif()
+-
+-    if(NOT EXISTS "${PS2X_VITA_PREFIX}/include/SDL2/SDL.h")
+-        message(FATAL_ERROR
+-            "Missing SDL2 headers under ${PS2X_VITA_PREFIX}/include/SDL2. "
+-            "Quenom/raylib-5.5-vita requires SDL2 with PVR support installed into VitaSDK.")
+-    endif()
+-
+-    if(NOT EXISTS "${PS2X_VITA_LIBRARY_DIR}")
+-        message(FATAL_ERROR "Missing Vita library directory: ${PS2X_VITA_LIBRARY_DIR}")
+-    endif()
+-
+-    function(ps2x_find_vita_library out_var library_name)
+-        string(MAKE_C_IDENTIFIER "${library_name}" library_id)
+-        set(cache_var "PS2X_VITA_LIB_${library_id}")
+-
+-        find_library(${cache_var}
+-            NAMES "${library_name}" "${library_name}.a" "lib${library_name}.a"
+-            PATHS "${PS2X_VITA_LIBRARY_DIR}"
+-            NO_DEFAULT_PATH
+-        )
+-
+-        if(NOT ${cache_var})
+-            message(FATAL_ERROR
+-                "Could not find Vita library '${library_name}' under ${PS2X_VITA_LIBRARY_DIR}. "
+-                "Install Quenom/raylib-5.5-vita and its SDL2/PVR dependencies into VitaSDK first.")
+-        endif()
+-
+-        set(${out_var} "${${cache_var}}" PARENT_SCOPE)
+-    endfunction()
+-
+-    set(PS2X_VITA_RESOLVED_LIBRARIES "")
+-
+-    foreach(PS2X_VITA_LIBRARY_NAME IN LISTS PS2X_VITA_REQUIRED_LIBRARY_NAMES)
+-        ps2x_find_vita_library(PS2X_VITA_LIBRARY_PATH "${PS2X_VITA_LIBRARY_NAME}")
+-        list(APPEND PS2X_VITA_RESOLVED_LIBRARIES "${PS2X_VITA_LIBRARY_PATH}")
+-    endforeach()
+-
+-    target_compile_definitions(ps2_host_backend INTERFACE PLATFORM_VITA)
+-    target_include_directories(ps2_host_backend INTERFACE ${PS2X_VITA_INCLUDE_DIRS})
+-    target_link_libraries(ps2_host_backend INTERFACE
+-        ${PS2X_VITA_RESOLVED_LIBRARIES}
+-        m
+-        c
+-        pthread
+-    )
+-else()
+-    target_link_libraries(ps2_host_backend INTERFACE raylib)
+-
+-    if(PS2X_IS_ANDROID)
+-        target_link_libraries(ps2_host_backend INTERFACE log android)
+-    endif()
+-endif()
+-
+-if(PS2X_IS_ANDROID)
+-    set(PS2X_ENABLE_FFMPEG_DEFAULT OFF)
+-else()
+-    set(PS2X_ENABLE_FFMPEG_DEFAULT ON)
+-endif()
+-
+-option(PS2X_ENABLE_FFMPEG "Enable FFmpeg-backed MPEG video decoding" ${PS2X_ENABLE_FFMPEG_DEFAULT})
+-
+-if(NOT PS2X_ENABLE_FFMPEG)
+-    message(STATUS "FFmpeg disabled; MPEG video decode falls back to stub frames")
+-    add_library(ffmpeg INTERFACE)
+-elseif(WIN32)
+-    include(ExternalProject)
+-
+-    set(FFMPEG_PREBUILT_TAG "n7.1-241205")
+-    set(FFMPEG_PREBUILT_URL
+-        "https://github.com/System233/ffmpeg-msvc-prebuilt/releases/download/${FFMPEG_PREBUILT_TAG}/ffmpeg-${FFMPEG_PREBUILT_TAG}-lgpl-amd64-shared.zip")
+-
+-    set(FFMPEG_PREFIX_DIR "${CMAKE_BINARY_DIR}/ThirdParty/ffmpeg-prefix")
+-    set(FFMPEG_SOURCE_DIR "${FFMPEG_PREFIX_DIR}/src/ffmpeg_external")
+-    set(FFMPEG_INCLUDE_DIR "${FFMPEG_SOURCE_DIR}/include")
+-    set(FFMPEG_LIB_DIR "${FFMPEG_SOURCE_DIR}/bin")
+-    set(FFMPEG_BIN_DIR "${FFMPEG_SOURCE_DIR}/bin")
+-
+-    ExternalProject_Add(ffmpeg_external
+-        URL "${FFMPEG_PREBUILT_URL}"
+-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+-        PREFIX "${FFMPEG_PREFIX_DIR}"
+-        CONFIGURE_COMMAND ""
+-        BUILD_COMMAND ""
+-        INSTALL_COMMAND ""
+-        BUILD_BYPRODUCTS
+-        "${FFMPEG_LIB_DIR}/avcodec.lib"
+-        "${FFMPEG_LIB_DIR}/avformat.lib"
+-        "${FFMPEG_LIB_DIR}/avutil.lib"
+-        "${FFMPEG_LIB_DIR}/swresample.lib"
+-        "${FFMPEG_LIB_DIR}/swscale.lib"
+-    )
+-
+-    # Link against the import libraries shipped with the Windows DLLs.
+-    add_library(ffmpeg_avcodec STATIC IMPORTED GLOBAL)
+-    set_target_properties(ffmpeg_avcodec PROPERTIES
+-        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/avcodec.lib"
+-        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
+-    )
+-    add_dependencies(ffmpeg_avcodec ffmpeg_external)
+-
+-    add_library(ffmpeg_avformat STATIC IMPORTED GLOBAL)
+-    set_target_properties(ffmpeg_avformat PROPERTIES
+-        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/avformat.lib"
+-        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
+-    )
+-    add_dependencies(ffmpeg_avformat ffmpeg_external)
+-
+-    add_library(ffmpeg_avutil STATIC IMPORTED GLOBAL)
+-    set_target_properties(ffmpeg_avutil PROPERTIES
+-        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/avutil.lib"
+-        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
+-    )
+-    add_dependencies(ffmpeg_avutil ffmpeg_external)
+-
+-    add_library(ffmpeg_swresample STATIC IMPORTED GLOBAL)
+-    set_target_properties(ffmpeg_swresample PROPERTIES
+-        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/swresample.lib"
+-        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
+-    )
+-    add_dependencies(ffmpeg_swresample ffmpeg_external)
+-
+-    add_library(ffmpeg_swscale STATIC IMPORTED GLOBAL)
+-    set_target_properties(ffmpeg_swscale PROPERTIES
+-        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/swscale.lib"
+-        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
+-    )
+-    add_dependencies(ffmpeg_swscale ffmpeg_external)
+-
+-    add_library(ffmpeg INTERFACE)
+-    target_link_libraries(ffmpeg INTERFACE
+-        ffmpeg_avcodec
+-        ffmpeg_avformat
+-        ffmpeg_avutil
+-        ffmpeg_swresample
+-        ffmpeg_swscale
+-        bcrypt
+-        secur32
+-        ws2_32
+-        user32
+-        advapi32
+-        ole32
+-        shell32
+-    )
+-
+-    set(PS2X_FFMPEG_BIN_DIR "${FFMPEG_BIN_DIR}" CACHE INTERNAL "Directory containing FFmpeg runtime DLLs")
+-    set(PS2X_COPY_FFMPEG_DLLS_SCRIPT
+-        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CopyFfmpegDlls.cmake"
+-        CACHE INTERNAL
+-        "Script used to stage FFmpeg runtime DLLs beside executables")
+-else()
+-    find_package(PkgConfig REQUIRED)
+-    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET GLOBAL
+-        libavcodec
+-        libavformat
+-        libavutil
+-        libswresample
+-        libswscale
+-    )
+-
+-    add_library(ffmpeg INTERFACE)
+-    target_link_libraries(ffmpeg INTERFACE PkgConfig::FFMPEG)
+-endif()
+-
+-function(ps2x_stage_ffmpeg_runtime_dlls target_name)
+-    if(NOT WIN32)
+-        return()
+-    endif()
+-
+-    if(NOT PS2X_FFMPEG_BIN_DIR OR NOT PS2X_COPY_FFMPEG_DLLS_SCRIPT)
+-        return()
+-    endif()
+-
+-    if(TARGET ffmpeg_external)
+-        add_dependencies(${target_name} ffmpeg_external)
+-    endif()
+-
+-    add_custom_command(
+-        TARGET ${target_name} POST_BUILD
+-        COMMAND "${CMAKE_COMMAND}"
+-        "-Dsource_dir=${PS2X_FFMPEG_BIN_DIR}"
+-        "-Ddest_dir=$<TARGET_FILE_DIR:${target_name}>"
+-        -P "${PS2X_COPY_FFMPEG_DLLS_SCRIPT}"
+-        VERBATIM
+-    )
+-endfunction()
+-
+-add_library(ps2_runtime STATIC
+-    src/lib/game_overrides.cpp
+-    src/lib/gs/ps2_gif_arbiter.cpp
+-    src/lib/ps2_audio.cpp
+-    src/lib/ps2_audio_vag.cpp
+-    src/lib/gs/ps2_gs_memory.cpp
+-    src/lib/gs/gs_frontend.cpp
+-    src/lib/gs/gs_cpu_backend.cpp
+-    src/lib/gs/er142_gs_capture.cpp
+-    src/lib/gs/er141_gs_thread.cpp
+-    src/lib/ps2_iop_host.cpp
+-    src/lib/ps2_memory.cpp
+-    src/lib/ps2_pad.cpp
+-    src/lib/ps2_host_pads.cpp
+-    src/lib/ps2_rom_device.cpp
+-    src/lib/ps2_vfs.cpp
+-    src/lib/ps2_runtime.cpp
+-    src/lib/ps2_vif1_interpreter.cpp
+-    src/lib/vu/ps2_vu1_core.cpp
+-    src/lib/vu/ps2_vu1_upper.cpp
+-    src/lib/vu/ps2_vu1_lower.cpp
+-    src/lib/vu/er139_vu1_capture.cpp
+-    src/lib/vu/ps2_vu1_recomp.cpp
+-    src/lib/games_database.cpp
+-)
+-
+-if(PS2X_ENABLE_RUNTIME_LOGS)
+-    target_compile_definitions(ps2_runtime PUBLIC
+-        PS2_RUNTIME_LOGS=1
+-    )
+-endif()
+-
+-if(PS2X_ENABLE_AGRESSIVE_LOGS)
+-    target_compile_definitions(ps2_runtime PUBLIC
+-        AGRESSIVE_LOGS=1
+-        PS2_FUNCTION_LOG_TRACKER=1
+-    )
+-endif()
+-
+-if(PS2X_ENABLE_IOP_RPC_TRACE)
+-    target_compile_definitions(ps2_runtime PUBLIC
+-        PS2X_ENABLE_IOP_RPC_TRACE=1
+-    )
+-else()
+-    target_compile_definitions(ps2_runtime PUBLIC
+-        PS2X_ENABLE_IOP_RPC_TRACE=0
+-    )
+-endif()
+-
+-if(PS2X_STRICT_RETURN_DIAGNOSTICS)
+-    target_compile_definitions(ps2_runtime PUBLIC
+-        PS2X_STRICT_RETURN_DIAGNOSTICS=1
+-    )
+-endif()
+-
+-target_compile_definitions(ps2_runtime PRIVATE
+-    PS2X_HAS_FFMPEG=$<BOOL:${PS2X_ENABLE_FFMPEG}>
+-)
+-
+-file(GLOB_RECURSE KERNEL_SRC_FILES CONFIGURE_DEPENDS
+-    "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel/*.cpp"
+-)
+-
+-target_sources(ps2_runtime PRIVATE
+-    ${KERNEL_SRC_FILES}
+-)
+-
+-file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
+-    "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
+-)
+-
+-set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
+-set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+-
+-if(EXISTS "${RUNNER_MAIN_CPP}")
+-    list(APPEND RUNNER_SRC_FILES "${RUNNER_MAIN_CPP}")
+-elseif(EXISTS "${ROOT_MAIN_CPP}")
+-    list(APPEND RUNNER_SRC_FILES "${ROOT_MAIN_CPP}")
+-endif()
+-
+-if(PS2X_IS_ANDROID)
+-    add_library(ps2EntryRunner SHARED
+-        ${RUNNER_SRC_FILES}
+-    )
+-
+-    target_link_options(ps2EntryRunner PRIVATE "-Wl,--undefined=ANativeActivity_onCreate")
+-else()
+-    add_executable(ps2EntryRunner
+-        ${RUNNER_SRC_FILES}
+-    )
+-endif()
+-
+-if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
+-    set_target_properties(ps2EntryRunner PROPERTIES
+-        UNITY_BUILD ON
+-        UNITY_BUILD_BATCH_SIZE "${PS2X_RUNNER_UNITY_BUILD_BATCH_SIZE}"
+-    )
+-endif()
+-
+-if(PS2X_ENABLE_RUNNER_PCH)
+-    set(PS2X_RUNNER_PCH_HEADERS
+-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
+-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h"
+-    )
+-
+-    foreach(PS2X_RUNNER_GENERATED_HEADER IN ITEMS
+-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_functions.h"
+-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_stubs.h")
+-        if(EXISTS "${PS2X_RUNNER_GENERATED_HEADER}")
+-            list(APPEND PS2X_RUNNER_PCH_HEADERS "${PS2X_RUNNER_GENERATED_HEADER}")
+-        endif()
+-    endforeach()
+-
+-    list(APPEND PS2X_RUNNER_PCH_HEADERS
+-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_syscalls.h"
+-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_stubs.h"
+-    )
+-
+-    target_precompile_headers(ps2EntryRunner PRIVATE ${PS2X_RUNNER_PCH_HEADERS})
+-endif()
+-
+-if(PS2X_DEFAULT_BOOT_ELF_DEFINE)
+-    target_compile_definitions(ps2EntryRunner PRIVATE
+-        PS2X_DEFAULT_BOOT_ELF="${PS2X_DEFAULT_BOOT_ELF_DEFINE}"
+-    )
+-endif()
+-
+-if(MSVC)
+-    target_compile_options(ps2EntryRunner PRIVATE /FS)
+-endif()
+-
+-target_include_directories(ps2_runtime PUBLIC
+-    ${CMAKE_CURRENT_SOURCE_DIR}/include
+-    ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel
+-)
+-
+-target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+-if(WIN32)
+-    # ER-178 local (Ringsmith): native pads (Sony over HID; XInput is loaded at run time)
+-    target_link_libraries(ps2_runtime PUBLIC hid setupapi)
+-endif()
+-target_link_libraries(ps2EntryRunner
+-    PRIVATE
+-    ps2_runtime
+-)
+-
+-if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+-    target_sources(ps2EntryRunner PRIVATE
+-        src/lib/ps2_debug_panel.cpp
+-    )
+-    target_link_libraries(ps2EntryRunner PRIVATE rlImGui imgui)
+-    target_compile_definitions(ps2EntryRunner PRIVATE PS2X_ENABLE_DEBUG_UI=1)
+-endif()
+-
+-ps2x_stage_ffmpeg_runtime_dlls(ps2EntryRunner)
+-
+-if(PS2X_IS_VITA)
+-    set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1") 
+-    set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
+-
+-    if(PS2X_VITA_CREATE_PACKAGE)
+-        set(PS2X_VITA_VPK_FILES "")
+-
+-        foreach(PS2X_VITA_MODULE IN ITEMS
+-            libgpu_es4_ext.suprx
+-            libIMGEGL.suprx
+-            libGLESv2.suprx
+-            libpvrPSP2_WSEGL.suprx
+-            libGL.suprx)
+-            set(PS2X_VITA_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/vita/module/${PS2X_VITA_MODULE}")
+-
+-            if(EXISTS "${PS2X_VITA_MODULE_PATH}")
+-                list(APPEND PS2X_VITA_VPK_FILES FILE "${PS2X_VITA_MODULE_PATH}" "module/${PS2X_VITA_MODULE}")
+-            else()
+-                message(WARNING
+-                    "Missing ${PS2X_VITA_MODULE_PATH}; the vpk will rely on ur0:data/external/ for it")
+-            endif()
+-        endforeach()
+-
+-        vita_create_self(eboot.bin ps2EntryRunner UNSAFE)
+-        vita_create_vpk(ps2EntryRunner.vpk ${PS2X_VITA_TITLEID} eboot.bin
+-            VERSION ${PS2X_VITA_VERSION}
+-            NAME ${PS2X_VITA_APP_NAME}
+-            ${PS2X_VITA_VPK_FILES}
+-        )
+-    endif()
+-endif()
+-
+-if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+-    EnableFastReleaseMode(ps2_runtime)
+-    EnableFastReleaseMode(ps2EntryRunner)
+-
+-    # ER-104 local (Ringsmith): PS2X_RUNTIME_OB2=ON inlines small helpers in the runtime library (RelWithDebInfo
+-    # defaults to /Ob1); /fp:precise and every other flag stay as they are, so no result changes, only host time.
+-    option(PS2X_RUNTIME_OB2 "Compile ps2_runtime with /Ob2 in RelWithDebInfo" OFF)
+-    if(MSVC AND PS2X_RUNTIME_OB2)
+-        target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/Ob2>)
+-    endif()
+-
+-    if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
+-        if(MSVC)
+-            target_link_options(ps2EntryRunner PRIVATE
+-                $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/SUBSYSTEM:WINDOWS>
+-                $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/ENTRY:mainCRTStartup>
+-            )
+-        elseif(MINGW)
+-            target_link_options(ps2EntryRunner PRIVATE
+-                $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-mwindows>
+-            )
+-        endif()
+-    endif()
+-endif()
+-
+-# ER-142 local (Ringsmith): offline replay of a GS capture through the same ps2_runtime library (same objects, same
+-# flags as the game). Not built by default: cmake --build <dir> --target er142_gs_replay
+-add_executable(er142_gs_replay EXCLUDE_FROM_ALL tools/er142_gs_replay.cpp)
+-target_link_libraries(er142_gs_replay PRIVATE ps2_runtime)
+-if(MSVC)
+-    target_link_options(er142_gs_replay PRIVATE "/FORCE:MULTIPLE")
+-endif()
+-
+-# ER-276 local (Ringsmith): random-primitive fuzzer, Software against ER-144's shared exact kernel (the same
+-# ps2_runtime). Not built by default: cmake --build <dir> --target er276_gs_fuzz
+-add_executable(er276_gs_fuzz EXCLUDE_FROM_ALL tools/er276_gs_fuzz.cpp)
+-target_link_libraries(er276_gs_fuzz PRIVATE ps2_runtime)
+-if(MSVC)
+-    target_link_options(er276_gs_fuzz PRIVATE "/FORCE:MULTIPLE")
+-endif()
+-
+-# ER-277 local (Ringsmith): the Hardware GS renderer's Vulkan host (docs/gs_compute_design.md 2.4; PS2X_GS_RENDERER=
+-# hardware at run time, Software stays the default). Third-party code only through FetchContent, pinned to the
+-# vulkan-sdk-1.4.341.0 tags (commits below): Vulkan-Headers (Apache-2.0 OR MIT), volk (MIT; loads vulkan-1.dll at run
+-# time, no import library), glslang (BSD-3-Clause / BSD-2-Clause / MIT / Apache-2.0, its Bison parser GPL-3.0-or-later
+-# with the Bison exception; a build-time shader compiler only, nothing of it is linked into the game). The SPIR-V is
+-# generated into the build tree and embedded as headers; it is never committed.
+-option(PS2X_GS_HARDWARE "Build the Hardware GS renderer (Vulkan compute, ER-277)" ON)
+-if(PS2X_GS_HARDWARE AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+-    FetchContent_Declare(vulkan_headers
+-        GIT_REPOSITORY "https://github.com/KhronosGroup/Vulkan-Headers.git"
+-        GIT_TAG b5c8f996196ba4aa6d8f97e52b5d3b6e70f7e4e2) # vulkan-sdk-1.4.341.0
+-    FetchContent_Declare(volk
+-        GIT_REPOSITORY "https://github.com/zeux/volk.git"
+-        GIT_TAG d979819fd03de3a7606d6e23d6ff4968942599da) # vulkan-sdk-1.4.341.0
+-    FetchContent_Declare(glslang
+-        GIT_REPOSITORY "https://github.com/KhronosGroup/glslang.git"
+-        GIT_TAG f0bd0257c308b9a26562c1a30c4748a0219cc951) # vulkan-sdk-1.4.341.0
+-    FetchContent_GetProperties(vulkan_headers)
+-    if(NOT vulkan_headers_POPULATED)
+-        FetchContent_Populate(vulkan_headers)
+-    endif()
+-    FetchContent_GetProperties(volk)
+-    if(NOT volk_POPULATED)
+-        FetchContent_Populate(volk)
+-    endif()
+-    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+-    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+-    set(ENABLE_GLSLANG_BINARIES ON CACHE BOOL "" FORCE)
+-    set(ENABLE_GLSLANG_JS OFF CACHE BOOL "" FORCE)
+-    set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+-    set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+-    set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
+-    set(ENABLE_PCH OFF CACHE BOOL "" FORCE)
+-    FetchContent_MakeAvailable(glslang)
+-
+-    add_library(ps2x_volk STATIC "${volk_SOURCE_DIR}/volk.c")
+-    target_include_directories(ps2x_volk PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
+-    target_compile_definitions(ps2x_volk PUBLIC VK_NO_PROTOTYPES)
+-
+-    # Each compute shader becomes er277_spv_<name>.h (a uint32_t array) in the build tree.
+-    set(ER277_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gs")
+-    set(ER277_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/er277_shaders")
+-    file(MAKE_DIRECTORY "${ER277_SHADER_OUT}")
+-    set(ER277_SHADER_DEPS
+-        "${ER277_SHADER_SRC}/gs_common.glsl"
+-        "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu/gs_softfloat.h"
+-        "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu/gs_exact_kernel.h")
+-    set(ER277_SHADER_HEADERS "")
+-    foreach(ER277_NAME gs_sftest gs_upload gs_copy gs_readback gs_clear gs_clut gs_draw)
+-        set(ER277_OUT "${ER277_SHADER_OUT}/er277_spv_${ER277_NAME}.h")
+-        add_custom_command(OUTPUT "${ER277_OUT}"
+-            COMMAND glslang-standalone -V --target-env vulkan1.3
+-                    -I${ER277_SHADER_SRC} -I${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu
+-                    --vn er277_spv_${ER277_NAME} -o "${ER277_OUT}" "${ER277_SHADER_SRC}/${ER277_NAME}.comp"
+-            DEPENDS glslang-standalone "${ER277_SHADER_SRC}/${ER277_NAME}.comp" ${ER277_SHADER_DEPS}
+-            COMMENT "ER-277 shader ${ER277_NAME}.comp"
+-            VERBATIM)
+-        list(APPEND ER277_SHADER_HEADERS "${ER277_OUT}")
+-    endforeach()
+-    add_custom_target(er277_shaders DEPENDS ${ER277_SHADER_HEADERS})
+-
+-    target_sources(ps2_runtime PRIVATE src/lib/gs/gpu/gs_gpu_backend.cpp src/lib/gs/gpu/er277_vk.cpp)
+-    add_dependencies(ps2_runtime er277_shaders)
+-    target_include_directories(ps2_runtime PRIVATE "${ER277_SHADER_OUT}")
+-    target_link_libraries(ps2_runtime PUBLIC ps2x_volk)
+-    target_compile_definitions(ps2_runtime PUBLIC PS2X_GS_HARDWARE=1)
+-endif()
+-
+-# ER-257 local (Ringsmith): VU1 run replay (ER-139's capture; links the same ps2_runtime as the game). Not built by
+-# default: cmake --build <dir> --target er139_vu1_replay
+-add_executable(er139_vu1_replay EXCLUDE_FROM_ALL tools/er139_vu1_replay.cpp)
+-target_include_directories(er139_vu1_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu)
+-target_link_libraries(er139_vu1_replay PRIVATE ps2_runtime)
+-if(MSVC)
+-    target_link_options(er139_vu1_replay PRIVATE "/FORCE:MULTIPLE")
+-endif()
+-
+-# ER-258 local (Ringsmith): the VU1 tests (shared exact helpers, recompiler runtime, upstream's VU1 interpreter tests)
+-# built with the game's own runtime flags and linked against the same ps2_runtime. Not built by default:
+-# cmake --build <dir> --target er139_vu1_tests
+-add_executable(er139_vu1_tests EXCLUDE_FROM_ALL
+-    tools/er139_vu1_tests_main.cpp
+-    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_tests.cpp
+-    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_exact_tests.cpp
+-    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_recomp_tests.cpp
+-    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_bench.cpp
+-    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_fast_tests.cpp # ER-260 local
+-)
+-target_include_directories(er139_vu1_tests PRIVATE
+-    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/include
+-    ${CMAKE_CURRENT_SOURCE_DIR}/src/lib
+-)
+-target_link_libraries(er139_vu1_tests PRIVATE ps2_runtime)
+-if(MSVC)
+-    target_link_options(er139_vu1_tests PRIVATE "/FORCE:MULTIPLE" "/STACK:8388608")
+-endif()
+-
+-# ER-258 local (Ringsmith): translated VU1 programs (generated by ER-259's tools/recomp/vu1recomp, outside git) are
+-# compiled into the game and the VU1 replay tool from src/runner_vu1/; without files there nothing is registered.
+-file(GLOB PS2X_RUNNER_VU1_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/runner_vu1/*.cpp")
+-if(PS2X_RUNNER_VU1_SRC)
+-    # ER-259 local (Ringsmith): the generated files build as their own object library, so each keeps its own
+-    # #pragma fenv_access (on) (no unity build, no precompiled header) and gets /Ob2 (the game's runner uses /Ob1);
+-    # /fp:precise and every other flag as the runtime's. ER-145's LTCG / AVX2 study options are mirrored below.
+-    add_library(ps2_runner_vu1 OBJECT ${PS2X_RUNNER_VU1_SRC})
+-    target_include_directories(ps2_runner_vu1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu)
+-    target_link_libraries(ps2_runner_vu1 PRIVATE ps2_runtime)
+-    if(MSVC)
+-        target_compile_options(ps2_runner_vu1 PRIVATE $<$<CONFIG:RelWithDebInfo>:/Ob2>)
+-    endif()
+-    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ps2_runner_vu1>)
+-    target_sources(er139_vu1_replay PRIVATE $<TARGET_OBJECTS:ps2_runner_vu1>)
+-endif()
+-
+-# ER-145 local (Ringsmith): build studies for the runtime library, both OFF by default (spike 27).
+-# PS2X_RUNTIME_LTCG=ON: ps2_runtime compiled with /GL and the game and the replay tool linked with /LTCG (whole-program
+-# optimisation of the runtime; /fp:precise and every other flag unchanged).
+-# PS2X_RUNTIME_AVX2=ON: ps2_runtime compiled with /arch:AVX2 (an EX option: the build then needs an AVX2 CPU).
+-option(PS2X_RUNTIME_LTCG "Compile ps2_runtime with /GL and link with /LTCG (RelWithDebInfo)" OFF)
+-option(PS2X_RUNTIME_AVX2 "Compile ps2_runtime with /arch:AVX2 (RelWithDebInfo)" OFF)
+-if(MSVC AND PS2X_RUNTIME_LTCG)
+-    target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/GL>)
+-    set_property(TARGET ps2_runtime APPEND PROPERTY STATIC_LIBRARY_OPTIONS $<$<CONFIG:RelWithDebInfo>:/LTCG>)
+-    target_link_options(ps2EntryRunner PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>)
+-    target_link_options(er142_gs_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>)
+-    target_link_options(er139_vu1_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>) # ER-257 local
+-    target_link_options(er139_vu1_tests PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>) # ER-258 local
+-    if(TARGET ps2_runner_vu1)
+-        target_compile_options(ps2_runner_vu1 PRIVATE $<$<CONFIG:RelWithDebInfo>:/GL>) # ER-259 local
+-    endif()
+-endif()
+-if(MSVC AND PS2X_RUNTIME_AVX2)
+-    target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/arch:AVX2>)
+-    if(TARGET ps2_runner_vu1)
+-        target_compile_options(ps2_runner_vu1 PRIVATE $<$<CONFIG:RelWithDebInfo>:/arch:AVX2>) # ER-259 local
+-    endif()
+-endif()
+-
+-# Work around WinAPI vs raylib symbol clash for CloseWindow on x64
+-if(MSVC)
+-    target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
+-endif()
+-
+-# Vita: Work around for GCC 10's LTO plugin
+-if(PS2X_IS_VITA)
+-    target_link_options(ps2EntryRunner PRIVATE "-Wl,--allow-multiple-definition")
+-    target_sources(ps2EntryRunner PRIVATE src/lib/ps2_vita_runtime.cpp)
+-    set_source_files_properties(src/lib/ps2_vita_runtime.cpp PROPERTIES
+-        SKIP_UNITY_BUILD_INCLUSION TRUE
+-        COMPILE_OPTIONS "-fno-lto"
+-    )
+-endif()
+-
+-if(PS2X_IS_ANDROID)
+-    target_sources(ps2EntryRunner PRIVATE src/lib/ps2_android_runtime.cpp)
+-endif()
+-
+-install(TARGETS ps2_runtime ps2EntryRunner
+-    RUNTIME DESTINATION bin
+-    LIBRARY DESTINATION lib
+-    ARCHIVE DESTINATION lib
+-)
+-
+-if(WIN32 AND PS2X_ENABLE_FFMPEG)
+-    install(DIRECTORY "${FFMPEG_BIN_DIR}/"
+-        DESTINATION bin
+-        FILES_MATCHING
+-        PATTERN "*.dll"
+-    )
+-endif()
+-
+-install(DIRECTORY include/
+-    DESTINATION include
+-)
++cmake_minimum_required(VERSION 3.20)
++
++project(PS2Runtime VERSION 0.1.0 LANGUAGES CXX)
++
++set(CMAKE_CXX_STANDARD 20)
++set(CMAKE_CXX_STANDARD_REQUIRED ON)
++
++option(PS2X_ENABLE_RUNNER_UNITY_BUILD "Build ps2EntryRunner with CMake unity build" ON)
++set(PS2X_RUNNER_UNITY_BUILD_BATCH_SIZE 32 CACHE STRING "Unity build batch size for ps2EntryRunner")
++option(PS2X_ENABLE_RUNNER_PCH "Precompile the heavy runtime headers for ps2EntryRunner" ON)
++option(PS2X_ENABLE_SCCACHE "Use sccache as compiler launcher when available" ON)
++
++option(PS2X_ENABLE_RUNTIME_LOGS "Enable PS2 runtime logs" ON)
++option(PS2X_ENABLE_AGRESSIVE_LOGS "Enable very verbose/agressive PS2 runtime logs" ON)
++option(PS2X_ENABLE_IOP_RPC_TRACE "Log unhandled IOP/SIF RPC trace suggestions" ON)
++option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
++option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
++option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
++
++if(PS2X_ENABLE_SCCACHE)
++    find_program(PS2X_SCCACHE_PROGRAM sccache)
++
++    if(PS2X_SCCACHE_PROGRAM)
++        if(CMAKE_C_COMPILER)
++            set(CMAKE_C_COMPILER_LAUNCHER "${PS2X_SCCACHE_PROGRAM}")
++        endif()
++
++        set(CMAKE_CXX_COMPILER_LAUNCHER "${PS2X_SCCACHE_PROGRAM}")
++        message(STATUS "Using sccache: ${PS2X_SCCACHE_PROGRAM}")
++    else()
++        message(STATUS "sccache not found; continuing without compiler launcher")
++    endif()
++endif()
++
++include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseMode.cmake")
++
++set(PS2X_IS_VITA OFF)
++
++if((CMAKE_C_COMPILER MATCHES "arm-vita-eabi") OR
++    (CMAKE_CXX_COMPILER MATCHES "arm-vita-eabi"))
++    set(PS2X_IS_VITA ON)
++endif()
++
++set(PS2X_IS_ANDROID OFF)
++
++if(ANDROID)
++    set(PS2X_IS_ANDROID ON)
++endif()
++
++option(PS2X_VITA_CREATE_PACKAGE "Create Vita eboot/vpk targets" ON)
++set(PS2X_VITA_APP_NAME "PS2 Retro X" CACHE STRING "Display name for the Vita bubble")
++set(PS2X_VITA_TITLEID "RANJ00001" CACHE STRING "9-character Vita title id")
++set(PS2X_VITA_VERSION "01.00" CACHE STRING "Vita app version")
++set(PS2X_DEFAULT_BOOT_ELF "" CACHE STRING "Guest ELF path passed directly to main() when argv is unavailable")
++
++if(PS2X_IS_VITA)
++    if(NOT DEFINED ENV{VITASDK})
++        message(FATAL_ERROR "VITASDK is not defined. Configure inside the VitaSDK environment or pass the Vita toolchain file.")
++    endif()
++
++    set(PS2X_VITASDK "$ENV{VITASDK}")
++
++    if(NOT EXISTS "${PS2X_VITASDK}/share/vita.cmake")
++        message(FATAL_ERROR "Could not find vita.cmake under ${PS2X_VITASDK}/share.")
++    endif()
++
++    include("${PS2X_VITASDK}/share/vita.cmake" REQUIRED)
++else()
++    include(FetchContent)
++    set(FETCHCONTENT_QUIET FALSE)
++    set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
++    set(BUILD_GAMES OFF CACHE BOOL "" FORCE)
++
++    if(PS2X_IS_ANDROID)
++        set(PLATFORM "Android" CACHE STRING "" FORCE)
++    endif()
++
++    FetchContent_Declare(
++        raylib
++        GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
++        GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
++        GIT_PROGRESS TRUE
++    )
++    FetchContent_MakeAvailable(raylib)
++
++    if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
++        FetchContent_Declare(
++            imgui
++            GIT_REPOSITORY https://github.com/ocornut/imgui.git
++            GIT_TAG "v1.92.7-docking"
++            GIT_SHALLOW TRUE
++        )
++        FetchContent_GetProperties(imgui)
++
++        if(NOT imgui_POPULATED)
++            FetchContent_Populate(imgui)
++        endif()
++
++        set(PS2X_IMGUI_SOURCE_DIR "${imgui_SOURCE_DIR}")
++
++        add_library(imgui STATIC
++            "${PS2X_IMGUI_SOURCE_DIR}/imgui.cpp"
++            "${PS2X_IMGUI_SOURCE_DIR}/imgui_draw.cpp"
++            "${PS2X_IMGUI_SOURCE_DIR}/imgui_tables.cpp"
++            "${PS2X_IMGUI_SOURCE_DIR}/imgui_widgets.cpp"
++            "${PS2X_IMGUI_SOURCE_DIR}/imgui_demo.cpp"
++        )
++        target_include_directories(imgui PUBLIC "${PS2X_IMGUI_SOURCE_DIR}")
++
++        FetchContent_Declare(
++            rlImGui
++            GIT_REPOSITORY https://github.com/raylib-extras/rlImGui.git
++            GIT_TAG "Raylib_5_5"
++            GIT_SHALLOW TRUE
++        )
++        FetchContent_GetProperties(rlImGui)
++
++        if(NOT rlimgui_POPULATED)
++            FetchContent_Populate(rlImGui)
++        endif()
++
++        set(PS2X_RLIMGUI_SOURCE_DIR "${rlimgui_SOURCE_DIR}")
++
++        add_library(rlImGui STATIC
++            "${PS2X_RLIMGUI_SOURCE_DIR}/rlImGui.cpp"
++        )
++        target_include_directories(rlImGui PUBLIC "${PS2X_RLIMGUI_SOURCE_DIR}")
++        target_link_libraries(rlImGui PUBLIC raylib imgui)
++    endif()
++endif()
++
++add_library(ps2_host_backend INTERFACE)
++
++set(PS2X_DEFAULT_BOOT_ELF_DEFINE "")
++
++if(PS2X_DEFAULT_BOOT_ELF)
++    set(PS2X_DEFAULT_BOOT_ELF_DEFINE "${PS2X_DEFAULT_BOOT_ELF}")
++    string(REPLACE "\\" "\\\\" PS2X_DEFAULT_BOOT_ELF_DEFINE "${PS2X_DEFAULT_BOOT_ELF_DEFINE}")
++    string(REPLACE "\"" "\\\"" PS2X_DEFAULT_BOOT_ELF_DEFINE "${PS2X_DEFAULT_BOOT_ELF_DEFINE}")
++endif()
++
++if(PS2X_IS_VITA)
++    set(PS2X_VITA_PREFIX "${PS2X_VITASDK}/arm-vita-eabi")
++    set(PS2X_VITA_EXTRA_INCLUDE_DIRS "" CACHE STRING "Extra include directories for Vita host dependencies")
++    set(PS2X_VITA_LIBRARY_DIR "${PS2X_VITA_PREFIX}/lib")
++    set(PS2X_VITA_REQUIRED_LIBRARY_NAMES
++        raylib
++        SDL2
++        OpenSLES
++        taihen_stub
++        SceAppMgr_stub
++        SceCtrl_stub
++        SceGxm_stub
++        SceCommonDialog_stub
++        SceLibKernel_stub
++        SceAudio_stub
++        SceTouch_stub
++        SceHid_stub
++        SceMotion_stub
++        SceSysmodule_stub
++        SceIofilemgr_stub
++        SceNetCtl_stub
++        SceNet_stub
++        SceDisplay_stub
++        SceAppUtil_stub
++        SceAudioIn_stub
++        ScePower_stub
++        SceProcessmgr_stub
++        SceIme_stub
++        libIMGEGL_stub_weak
++        libgpu_es4_ext_stub_weak
++        libGLESv2_stub_weak
++        libGL_stub_weak
++        libGLESv1_CM_stub_weak
++    )
++
++    set(PS2X_VITA_INCLUDE_DIRS
++        "${PS2X_VITA_PREFIX}/include"
++    )
++
++    foreach(PS2X_VITA_OPTIONAL_INCLUDE_DIR IN ITEMS
++        "${PS2X_VITA_PREFIX}/include/raylib"
++        "${PS2X_VITA_PREFIX}/include/SDL2")
++        if(EXISTS "${PS2X_VITA_OPTIONAL_INCLUDE_DIR}")
++            list(APPEND PS2X_VITA_INCLUDE_DIRS "${PS2X_VITA_OPTIONAL_INCLUDE_DIR}")
++        endif()
++    endforeach()
++
++    if(PS2X_VITA_EXTRA_INCLUDE_DIRS)
++        list(APPEND PS2X_VITA_INCLUDE_DIRS ${PS2X_VITA_EXTRA_INCLUDE_DIRS})
++    endif()
++
++    if(NOT EXISTS "${PS2X_VITA_PREFIX}/include/SDL2/SDL.h")
++        message(FATAL_ERROR
++            "Missing SDL2 headers under ${PS2X_VITA_PREFIX}/include/SDL2. "
++            "Quenom/raylib-5.5-vita requires SDL2 with PVR support installed into VitaSDK.")
++    endif()
++
++    if(NOT EXISTS "${PS2X_VITA_LIBRARY_DIR}")
++        message(FATAL_ERROR "Missing Vita library directory: ${PS2X_VITA_LIBRARY_DIR}")
++    endif()
++
++    function(ps2x_find_vita_library out_var library_name)
++        string(MAKE_C_IDENTIFIER "${library_name}" library_id)
++        set(cache_var "PS2X_VITA_LIB_${library_id}")
++
++        find_library(${cache_var}
++            NAMES "${library_name}" "${library_name}.a" "lib${library_name}.a"
++            PATHS "${PS2X_VITA_LIBRARY_DIR}"
++            NO_DEFAULT_PATH
++        )
++
++        if(NOT ${cache_var})
++            message(FATAL_ERROR
++                "Could not find Vita library '${library_name}' under ${PS2X_VITA_LIBRARY_DIR}. "
++                "Install Quenom/raylib-5.5-vita and its SDL2/PVR dependencies into VitaSDK first.")
++        endif()
++
++        set(${out_var} "${${cache_var}}" PARENT_SCOPE)
++    endfunction()
++
++    set(PS2X_VITA_RESOLVED_LIBRARIES "")
++
++    foreach(PS2X_VITA_LIBRARY_NAME IN LISTS PS2X_VITA_REQUIRED_LIBRARY_NAMES)
++        ps2x_find_vita_library(PS2X_VITA_LIBRARY_PATH "${PS2X_VITA_LIBRARY_NAME}")
++        list(APPEND PS2X_VITA_RESOLVED_LIBRARIES "${PS2X_VITA_LIBRARY_PATH}")
++    endforeach()
++
++    target_compile_definitions(ps2_host_backend INTERFACE PLATFORM_VITA)
++    target_include_directories(ps2_host_backend INTERFACE ${PS2X_VITA_INCLUDE_DIRS})
++    target_link_libraries(ps2_host_backend INTERFACE
++        ${PS2X_VITA_RESOLVED_LIBRARIES}
++        m
++        c
++        pthread
++    )
++else()
++    target_link_libraries(ps2_host_backend INTERFACE raylib)
++
++    if(PS2X_IS_ANDROID)
++        target_link_libraries(ps2_host_backend INTERFACE log android)
++    endif()
++endif()
++
++if(PS2X_IS_ANDROID)
++    set(PS2X_ENABLE_FFMPEG_DEFAULT OFF)
++else()
++    set(PS2X_ENABLE_FFMPEG_DEFAULT ON)
++endif()
++
++option(PS2X_ENABLE_FFMPEG "Enable FFmpeg-backed MPEG video decoding" ${PS2X_ENABLE_FFMPEG_DEFAULT})
++
++if(NOT PS2X_ENABLE_FFMPEG)
++    message(STATUS "FFmpeg disabled; MPEG video decode falls back to stub frames")
++    add_library(ffmpeg INTERFACE)
++elseif(WIN32)
++    include(ExternalProject)
++
++    set(FFMPEG_PREBUILT_TAG "n7.1-241205")
++    set(FFMPEG_PREBUILT_URL
++        "https://github.com/System233/ffmpeg-msvc-prebuilt/releases/download/${FFMPEG_PREBUILT_TAG}/ffmpeg-${FFMPEG_PREBUILT_TAG}-lgpl-amd64-shared.zip")
++
++    set(FFMPEG_PREFIX_DIR "${CMAKE_BINARY_DIR}/ThirdParty/ffmpeg-prefix")
++    set(FFMPEG_SOURCE_DIR "${FFMPEG_PREFIX_DIR}/src/ffmpeg_external")
++    set(FFMPEG_INCLUDE_DIR "${FFMPEG_SOURCE_DIR}/include")
++    set(FFMPEG_LIB_DIR "${FFMPEG_SOURCE_DIR}/bin")
++    set(FFMPEG_BIN_DIR "${FFMPEG_SOURCE_DIR}/bin")
++
++    ExternalProject_Add(ffmpeg_external
++        URL "${FFMPEG_PREBUILT_URL}"
++        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
++        PREFIX "${FFMPEG_PREFIX_DIR}"
++        CONFIGURE_COMMAND ""
++        BUILD_COMMAND ""
++        INSTALL_COMMAND ""
++        BUILD_BYPRODUCTS
++        "${FFMPEG_LIB_DIR}/avcodec.lib"
++        "${FFMPEG_LIB_DIR}/avformat.lib"
++        "${FFMPEG_LIB_DIR}/avutil.lib"
++        "${FFMPEG_LIB_DIR}/swresample.lib"
++        "${FFMPEG_LIB_DIR}/swscale.lib"
++    )
++
++    # Link against the import libraries shipped with the Windows DLLs.
++    add_library(ffmpeg_avcodec STATIC IMPORTED GLOBAL)
++    set_target_properties(ffmpeg_avcodec PROPERTIES
++        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/avcodec.lib"
++        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
++    )
++    add_dependencies(ffmpeg_avcodec ffmpeg_external)
++
++    add_library(ffmpeg_avformat STATIC IMPORTED GLOBAL)
++    set_target_properties(ffmpeg_avformat PROPERTIES
++        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/avformat.lib"
++        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
++    )
++    add_dependencies(ffmpeg_avformat ffmpeg_external)
++
++    add_library(ffmpeg_avutil STATIC IMPORTED GLOBAL)
++    set_target_properties(ffmpeg_avutil PROPERTIES
++        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/avutil.lib"
++        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
++    )
++    add_dependencies(ffmpeg_avutil ffmpeg_external)
++
++    add_library(ffmpeg_swresample STATIC IMPORTED GLOBAL)
++    set_target_properties(ffmpeg_swresample PROPERTIES
++        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/swresample.lib"
++        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
++    )
++    add_dependencies(ffmpeg_swresample ffmpeg_external)
++
++    add_library(ffmpeg_swscale STATIC IMPORTED GLOBAL)
++    set_target_properties(ffmpeg_swscale PROPERTIES
++        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/swscale.lib"
++        INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
++    )
++    add_dependencies(ffmpeg_swscale ffmpeg_external)
++
++    add_library(ffmpeg INTERFACE)
++    target_link_libraries(ffmpeg INTERFACE
++        ffmpeg_avcodec
++        ffmpeg_avformat
++        ffmpeg_avutil
++        ffmpeg_swresample
++        ffmpeg_swscale
++        bcrypt
++        secur32
++        ws2_32
++        user32
++        advapi32
++        ole32
++        shell32
++    )
++
++    set(PS2X_FFMPEG_BIN_DIR "${FFMPEG_BIN_DIR}" CACHE INTERNAL "Directory containing FFmpeg runtime DLLs")
++    set(PS2X_COPY_FFMPEG_DLLS_SCRIPT
++        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CopyFfmpegDlls.cmake"
++        CACHE INTERNAL
++        "Script used to stage FFmpeg runtime DLLs beside executables")
++else()
++    find_package(PkgConfig REQUIRED)
++    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET GLOBAL
++        libavcodec
++        libavformat
++        libavutil
++        libswresample
++        libswscale
++    )
++
++    add_library(ffmpeg INTERFACE)
++    target_link_libraries(ffmpeg INTERFACE PkgConfig::FFMPEG)
++endif()
++
++function(ps2x_stage_ffmpeg_runtime_dlls target_name)
++    if(NOT WIN32)
++        return()
++    endif()
++
++    if(NOT PS2X_FFMPEG_BIN_DIR OR NOT PS2X_COPY_FFMPEG_DLLS_SCRIPT)
++        return()
++    endif()
++
++    if(TARGET ffmpeg_external)
++        add_dependencies(${target_name} ffmpeg_external)
++    endif()
++
++    add_custom_command(
++        TARGET ${target_name} POST_BUILD
++        COMMAND "${CMAKE_COMMAND}"
++        "-Dsource_dir=${PS2X_FFMPEG_BIN_DIR}"
++        "-Ddest_dir=$<TARGET_FILE_DIR:${target_name}>"
++        -P "${PS2X_COPY_FFMPEG_DLLS_SCRIPT}"
++        VERBATIM
++    )
++endfunction()
++
++add_library(ps2_runtime STATIC
++    src/lib/game_overrides.cpp
++    src/lib/gs/ps2_gif_arbiter.cpp
++    src/lib/ps2_audio.cpp
++    src/lib/ps2_audio_vag.cpp
++    src/lib/gs/ps2_gs_memory.cpp
++    src/lib/gs/gs_frontend.cpp
++    src/lib/gs/gs_cpu_backend.cpp
++    src/lib/gs/er142_gs_capture.cpp
++    src/lib/gs/er141_gs_thread.cpp
++    src/lib/ps2_iop_host.cpp
++    src/lib/ps2_memory.cpp
++    src/lib/ps2_pad.cpp
++    src/lib/ps2_host_pads.cpp
++    src/lib/ps2_rom_device.cpp
++    src/lib/ps2_vfs.cpp
++    src/lib/ps2_runtime.cpp
++    src/lib/ps2_vif1_interpreter.cpp
++    src/lib/vu/ps2_vu1_core.cpp
++    src/lib/vu/ps2_vu1_upper.cpp
++    src/lib/vu/ps2_vu1_lower.cpp
++    src/lib/vu/er139_vu1_capture.cpp
++    src/lib/vu/ps2_vu1_recomp.cpp
++    src/lib/games_database.cpp
++)
++
++if(PS2X_ENABLE_RUNTIME_LOGS)
++    target_compile_definitions(ps2_runtime PUBLIC
++        PS2_RUNTIME_LOGS=1
++    )
++endif()
++
++if(PS2X_ENABLE_AGRESSIVE_LOGS)
++    target_compile_definitions(ps2_runtime PUBLIC
++        AGRESSIVE_LOGS=1
++        PS2_FUNCTION_LOG_TRACKER=1
++    )
++endif()
++
++if(PS2X_ENABLE_IOP_RPC_TRACE)
++    target_compile_definitions(ps2_runtime PUBLIC
++        PS2X_ENABLE_IOP_RPC_TRACE=1
++    )
++else()
++    target_compile_definitions(ps2_runtime PUBLIC
++        PS2X_ENABLE_IOP_RPC_TRACE=0
++    )
++endif()
++
++if(PS2X_STRICT_RETURN_DIAGNOSTICS)
++    target_compile_definitions(ps2_runtime PUBLIC
++        PS2X_STRICT_RETURN_DIAGNOSTICS=1
++    )
++endif()
++
++target_compile_definitions(ps2_runtime PRIVATE
++    PS2X_HAS_FFMPEG=$<BOOL:${PS2X_ENABLE_FFMPEG}>
++)
++
++file(GLOB_RECURSE KERNEL_SRC_FILES CONFIGURE_DEPENDS
++    "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel/*.cpp"
++)
++
++target_sources(ps2_runtime PRIVATE
++    ${KERNEL_SRC_FILES}
++)
++
++file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
++    "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
++)
++
++set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
++set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
++
++if(EXISTS "${RUNNER_MAIN_CPP}")
++    list(APPEND RUNNER_SRC_FILES "${RUNNER_MAIN_CPP}")
++elseif(EXISTS "${ROOT_MAIN_CPP}")
++    list(APPEND RUNNER_SRC_FILES "${ROOT_MAIN_CPP}")
++endif()
++
++if(PS2X_IS_ANDROID)
++    add_library(ps2EntryRunner SHARED
++        ${RUNNER_SRC_FILES}
++    )
++
++    target_link_options(ps2EntryRunner PRIVATE "-Wl,--undefined=ANativeActivity_onCreate")
++else()
++    add_executable(ps2EntryRunner
++        ${RUNNER_SRC_FILES}
++    )
++endif()
++
++if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
++    set_target_properties(ps2EntryRunner PROPERTIES
++        UNITY_BUILD ON
++        UNITY_BUILD_BATCH_SIZE "${PS2X_RUNNER_UNITY_BUILD_BATCH_SIZE}"
++    )
++endif()
++
++if(PS2X_ENABLE_RUNNER_PCH)
++    set(PS2X_RUNNER_PCH_HEADERS
++        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
++        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h"
++    )
++
++    foreach(PS2X_RUNNER_GENERATED_HEADER IN ITEMS
++        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_functions.h"
++        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_stubs.h")
++        if(EXISTS "${PS2X_RUNNER_GENERATED_HEADER}")
++            list(APPEND PS2X_RUNNER_PCH_HEADERS "${PS2X_RUNNER_GENERATED_HEADER}")
++        endif()
++    endforeach()
++
++    list(APPEND PS2X_RUNNER_PCH_HEADERS
++        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_syscalls.h"
++        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_stubs.h"
++    )
++
++    target_precompile_headers(ps2EntryRunner PRIVATE ${PS2X_RUNNER_PCH_HEADERS})
++endif()
++
++if(PS2X_DEFAULT_BOOT_ELF_DEFINE)
++    target_compile_definitions(ps2EntryRunner PRIVATE
++        PS2X_DEFAULT_BOOT_ELF="${PS2X_DEFAULT_BOOT_ELF_DEFINE}"
++    )
++endif()
++
++if(MSVC)
++    target_compile_options(ps2EntryRunner PRIVATE /FS)
++endif()
++
++target_include_directories(ps2_runtime PUBLIC
++    ${CMAKE_CURRENT_SOURCE_DIR}/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel
++)
++
++target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
++if(WIN32)
++    # ER-178 local (Ringsmith): native pads (Sony over HID; XInput is loaded at run time)
++    target_link_libraries(ps2_runtime PUBLIC hid setupapi)
++endif()
++target_link_libraries(ps2EntryRunner
++    PRIVATE
++    ps2_runtime
++)
++
++if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
++    target_sources(ps2EntryRunner PRIVATE
++        src/lib/ps2_debug_panel.cpp
++    )
++    target_link_libraries(ps2EntryRunner PRIVATE rlImGui imgui)
++    target_compile_definitions(ps2EntryRunner PRIVATE PS2X_ENABLE_DEBUG_UI=1)
++endif()
++
++ps2x_stage_ffmpeg_runtime_dlls(ps2EntryRunner)
++
++if(PS2X_IS_VITA)
++    set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1") 
++    set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
++
++    if(PS2X_VITA_CREATE_PACKAGE)
++        set(PS2X_VITA_VPK_FILES "")
++
++        foreach(PS2X_VITA_MODULE IN ITEMS
++            libgpu_es4_ext.suprx
++            libIMGEGL.suprx
++            libGLESv2.suprx
++            libpvrPSP2_WSEGL.suprx
++            libGL.suprx)
++            set(PS2X_VITA_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/vita/module/${PS2X_VITA_MODULE}")
++
++            if(EXISTS "${PS2X_VITA_MODULE_PATH}")
++                list(APPEND PS2X_VITA_VPK_FILES FILE "${PS2X_VITA_MODULE_PATH}" "module/${PS2X_VITA_MODULE}")
++            else()
++                message(WARNING
++                    "Missing ${PS2X_VITA_MODULE_PATH}; the vpk will rely on ur0:data/external/ for it")
++            endif()
++        endforeach()
++
++        vita_create_self(eboot.bin ps2EntryRunner UNSAFE)
++        vita_create_vpk(ps2EntryRunner.vpk ${PS2X_VITA_TITLEID} eboot.bin
++            VERSION ${PS2X_VITA_VERSION}
++            NAME ${PS2X_VITA_APP_NAME}
++            ${PS2X_VITA_VPK_FILES}
++        )
++    endif()
++endif()
++
++if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
++    EnableFastReleaseMode(ps2_runtime)
++    EnableFastReleaseMode(ps2EntryRunner)
++
++    # ER-104 local (Ringsmith): PS2X_RUNTIME_OB2=ON inlines small helpers in the runtime library (RelWithDebInfo
++    # defaults to /Ob1); /fp:precise and every other flag stay as they are, so no result changes, only host time.
++    option(PS2X_RUNTIME_OB2 "Compile ps2_runtime with /Ob2 in RelWithDebInfo" OFF)
++    if(MSVC AND PS2X_RUNTIME_OB2)
++        target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/Ob2>)
++    endif()
++
++    if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
++        if(MSVC)
++            target_link_options(ps2EntryRunner PRIVATE
++                $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/SUBSYSTEM:WINDOWS>
++                $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/ENTRY:mainCRTStartup>
++            )
++        elseif(MINGW)
++            target_link_options(ps2EntryRunner PRIVATE
++                $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-mwindows>
++            )
++        endif()
++    endif()
++endif()
++
++# ER-142 local (Ringsmith): offline replay of a GS capture through the same ps2_runtime library (same objects, same
++# flags as the game). Not built by default: cmake --build <dir> --target er142_gs_replay
++add_executable(er142_gs_replay EXCLUDE_FROM_ALL tools/er142_gs_replay.cpp)
++target_link_libraries(er142_gs_replay PRIVATE ps2_runtime)
++if(MSVC)
++    target_link_options(er142_gs_replay PRIVATE "/FORCE:MULTIPLE")
++endif()
++
++# ER-276 local (Ringsmith): random-primitive fuzzer, Software against ER-144's shared exact kernel (the same
++# ps2_runtime). Not built by default: cmake --build <dir> --target er276_gs_fuzz
++add_executable(er276_gs_fuzz EXCLUDE_FROM_ALL tools/er276_gs_fuzz.cpp)
++target_link_libraries(er276_gs_fuzz PRIVATE ps2_runtime)
++if(MSVC)
++    target_link_options(er276_gs_fuzz PRIVATE "/FORCE:MULTIPLE")
++endif()
++
++# ER-277 local (Ringsmith): the Hardware GS renderer's Vulkan host (docs/gs_compute_design.md 2.4; PS2X_GS_RENDERER=
++# hardware at run time, Software stays the default). Third-party code only through FetchContent, pinned to the
++# vulkan-sdk-1.4.341.0 tags (commits below): Vulkan-Headers (Apache-2.0 OR MIT), volk (MIT; loads vulkan-1.dll at run
++# time, no import library), glslang (BSD-3-Clause / BSD-2-Clause / MIT / Apache-2.0, its Bison parser GPL-3.0-or-later
++# with the Bison exception; a build-time shader compiler only, nothing of it is linked into the game). The SPIR-V is
++# generated into the build tree and embedded as headers; it is never committed.
++option(PS2X_GS_HARDWARE "Build the Hardware GS renderer (Vulkan compute, ER-277)" ON)
++if(PS2X_GS_HARDWARE AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
++    FetchContent_Declare(vulkan_headers
++        GIT_REPOSITORY "https://github.com/KhronosGroup/Vulkan-Headers.git"
++        GIT_TAG b5c8f996196ba4aa6d8f97e52b5d3b6e70f7e4e2) # vulkan-sdk-1.4.341.0
++    FetchContent_Declare(volk
++        GIT_REPOSITORY "https://github.com/zeux/volk.git"
++        GIT_TAG d979819fd03de3a7606d6e23d6ff4968942599da) # vulkan-sdk-1.4.341.0
++    FetchContent_Declare(glslang
++        GIT_REPOSITORY "https://github.com/KhronosGroup/glslang.git"
++        GIT_TAG f0bd0257c308b9a26562c1a30c4748a0219cc951) # vulkan-sdk-1.4.341.0
++    FetchContent_GetProperties(vulkan_headers)
++    if(NOT vulkan_headers_POPULATED)
++        FetchContent_Populate(vulkan_headers)
++    endif()
++    FetchContent_GetProperties(volk)
++    if(NOT volk_POPULATED)
++        FetchContent_Populate(volk)
++    endif()
++    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
++    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
++    set(ENABLE_GLSLANG_BINARIES ON CACHE BOOL "" FORCE)
++    set(ENABLE_GLSLANG_JS OFF CACHE BOOL "" FORCE)
++    set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
++    set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
++    set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
++    set(ENABLE_PCH OFF CACHE BOOL "" FORCE)
++    FetchContent_MakeAvailable(glslang)
++
++    add_library(ps2x_volk STATIC "${volk_SOURCE_DIR}/volk.c")
++    target_include_directories(ps2x_volk PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
++    target_compile_definitions(ps2x_volk PUBLIC VK_NO_PROTOTYPES)
++
++    # Each compute shader becomes er277_spv_<name>.h (a uint32_t array) in the build tree.
++    set(ER277_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gs")
++    set(ER277_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/er277_shaders")
++    file(MAKE_DIRECTORY "${ER277_SHADER_OUT}")
++    set(ER277_SHADER_DEPS
++        "${ER277_SHADER_SRC}/gs_common.glsl"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu/gs_softfloat.h"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu/gs_exact_kernel.h")
++    set(ER277_SHADER_HEADERS "")
++    foreach(ER277_NAME gs_sftest gs_upload gs_copy gs_readback gs_clear gs_clut gs_draw gs_draw_par gs_draw_aux) # ER-278: the last two
++        set(ER277_OUT "${ER277_SHADER_OUT}/er277_spv_${ER277_NAME}.h")
++        add_custom_command(OUTPUT "${ER277_OUT}"
++            COMMAND glslang-standalone -V --target-env vulkan1.3
++                    -I${ER277_SHADER_SRC} -I${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu
++                    --vn er277_spv_${ER277_NAME} -o "${ER277_OUT}" "${ER277_SHADER_SRC}/${ER277_NAME}.comp"
++            DEPENDS glslang-standalone "${ER277_SHADER_SRC}/${ER277_NAME}.comp" ${ER277_SHADER_DEPS}
++            COMMENT "ER-277 shader ${ER277_NAME}.comp"
++            VERBATIM)
++        list(APPEND ER277_SHADER_HEADERS "${ER277_OUT}")
++    endforeach()
++    add_custom_target(er277_shaders DEPENDS ${ER277_SHADER_HEADERS})
++
++    target_sources(ps2_runtime PRIVATE src/lib/gs/gpu/gs_gpu_backend.cpp src/lib/gs/gpu/er277_vk.cpp)
++    add_dependencies(ps2_runtime er277_shaders)
++    target_include_directories(ps2_runtime PRIVATE "${ER277_SHADER_OUT}")
++    target_link_libraries(ps2_runtime PUBLIC ps2x_volk)
++    target_compile_definitions(ps2_runtime PUBLIC PS2X_GS_HARDWARE=1)
++endif()
++
++# ER-257 local (Ringsmith): VU1 run replay (ER-139's capture; links the same ps2_runtime as the game). Not built by
++# default: cmake --build <dir> --target er139_vu1_replay
++add_executable(er139_vu1_replay EXCLUDE_FROM_ALL tools/er139_vu1_replay.cpp)
++target_include_directories(er139_vu1_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu)
++target_link_libraries(er139_vu1_replay PRIVATE ps2_runtime)
++if(MSVC)
++    target_link_options(er139_vu1_replay PRIVATE "/FORCE:MULTIPLE")
++endif()
++
++# ER-258 local (Ringsmith): the VU1 tests (shared exact helpers, recompiler runtime, upstream's VU1 interpreter tests)
++# built with the game's own runtime flags and linked against the same ps2_runtime. Not built by default:
++# cmake --build <dir> --target er139_vu1_tests
++add_executable(er139_vu1_tests EXCLUDE_FROM_ALL
++    tools/er139_vu1_tests_main.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_tests.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_exact_tests.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_recomp_tests.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_bench.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/src/ps2_vu1_fast_tests.cpp # ER-260 local
++)
++target_include_directories(er139_vu1_tests PRIVATE
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xTest/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/lib
++)
++target_link_libraries(er139_vu1_tests PRIVATE ps2_runtime)
++if(MSVC)
++    target_link_options(er139_vu1_tests PRIVATE "/FORCE:MULTIPLE" "/STACK:8388608")
++endif()
++
++# ER-258 local (Ringsmith): translated VU1 programs (generated by ER-259's tools/recomp/vu1recomp, outside git) are
++# compiled into the game and the VU1 replay tool from src/runner_vu1/; without files there nothing is registered.
++file(GLOB PS2X_RUNNER_VU1_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/runner_vu1/*.cpp")
++if(PS2X_RUNNER_VU1_SRC)
++    # ER-259 local (Ringsmith): the generated files build as their own object library, so each keeps its own
++    # #pragma fenv_access (on) (no unity build, no precompiled header) and gets /Ob2 (the game's runner uses /Ob1);
++    # /fp:precise and every other flag as the runtime's. ER-145's LTCG / AVX2 study options are mirrored below.
++    add_library(ps2_runner_vu1 OBJECT ${PS2X_RUNNER_VU1_SRC})
++    target_include_directories(ps2_runner_vu1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu)
++    target_link_libraries(ps2_runner_vu1 PRIVATE ps2_runtime)
++    if(MSVC)
++        target_compile_options(ps2_runner_vu1 PRIVATE $<$<CONFIG:RelWithDebInfo>:/Ob2>)
++    endif()
++    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ps2_runner_vu1>)
++    target_sources(er139_vu1_replay PRIVATE $<TARGET_OBJECTS:ps2_runner_vu1>)
++endif()
++
++# ER-145 local (Ringsmith): build studies for the runtime library, both OFF by default (spike 27).
++# PS2X_RUNTIME_LTCG=ON: ps2_runtime compiled with /GL and the game and the replay tool linked with /LTCG (whole-program
++# optimisation of the runtime; /fp:precise and every other flag unchanged).
++# PS2X_RUNTIME_AVX2=ON: ps2_runtime compiled with /arch:AVX2 (an EX option: the build then needs an AVX2 CPU).
++option(PS2X_RUNTIME_LTCG "Compile ps2_runtime with /GL and link with /LTCG (RelWithDebInfo)" OFF)
++option(PS2X_RUNTIME_AVX2 "Compile ps2_runtime with /arch:AVX2 (RelWithDebInfo)" OFF)
++if(MSVC AND PS2X_RUNTIME_LTCG)
++    target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/GL>)
++    set_property(TARGET ps2_runtime APPEND PROPERTY STATIC_LIBRARY_OPTIONS $<$<CONFIG:RelWithDebInfo>:/LTCG>)
++    target_link_options(ps2EntryRunner PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>)
++    target_link_options(er142_gs_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>)
++    target_link_options(er139_vu1_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>) # ER-257 local
++    target_link_options(er139_vu1_tests PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>) # ER-258 local
++    if(TARGET ps2_runner_vu1)
++        target_compile_options(ps2_runner_vu1 PRIVATE $<$<CONFIG:RelWithDebInfo>:/GL>) # ER-259 local
++    endif()
++endif()
++if(MSVC AND PS2X_RUNTIME_AVX2)
++    target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/arch:AVX2>)
++    if(TARGET ps2_runner_vu1)
++        target_compile_options(ps2_runner_vu1 PRIVATE $<$<CONFIG:RelWithDebInfo>:/arch:AVX2>) # ER-259 local
++    endif()
++endif()
++
++# Work around WinAPI vs raylib symbol clash for CloseWindow on x64
++if(MSVC)
++    target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
++endif()
++
++# Vita: Work around for GCC 10's LTO plugin
++if(PS2X_IS_VITA)
++    target_link_options(ps2EntryRunner PRIVATE "-Wl,--allow-multiple-definition")
++    target_sources(ps2EntryRunner PRIVATE src/lib/ps2_vita_runtime.cpp)
++    set_source_files_properties(src/lib/ps2_vita_runtime.cpp PROPERTIES
++        SKIP_UNITY_BUILD_INCLUSION TRUE
++        COMPILE_OPTIONS "-fno-lto"
++    )
++endif()
++
++if(PS2X_IS_ANDROID)
++    target_sources(ps2EntryRunner PRIVATE src/lib/ps2_android_runtime.cpp)
++endif()
++
++install(TARGETS ps2_runtime ps2EntryRunner
++    RUNTIME DESTINATION bin
++    LIBRARY DESTINATION lib
++    ARCHIVE DESTINATION lib
++)
++
++if(WIN32 AND PS2X_ENABLE_FFMPEG)
++    install(DIRECTORY "${FFMPEG_BIN_DIR}/"
++        DESTINATION bin
++        FILES_MATCHING
++        PATTERN "*.dll"
++    )
++endif()
++
++install(DIRECTORY include/
++    DESTINATION include
++)
+diff -ruN a/ps2xRuntime/include/runtime/gs/gs_backend.h b/ps2xRuntime/include/runtime/gs/gs_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-12-01 13:28:49.847258700 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-12-01 13:28:49.876055200 -0500
+@@ -55,4 +55,9 @@
+     {
+         return {};
+     }
++
++    // ER-278 local: make the caller's local memory (Initialize's buffer) whole before the frontend reads it directly,
++    // which only ER-141's check mode does, right after a drain. Software writes it directly (nothing to do); the
++    // Hardware backend copies back the pages its GPU commands wrote.
++    virtual void Er278SyncHostMirror() {}
+ };
+diff -ruN a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-12-01 13:28:48.413975600 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h	2026-12-01 13:28:48.444940900 -0500
+@@ -100,6 +100,9 @@
+     Er276Mode Er276GetMode() const { return m_er276Mode; }
+     static std::string Er276Report(bool reset); // the Count mode's counters (process-wide), optionally reset
+     struct Er276Env;                            // the kernel's memory hooks on this backend
++    // ER-278 local: the shared kernel's primitive record of a batch, as Er276Draw builds it (GskState, 54 words, then
++    // three GskVtx of 14 words: gs_draw.comp's layout), with the calling thread's MXCSR; for the Hardware backend.
++    void Er278Record(const GSPrimitiveBatch &batch, uint32_t *out96) const;
+ 
+ private:
+     static bool ClearFramebufferWrites(const GSContext &context);
+diff -ruN a/ps2xRuntime/shaders/gs/gs_common.glsl b/ps2xRuntime/shaders/gs/gs_common.glsl
+--- a/ps2xRuntime/shaders/gs/gs_common.glsl	2026-12-01 13:28:49.349671100 -0500
++++ b/ps2xRuntime/shaders/gs/gs_common.glsl	2026-12-01 13:28:49.376129400 -0500
+@@ -75,6 +75,27 @@
+     atomicOr(vram[i], (v << sh) & m);
+ }
+ 
++#ifdef ER278_PARALLEL
++// ER-278 local: texel reads of a primitive drawn one pixel per invocation (gs_draw_par.comp). The host runs that
++// path only when no texture page of the primitive is written by it (no feedback), and the shader only when the page
++// cache record cannot be stale for it (gs_draw_aux.comp's check), so every read returns local memory as it was when
++// the primitive started: exactly what the reference's cache returns then (design 4.5). The page of the invocation's
++// last read is kept for the record the primitive leaves behind.
++bool g_texRead = false;
++uint g_texPage = 0u;
++uint gsk_texLoad(uint a, uint n)
++{
++    g_texRead = true;
++    g_texPage = a >> 13;
++    uint w = vram[a >> 2]; // no invocation of this dispatch writes these words
++    uint sh = (a & 3u) * 8u;
++    if (n >= 4u)
++        return w;
++    if (n == 2u)
++        return (w >> sh) & 0xFFFFu;
++    return (w >> sh) & 0xFFu;
++}
++#else
+ // The texture page cache, eager (TexturePageCache::Resolve): a read of another page copies that page first.
+ uint gsk_texLoad(uint a, uint n)
+ {
+@@ -94,6 +115,7 @@
+         return (w >> sh) & 0xFFFFu;
+     return (w >> sh) & 0xFFu;
+ }
++#endif
+ 
+ uint g_clutSlot = 0u; // the CLUT version the kernel reads and writes
+ uint gsk_clut(uint i) { return clutSlots[g_clutSlot * 512u + (i & 511u)]; }
+@@ -143,3 +165,85 @@
+ {
+     return (staging[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu;
+ }
++
++// ER-278 local: one primitive record in staging (gs_draw.comp's layout): GskState (54 words, the struct's field
++// order), then three GskVtx of 14 words (x, y, z lo, z hi, r, g, b, a, fog, q, s, t, u, v); the backend's records add
++// the texture page set (16 words, one bit per 8 KiB page) at word 96, which gs_draw_aux.comp reads.
++GskVtx er278_vtx(uint w)
++{
++    GskVtx v;
++    v.x = staging[w];
++    v.y = staging[w + 1u];
++    v.z = uint64_t(staging[w + 2u]) | (uint64_t(staging[w + 3u]) << 32);
++    v.r = staging[w + 4u];
++    v.g = staging[w + 5u];
++    v.b = staging[w + 6u];
++    v.a = staging[w + 7u];
++    v.fog = staging[w + 8u];
++    v.q = staging[w + 9u];
++    v.s = staging[w + 10u];
++    v.t = staging[w + 11u];
++    v.u = staging[w + 12u];
++    v.v = staging[w + 13u];
++    return v;
++}
++
++GskState er278_state(uint w)
++{
++    GskState S;
++    S.mx = staging[w + 0u];
++    S.primType = staging[w + 1u];
++    S.iip = staging[w + 2u];
++    S.tme = staging[w + 3u];
++    S.fge = staging[w + 4u];
++    S.abe = staging[w + 5u];
++    S.fst = staging[w + 6u];
++    S.scX0 = int32_t(staging[w + 7u]);
++    S.scX1 = int32_t(staging[w + 8u]);
++    S.scY0 = int32_t(staging[w + 9u]);
++    S.scY1 = int32_t(staging[w + 10u]);
++    S.ofx = int32_t(staging[w + 11u]);
++    S.ofy = int32_t(staging[w + 12u]);
++    S.fbp = staging[w + 13u];
++    S.fbw = staging[w + 14u];
++    S.fpsm = staging[w + 15u];
++    S.fbmsk = staging[w + 16u];
++    S.zbp = staging[w + 17u];
++    S.zpsm = staging[w + 18u];
++    S.zmask = staging[w + 19u];
++    S.test = staging[w + 20u];
++    S.asel = staging[w + 21u];
++    S.bsel = staging[w + 22u];
++    S.csel = staging[w + 23u];
++    S.dsel = staging[w + 24u];
++    S.fix = staging[w + 25u];
++    S.fbaBit = staging[w + 26u];
++    S.pabe = staging[w + 27u];
++    S.fogR = staging[w + 28u];
++    S.fogG = staging[w + 29u];
++    S.fogB = staging[w + 30u];
++    S.tbp0 = staging[w + 31u];
++    S.tbw = staging[w + 32u];
++    S.tpsm = staging[w + 33u];
++    S.tcc = staging[w + 34u];
++    S.tfx = staging[w + 35u];
++    S.cpsm = staging[w + 36u];
++    S.csm = staging[w + 37u];
++    S.csa = staging[w + 38u];
++    S.ta0 = staging[w + 39u];
++    S.aem = staging[w + 40u];
++    S.ta1 = staging[w + 41u];
++    S.texW = int32_t(staging[w + 42u]);
++    S.texH = int32_t(staging[w + 43u]);
++    S.wrapU = staging[w + 44u];
++    S.wrapV = staging[w + 45u];
++    S.minU = staging[w + 46u];
++    S.maxU = staging[w + 47u];
++    S.minV = staging[w + 48u];
++    S.maxV = staging[w + 49u];
++    S.linear = staging[w + 50u];
++    S.er270 = staging[w + 51u];
++    S.er200Flip = staging[w + 52u];
++    S.er143 = staging[w + 53u];
++    return S;
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_draw.comp b/ps2xRuntime/shaders/gs/gs_draw.comp
+--- a/ps2xRuntime/shaders/gs/gs_draw.comp	2026-12-01 13:28:49.512898300 -0500
++++ b/ps2xRuntime/shaders/gs/gs_draw.comp	2026-12-01 13:28:49.542857800 -0500
+@@ -1,106 +1,82 @@
+ #version 460
+ #extension GL_GOOGLE_include_directive : require
+ // ER-277 local (Ringsmith): the shared kernel's draw on the GPU, one invocation, primitives in order (the ordered
+-// path of design 5.3, literally). In ER-277 only the start-up self-test uses it (design 6.1 step 8): fixed synthetic
+-// primitives drawn here and by the same kernel on the CPU must leave the same local memory, CLUT and page cache.
+-// Each primitive is 96 words in staging: GskState (54 words, the struct's field order), then three GskVtx of 14 words
+-// (x, y, z lo, z hi, r, g, b, a, fog, q, s, t, u, v).
++// path of design 5.3, literally). The start-up self-test draws its fixed synthetic primitives here (design 6.1 step
++// 8). ER-278 local: the backend's ordered path too (lines, points, frame / Z formats outside the parallel path,
++// feedback, aliasing, and primitives whose page cache record is stale), one primitive per dispatch, split into ranges
++// of pixel indices [i0, i1) over the primitive's box in row-major order (the reference's loop order across the
++// dispatches), so no dispatch runs long: one GPU thread takes about 0.2 ms per pixel in soft float, and Windows resets
++// the GPU when a dispatch runs for about 2 s. i0 = 0, i1 = 0xFFFFFFFF draws whole primitives (the self-test, lines,
++// points). With condWord set it runs only when gs_draw_aux.comp's check found the record stale.
++// Each primitive is 96 words in staging (gs_common.glsl, er278_state / er278_vtx).
+ #include "gs_common.glsl"
+ 
+ layout(local_size_x = 1) in;
+ layout(push_constant) uniform Pc
+ {
+-    uint inWord, count, clutSlot;
++    uint inWord, count, clutSlot, condWord, i0, i1;
+ } pc;
+ 
+-GskVtx vtx(uint w)
+-{
+-    GskVtx v;
+-    v.x = staging[w];
+-    v.y = staging[w + 1u];
+-    v.z = uint64_t(staging[w + 2u]) | (uint64_t(staging[w + 3u]) << 32);
+-    v.r = staging[w + 4u];
+-    v.g = staging[w + 5u];
+-    v.b = staging[w + 6u];
+-    v.a = staging[w + 7u];
+-    v.fog = staging[w + 8u];
+-    v.q = staging[w + 9u];
+-    v.s = staging[w + 10u];
+-    v.t = staging[w + 11u];
+-    v.u = staging[w + 12u];
+-    v.v = staging[w + 13u];
+-    return v;
+-}
+-
+ void main()
+ {
++    if (pc.condWord != 0xFFFFFFFFu && scratch[pc.condWord] == 0u)
++        return;
+     g_clutSlot = pc.clutSlot;
++    bool whole = pc.i0 == 0u && pc.i1 == 0xFFFFFFFFu;
+     for (uint p = 0u; p < pc.count; ++p)
+     {
+         uint w = pc.inWord + p * 96u;
+-        GskState S;
+-        S.mx = staging[w + 0u];
+-        S.primType = staging[w + 1u];
+-        S.iip = staging[w + 2u];
+-        S.tme = staging[w + 3u];
+-        S.fge = staging[w + 4u];
+-        S.abe = staging[w + 5u];
+-        S.fst = staging[w + 6u];
+-        S.scX0 = int32_t(staging[w + 7u]);
+-        S.scX1 = int32_t(staging[w + 8u]);
+-        S.scY0 = int32_t(staging[w + 9u]);
+-        S.scY1 = int32_t(staging[w + 10u]);
+-        S.ofx = int32_t(staging[w + 11u]);
+-        S.ofy = int32_t(staging[w + 12u]);
+-        S.fbp = staging[w + 13u];
+-        S.fbw = staging[w + 14u];
+-        S.fpsm = staging[w + 15u];
+-        S.fbmsk = staging[w + 16u];
+-        S.zbp = staging[w + 17u];
+-        S.zpsm = staging[w + 18u];
+-        S.zmask = staging[w + 19u];
+-        S.test = staging[w + 20u];
+-        S.asel = staging[w + 21u];
+-        S.bsel = staging[w + 22u];
+-        S.csel = staging[w + 23u];
+-        S.dsel = staging[w + 24u];
+-        S.fix = staging[w + 25u];
+-        S.fbaBit = staging[w + 26u];
+-        S.pabe = staging[w + 27u];
+-        S.fogR = staging[w + 28u];
+-        S.fogG = staging[w + 29u];
+-        S.fogB = staging[w + 30u];
+-        S.tbp0 = staging[w + 31u];
+-        S.tbw = staging[w + 32u];
+-        S.tpsm = staging[w + 33u];
+-        S.tcc = staging[w + 34u];
+-        S.tfx = staging[w + 35u];
+-        S.cpsm = staging[w + 36u];
+-        S.csm = staging[w + 37u];
+-        S.csa = staging[w + 38u];
+-        S.ta0 = staging[w + 39u];
+-        S.aem = staging[w + 40u];
+-        S.ta1 = staging[w + 41u];
+-        S.texW = int32_t(staging[w + 42u]);
+-        S.texH = int32_t(staging[w + 43u]);
+-        S.wrapU = staging[w + 44u];
+-        S.wrapV = staging[w + 45u];
+-        S.minU = staging[w + 46u];
+-        S.maxU = staging[w + 47u];
+-        S.minV = staging[w + 48u];
+-        S.maxV = staging[w + 49u];
+-        S.linear = staging[w + 50u];
+-        S.er270 = staging[w + 51u];
+-        S.er200Flip = staging[w + 52u];
+-        S.er143 = staging[w + 53u];
+-        GskVtx v0 = vtx(w + 54u);
+-        GskVtx v1 = vtx(w + 68u);
+-        GskVtx v2 = vtx(w + 82u);
++        GskState S = er278_state(w);
++        GskVtx v0 = er278_vtx(w + 54u);
++        GskVtx v1 = er278_vtx(w + 68u);
++        GskVtx v2 = er278_vtx(w + 82u);
+         uint t = S.primType;
+         if (t == GSK_PRIM_SPRITE)
+-            gsk_drawSprite(S, v0, v1);
++        {
++            if (whole)
++            {
++                gsk_drawSprite(S, v0, v1);
++                continue;
++            }
++            GskSpr P = gsk_sprSetup(S, v0, v1);
++            if (P.valid == 0u || P.dx1 < P.dx0 || P.dy1 < P.dy0)
++                continue;
++            uint bw = uint(P.dx1 - P.dx0) + 1u;
++            uint total = bw * (uint(P.dy1 - P.dy0) + 1u);
++            uint end = min(pc.i1, total);
++            for (uint i = pc.i0; i < end; ++i)
++            {
++                int32_t x = P.dx0 + int32_t(i % bw);
++                int32_t y = P.dy0 + int32_t(i / bw);
++                uint32_t sampleV = 0u;
++                uint32_t rowT = 0u;
++                gsk_sprRow(S, P, y, sampleV, rowT);
++                gsk_sprPixel(S, P, v1, x, y, sampleV, rowT);
++            }
++        }
+         else if (t == GSK_PRIM_TRIANGLE || t == GSK_PRIM_TRISTRIP || t == GSK_PRIM_TRIFAN)
+-            gsk_drawTriangle(S, v0, v1, v2);
++        {
++            if (whole)
++            {
++                gsk_drawTriangle(S, v0, v1, v2);
++                continue;
++            }
++            GskTri T = gsk_triSetup(S, v0, v1, v2);
++            if (T.valid == 0u || T.maxX < T.minX || T.maxY < T.minY)
++                continue;
++            uint bw = uint(T.maxX - T.minX) + 1u;
++            uint total = bw * (uint(T.maxY - T.minY) + 1u);
++            uint end = min(pc.i1, total);
++            for (uint i = pc.i0; i < end; ++i)
++            {
++                int32_t x = T.minX + int32_t(i % bw);
++                int32_t y = T.minY + int32_t(i / bw);
++                uint32_t row0 = 0u;
++                uint32_t row1 = 0u;
++                gsk_triRow(S, T, y, row0, row1);
++                gsk_triPixel(S, T, v0, v1, v2, x, y, row0, row1);
++            }
++        }
+         else if (t == GSK_PRIM_LINE || t == GSK_PRIM_LINESTRIP)
+             gsk_drawLine(S, v0, v1);
+         else if (t == GSK_PRIM_POINT)
+diff -ruN a/ps2xRuntime/shaders/gs/gs_draw_aux.comp b/ps2xRuntime/shaders/gs/gs_draw_aux.comp
+--- a/ps2xRuntime/shaders/gs/gs_draw_aux.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_draw_aux.comp	2026-12-01 13:28:50.246137900 -0500
+@@ -0,0 +1,68 @@
++#version 460
++// ER-278 local (Ringsmith): the texture page cache record around a textured primitive of gs_draw_par.comp
++// (design 4.5). One workgroup.
++// mode 0, before the primitive: the record is stale for it when its page is one the primitive may read (the host's
++//   conservative texture page set, record words 96..111) and its 8 KiB copy differs from local memory. Then the
++//   reads before the primitive's first miss would return the old copy, so the ordered path (gs_draw.comp with
++//   condWord) draws it and gs_draw_par.comp returns. Writes the flag and clears the last-read key.
++// mode 1, after it: if it was not stale and some pixel read a texel, the record becomes the page of the last read
++//   (in the reference's read order) with a copy of local memory, which is what the reference's cache holds after
++//   such a primitive: reads hit or miss in order, nothing the primitive writes is read, so the copy taken at the
++//   last miss equals local memory (and with no miss the page is the old one, whose copy equals local memory too).
++layout(local_size_x = 256) in;
++layout(std430, set = 0, binding = 0) buffer GsVram { uint vram[]; };
++layout(std430, set = 0, binding = 2) readonly buffer GsStaging { uint staging[]; };
++layout(std430, set = 0, binding = 3) buffer GsCache { uint cacheRec[]; };
++layout(std430, set = 0, binding = 5) buffer GsScratch { uint scratch[]; };
++layout(push_constant) uniform Pc
++{
++    uint mode, inWord, flagWord, keyWord;
++} pc;
++
++shared uint s_diff;
++
++void main()
++{
++    uint t = gl_LocalInvocationID.x;
++    if (pc.mode == 0u)
++    {
++        uint base = cacheRec[0];
++        bool cand = base < 0x400000u && (base & 8191u) == 0u;
++        if (cand)
++        {
++            uint page = base >> 13;
++            cand = ((staging[pc.inWord + 96u + (page >> 5)] >> (page & 31u)) & 1u) != 0u;
++        }
++        if (t == 0u)
++            s_diff = 0u;
++        barrier();
++        if (cand)
++        {
++            uint w0 = base >> 2;
++            for (uint i = t; i < 2048u; i += 256u)
++                if (cacheRec[1u + i] != vram[w0 + i])
++                    atomicOr(s_diff, 1u);
++        }
++        barrier();
++        if (t == 0u)
++        {
++            scratch[pc.flagWord] = s_diff;
++            scratch[pc.keyWord] = 0u;
++        }
++        return;
++    }
++    // (flagWord 0xFFFFFFFF: the host proved the record fresh and skipped mode 0; the key is cleared here after use)
++    if (pc.flagWord != 0xFFFFFFFFu && scratch[pc.flagWord] != 0u)
++        return;
++    uint key = scratch[pc.keyWord];
++    barrier();
++    if (t == 0u)
++        scratch[pc.keyWord] = 0u;
++    if (key == 0u)
++        return;
++    uint page = key & 511u;
++    for (uint i = t; i < 2048u; i += 256u)
++        cacheRec[1u + i] = vram[page * 2048u + i];
++    if (t == 0u)
++        cacheRec[0] = page << 13;
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_draw_par.comp b/ps2xRuntime/shaders/gs/gs_draw_par.comp
+--- a/ps2xRuntime/shaders/gs/gs_draw_par.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_draw_par.comp	2026-12-01 13:28:50.143798200 -0500
+@@ -0,0 +1,78 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// ER-278 local (Ringsmith): one triangle or sprite of the shared kernel, one pixel per invocation (design 5.2's
++// per-pixel independence, one dispatch per primitive, in GS order). The host sends a primitive here only when its
++// pixels cannot interact through memory: a frame format of ER-143's set, a Z format of the Z set when TEST.ZTE is
++// on, the frame and Z rectangles pairwise disjoint pixel by pixel (x below FBW x 64, page span within 4 MiB; the
++// swizzle is one to one inside a page), frame and Z pages apart, and no texture page among the pages it writes.
++// Then every pixel reads and writes only its own frame / Z bits (atomic, so 16-bit neighbours sharing a word do not
++// disturb each other) and reads texels nobody writes, and the order of invocations cannot change a result.
++// Each invocation evaluates gsk_triPixel / gsk_sprPixel (the same operations as the ordered loop) for the pixels
++// i, i + stride, ... of the box in row-major order. For the texture page cache record (design 4.5) it reports the
++// last pixel that read a texel, as ((pixel index + 1) << 9) | page, with one atomicMax (the box has at most
++// 2048 x 2048 pixels, so the key fits 32 bits); gs_draw_aux.comp then sets the record from it. With flagWord set,
++// a stale record (gs_draw_aux.comp's check) makes every invocation return: the ordered path draws it instead.
++#define ER277_ATOMIC
++#define ER278_PARALLEL
++#include "gs_common.glsl"
++
++layout(local_size_x = 64) in;
++layout(push_constant) uniform Pc
++{
++    uint inWord, clutSlot, stride, flagWord, keyWord;
++} pc;
++
++void main()
++{
++    if (pc.flagWord != 0xFFFFFFFFu && scratch[pc.flagWord] != 0u)
++        return;
++    g_clutSlot = pc.clutSlot;
++    uint w = pc.inWord;
++    GskState S = er278_state(w);
++    GskVtx v0 = er278_vtx(w + 54u);
++    GskVtx v1 = er278_vtx(w + 68u);
++    GskVtx v2 = er278_vtx(w + 82u);
++    uint best = 0u;
++    if (S.primType == GSK_PRIM_SPRITE)
++    {
++        GskSpr P = gsk_sprSetup(S, v0, v1);
++        if (P.valid == 0u || P.dx1 < P.dx0 || P.dy1 < P.dy0)
++            return;
++        uint bw = uint(P.dx1 - P.dx0) + 1u;
++        uint total = bw * (uint(P.dy1 - P.dy0) + 1u);
++        for (uint i = gl_GlobalInvocationID.x; i < total; i += pc.stride)
++        {
++            int32_t x = P.dx0 + int32_t(i % bw);
++            int32_t y = P.dy0 + int32_t(i / bw);
++            uint32_t sampleV = 0u;
++            uint32_t rowT = 0u;
++            gsk_sprRow(S, P, y, sampleV, rowT);
++            g_texRead = false;
++            gsk_sprPixel(S, P, v1, x, y, sampleV, rowT);
++            if (g_texRead)
++                best = ((i + 1u) << 9) | g_texPage;
++        }
++    }
++    else
++    {
++        GskTri T = gsk_triSetup(S, v0, v1, v2);
++        if (T.valid == 0u || T.maxX < T.minX || T.maxY < T.minY)
++            return;
++        uint bw = uint(T.maxX - T.minX) + 1u;
++        uint total = bw * (uint(T.maxY - T.minY) + 1u);
++        for (uint i = gl_GlobalInvocationID.x; i < total; i += pc.stride)
++        {
++            int32_t x = T.minX + int32_t(i % bw);
++            int32_t y = T.minY + int32_t(i / bw);
++            uint32_t row0 = 0u;
++            uint32_t row1 = 0u;
++            gsk_triRow(S, T, y, row0, row1);
++            g_texRead = false;
++            gsk_triPixel(S, T, v0, v1, v2, x, y, row0, row1);
++            if (g_texRead)
++                best = ((i + 1u) << 9) | g_texPage;
++        }
++    }
++    if (best != 0u)
++        atomicMax(scratch[pc.keyWord], best);
++}
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl b/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl
+--- a/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl	2026-12-01 13:28:48.583523500 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er276_kernel_backend.inl	2026-12-01 13:28:48.613932000 -0500
+@@ -298,6 +298,125 @@
+     }
+ }
+ 
++namespace
++{
++    // ER-278 local: the primitive record of a batch (moved here unchanged from Er276Draw, which still uses it; the
++    // Hardware backend gets the same record through Er278Record).
++    void er276BuildPrim(bool er143Fast, const GSPrimitiveBatch &batch, GSCpuBackend::Er276Env::GskState &S,
++                        GSCpuBackend::Er276Env::GskVtx *V)
++    {
++        const GSDrawState &state = batch.state;
++        const auto &ctx = state.context;
++        S.mx = _mm_getcsr();
++        S.primType = static_cast<uint32_t>(state.prim.type);
++        S.iip = state.prim.iip ? 1u : 0u;
++        S.tme = state.prim.tme ? 1u : 0u;
++        S.fge = state.prim.fge ? 1u : 0u;
++        S.abe = state.prim.abe ? 1u : 0u;
++        S.fst = state.prim.fst ? 1u : 0u;
++        S.scX0 = ctx.scissor.x0;
++        S.scX1 = ctx.scissor.x1;
++        S.scY0 = ctx.scissor.y0;
++        S.scY1 = ctx.scissor.y1;
++        S.ofx = ctx.xyoffset.ofx >> 4;
++        S.ofy = ctx.xyoffset.ofy >> 4;
++        S.fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
++        S.fbw = std::max<u32>(ctx.frame.fbw, 1u);
++        S.fpsm = ctx.frame.psm;
++        S.fbmsk = ctx.frame.fbmsk;
++        S.zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
++        S.zpsm = ctx.zbuf.psm;
++        S.zmask = ctx.zbuf.zmask ? 1u : 0u;
++        S.test = static_cast<uint32_t>(ctx.test & 0x7FFFFu);
++        S.asel = static_cast<uint32_t>(ctx.alpha & 3u);
++        S.bsel = static_cast<uint32_t>((ctx.alpha >> 2) & 3u);
++        S.csel = static_cast<uint32_t>((ctx.alpha >> 4) & 3u);
++        S.dsel = static_cast<uint32_t>((ctx.alpha >> 6) & 3u);
++        S.fix = static_cast<uint32_t>((ctx.alpha >> 32) & 0xFFu);
++        S.fbaBit = ((ctx.fba & 1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24) ? 1u : 0u;
++        S.pabe = state.pabe ? 1u : 0u;
++        S.fogR = state.fogR;
++        S.fogG = state.fogG;
++        S.fogB = state.fogB;
++        S.tbp0 = ctx.tex0.tbp0;
++        S.tbw = ctx.tex0.tbw;
++        S.tpsm = ctx.tex0.psm;
++        S.tcc = ctx.tex0.tcc;
++        S.tfx = ctx.tex0.tfx;
++        S.cpsm = ctx.tex0.cpsm;
++        S.csm = ctx.tex0.csm;
++        S.csa = ctx.tex0.csa;
++        S.ta0 = state.texa.ta0;
++        S.aem = state.texa.aem ? 1u : 0u;
++        S.ta1 = state.texa.ta1;
++        S.texW = state.textureWidth;
++        S.texH = state.textureHeight;
++        S.wrapU = static_cast<uint32_t>(ctx.clamp & 3u);
++        S.wrapV = static_cast<uint32_t>((ctx.clamp >> 2) & 3u);
++        S.minU = static_cast<uint32_t>((ctx.clamp >> 4) & 0x3FFu);
++        S.maxU = static_cast<uint32_t>((ctx.clamp >> 14) & 0x3FFu);
++        S.minV = static_cast<uint32_t>((ctx.clamp >> 24) & 0x3FFu);
++        S.maxV = static_cast<uint32_t>((ctx.clamp >> 34) & 0x3FFu);
++        S.linear = state.linearFilter ? 1u : 0u;
++        S.er270 = er270ExactConstantEnabled() ? 1u : 0u;
++        S.er200Flip = er200SpriteFlipEnabled() ? 1u : 0u;
++
++        // Er143Draw's rule: does the ER-143 rasteriser draw this primitive in Software? (it decides one constant fold)
++        const bool sprite = state.prim.type == GS_PRIM_SPRITE;
++        const bool triangle = state.prim.type == GS_PRIM_TRIANGLE || state.prim.type == GS_PRIM_TRISTRIP ||
++                              state.prim.type == GS_PRIM_TRIFAN;
++        const uint32_t fpsm = ctx.frame.psm;
++        const bool frameOk = fpsm == GS_PSM_CT32 || fpsm == GS_PSM_CT24 || fpsm == GS_PSM_CT16 || fpsm == GS_PSM_CT16S;
++        const bool depthTestEnabled = ((ctx.test >> 16) & 1u) != 0u;
++        const uint32_t ztestMethod = depthTestEnabled ? static_cast<uint32_t>((ctx.test >> 17) & 3u) : 1u;
++        const bool zUsed = ztestMethod >= 2u || (depthTestEnabled && !ctx.zbuf.zmask);
++        const uint32_t zpsm = ctx.zbuf.psm;
++        const bool zOk = !zUsed || zpsm == GS_PSM_Z32 || zpsm == GS_PSM_Z24 || zpsm == GS_PSM_Z16 || zpsm == GS_PSM_Z16S;
++        bool texOk = true;
++        if (state.prim.tme)
++        {
++            switch (ctx.tex0.psm)
++            {
++            case GS_PSM_CT32: case GS_PSM_CT24: case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_T8: case GS_PSM_T4:
++            case GS_PSM_T8H: case GS_PSM_T4HL: case GS_PSM_T4HH:
++                break;
++            default:
++                texOk = false;
++            }
++        }
++        S.er143 = (er143Fast && (sprite || triangle) && frameOk && zOk && texOk) ? 1u : 0u;
++
++        for (int i = 0; i < 3; ++i)
++        {
++            const GSVertex &v = batch.vertices[static_cast<size_t>(i)];
++            std::memcpy(&V[i].x, &v.x, 4);
++            std::memcpy(&V[i].y, &v.y, 4);
++            std::memcpy(&V[i].z, &v.z, 8);
++            V[i].r = v.r;
++            V[i].g = v.g;
++            V[i].b = v.b;
++            V[i].a = v.a;
++            V[i].fog = v.fog;
++            std::memcpy(&V[i].q, &v.q, 4);
++            std::memcpy(&V[i].s, &v.s, 4);
++            std::memcpy(&V[i].t, &v.t, 4);
++            V[i].u = v.u;
++            V[i].v = v.v;
++        }
++    }
++}
++
++void GSCpuBackend::Er278Record(const GSPrimitiveBatch &batch, uint32_t *out96) const
++{
++    Er276Env::GskState S{};
++    Er276Env::GskVtx V[3];
++    er276BuildPrim(m_er143Fast, batch, S, V);
++    static_assert(sizeof(S) == 54u * 4u && sizeof(V[0]) == 14u * 4u, "gs_draw.comp record layout");
++    std::memcpy(out96, &S, sizeof(S));
++    for (int i = 0; i < 3; ++i)
++        std::memcpy(out96 + 54 + i * 14, &V[i], sizeof(V[i]));
++}
++
+ void GSCpuBackend::Er276Draw(const GSPrimitiveBatch &batch)
+ {
+     const GSDrawState &state = batch.state;
+@@ -307,61 +426,10 @@
+ 
+     Er276Env E{*this, st};
+     Er276Env::GskState S{};
+-    S.mx = _mm_getcsr();
+-    S.primType = static_cast<uint32_t>(state.prim.type);
+-    S.iip = state.prim.iip ? 1u : 0u;
+-    S.tme = state.prim.tme ? 1u : 0u;
+-    S.fge = state.prim.fge ? 1u : 0u;
+-    S.abe = state.prim.abe ? 1u : 0u;
+-    S.fst = state.prim.fst ? 1u : 0u;
+-    S.scX0 = ctx.scissor.x0;
+-    S.scX1 = ctx.scissor.x1;
+-    S.scY0 = ctx.scissor.y0;
+-    S.scY1 = ctx.scissor.y1;
+-    S.ofx = ctx.xyoffset.ofx >> 4;
+-    S.ofy = ctx.xyoffset.ofy >> 4;
+-    S.fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+-    S.fbw = std::max<u32>(ctx.frame.fbw, 1u);
+-    S.fpsm = ctx.frame.psm;
+-    S.fbmsk = ctx.frame.fbmsk;
+-    S.zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
+-    S.zpsm = ctx.zbuf.psm;
+-    S.zmask = ctx.zbuf.zmask ? 1u : 0u;
+-    S.test = static_cast<uint32_t>(ctx.test & 0x7FFFFu);
+-    S.asel = static_cast<uint32_t>(ctx.alpha & 3u);
+-    S.bsel = static_cast<uint32_t>((ctx.alpha >> 2) & 3u);
+-    S.csel = static_cast<uint32_t>((ctx.alpha >> 4) & 3u);
+-    S.dsel = static_cast<uint32_t>((ctx.alpha >> 6) & 3u);
+-    S.fix = static_cast<uint32_t>((ctx.alpha >> 32) & 0xFFu);
+-    S.fbaBit = ((ctx.fba & 1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24) ? 1u : 0u;
+-    S.pabe = state.pabe ? 1u : 0u;
+-    S.fogR = state.fogR;
+-    S.fogG = state.fogG;
+-    S.fogB = state.fogB;
+-    S.tbp0 = ctx.tex0.tbp0;
+-    S.tbw = ctx.tex0.tbw;
+-    S.tpsm = ctx.tex0.psm;
+-    S.tcc = ctx.tex0.tcc;
+-    S.tfx = ctx.tex0.tfx;
+-    S.cpsm = ctx.tex0.cpsm;
+-    S.csm = ctx.tex0.csm;
+-    S.csa = ctx.tex0.csa;
+-    S.ta0 = state.texa.ta0;
+-    S.aem = state.texa.aem ? 1u : 0u;
+-    S.ta1 = state.texa.ta1;
+-    S.texW = state.textureWidth;
+-    S.texH = state.textureHeight;
+-    S.wrapU = static_cast<uint32_t>(ctx.clamp & 3u);
+-    S.wrapV = static_cast<uint32_t>((ctx.clamp >> 2) & 3u);
+-    S.minU = static_cast<uint32_t>((ctx.clamp >> 4) & 0x3FFu);
+-    S.maxU = static_cast<uint32_t>((ctx.clamp >> 14) & 0x3FFu);
+-    S.minV = static_cast<uint32_t>((ctx.clamp >> 24) & 0x3FFu);
+-    S.maxV = static_cast<uint32_t>((ctx.clamp >> 34) & 0x3FFu);
+-    S.linear = state.linearFilter ? 1u : 0u;
+-    S.er270 = er270ExactConstantEnabled() ? 1u : 0u;
+-    S.er200Flip = er200SpriteFlipEnabled() ? 1u : 0u;
++    Er276Env::GskVtx V[3];
++    er276BuildPrim(m_er143Fast, batch, S, V); // ER-278 local: the record build moved into er276BuildPrim
+ 
+-    // Er143Draw's rule: does the ER-143 rasteriser draw this primitive in Software? (it decides one constant fold)
++    // Er143Draw's rule (as in er276BuildPrim), for the counters below
+     const bool sprite = state.prim.type == GS_PRIM_SPRITE;
+     const bool triangle = state.prim.type == GS_PRIM_TRIANGLE || state.prim.type == GS_PRIM_TRISTRIP ||
+                           state.prim.type == GS_PRIM_TRIFAN;
+@@ -372,38 +440,6 @@
+     const bool zUsed = ztestMethod >= 2u || (depthTestEnabled && !ctx.zbuf.zmask);
+     const uint32_t zpsm = ctx.zbuf.psm;
+     const bool zOk = !zUsed || zpsm == GS_PSM_Z32 || zpsm == GS_PSM_Z24 || zpsm == GS_PSM_Z16 || zpsm == GS_PSM_Z16S;
+-    bool texOk = true;
+-    if (state.prim.tme)
+-    {
+-        switch (ctx.tex0.psm)
+-        {
+-        case GS_PSM_CT32: case GS_PSM_CT24: case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_T8: case GS_PSM_T4:
+-        case GS_PSM_T8H: case GS_PSM_T4HL: case GS_PSM_T4HH:
+-            break;
+-        default:
+-            texOk = false;
+-        }
+-    }
+-    S.er143 = (m_er143Fast && (sprite || triangle) && frameOk && zOk && texOk) ? 1u : 0u;
+-
+-    Er276Env::GskVtx V[3];
+-    for (int i = 0; i < 3; ++i)
+-    {
+-        const GSVertex &v = batch.vertices[static_cast<size_t>(i)];
+-        std::memcpy(&V[i].x, &v.x, 4);
+-        std::memcpy(&V[i].y, &v.y, 4);
+-        std::memcpy(&V[i].z, &v.z, 8);
+-        V[i].r = v.r;
+-        V[i].g = v.g;
+-        V[i].b = v.b;
+-        V[i].a = v.a;
+-        V[i].fog = v.fog;
+-        std::memcpy(&V[i].q, &v.q, 4);
+-        std::memcpy(&V[i].s, &v.s, 4);
+-        std::memcpy(&V[i].t, &v.t, 4);
+-        V[i].u = v.u;
+-        V[i].v = v.v;
+-    }
+ 
+     if (st)
+     {
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-01 13:28:49.179545600 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-01 13:28:49.213958300 -0500
+@@ -9,8 +9,12 @@
+ #include "er277_spv_gs_clear.h"
+ #include "er277_spv_gs_clut.h"
+ #include "er277_spv_gs_draw.h"
++#include "er277_spv_gs_draw_par.h" // ER-278
++#include "er277_spv_gs_draw_aux.h" // ER-278
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <sstream>
+@@ -50,6 +54,8 @@
+             {"gs_clear", er277_spv_gs_clear, sizeof(er277_spv_gs_clear)},
+             {"gs_clut", er277_spv_gs_clut, sizeof(er277_spv_gs_clut)},
+             {"gs_draw", er277_spv_gs_draw, sizeof(er277_spv_gs_draw)},
++            {"gs_draw_par", er277_spv_gs_draw_par, sizeof(er277_spv_gs_draw_par)}, // ER-278
++            {"gs_draw_aux", er277_spv_gs_draw_aux, sizeof(er277_spv_gs_draw_aux)}, // ER-278
+         };
+ 
+         std::string driverVersionText(const VkPhysicalDeviceProperties &p)
+@@ -417,6 +423,7 @@
+ 
+     void VkHost::shutdown()
+     {
++        printTiming(); // ER-278
+         if (m_device)
+         {
+             vkDeviceWaitIdle(m_device);
+@@ -492,8 +499,65 @@
+                              nullptr);
+     }
+ 
++    // ER-278 local: PS2X_GS_HW_TIMING=1 (diagnostic, off by default): each dispatch runs alone in its own submission and
++    // its submit-to-signal time is measured on the host (it includes the submit and wake-up, about 0.1 ms); dispatches
++    // over PS2X_GS_HW_TIMING_MS (default 50) are printed with their push constants, and a per-pipeline summary is
++    // printed at shutdown. Everything waits, so it is slow; results are unchanged (the same commands in the same order).
++    namespace
++    {
++        struct DispatchTiming
++        {
++            bool on = false;
++            double slowMs = 50.0;
++            uint64_t count[kPipeCount]{};
++            double total[kPipeCount]{}, worst[kPipeCount]{};
++            uint32_t worstGroups[kPipeCount]{};
++            uint32_t worstPush[kPipeCount][8]{};
++            DispatchTiming()
++            {
++                const char *v = std::getenv("PS2X_GS_HW_TIMING");
++                on = v && v[0] == '1';
++                if (const char *m = std::getenv("PS2X_GS_HW_TIMING_MS"))
++                    slowMs = std::atof(m);
++            }
++        };
++        DispatchTiming &dispatchTiming()
++        {
++            static DispatchTiming d;
++            return d;
++        }
++        // ER-278: PS2X_GS_HW_DRYRUN=<file>
++        FILE *dryFile()
++        {
++            static FILE *f = []() -> FILE * {
++                const char *v = std::getenv("PS2X_GS_HW_DRYRUN");
++                return (v && v[0]) ? std::fopen(v, "w") : nullptr;
++            }();
++            return f;
++        }
++        const char *kPipeNames[kPipeCount] = {"gs_sftest", "gs_upload", "gs_copy", "gs_readback", "gs_clear",
++                                              "gs_clut", "gs_draw", "gs_draw_par", "gs_draw_aux"};
++    }
++
++    bool VkHost::dryRun() { return dryFile() != nullptr; }
++
+     void VkHost::dispatch(Pipe p, const void *push, uint32_t pushBytes, uint32_t groups)
+     {
++        if (FILE *df = dryFile())
++        {
++            uint32_t w[8] = {};
++            std::memcpy(w, push, std::min<uint32_t>(pushBytes, sizeof(w)));
++            std::fprintf(df, "D %s %u %u %u %u %u %u %u %u %u\n", kPipeNames[p], groups, w[0], w[1], w[2], w[3], w[4], w[5],
++                         w[6], w[7]);
++            m_pendingMs += (p == kPipeDraw) ? ((w[4] == 0u && w[5] == 0xFFFFFFFFu) ? 50.0 : 0.25 * static_cast<double>(w[5] - w[4]))
++                                            : 5.0;
++            if (m_pendingMs > kSubmitBudgetMs)
++                submit();
++            return;
++        }
++        DispatchTiming &dt = dispatchTiming();
++        if (dt.on)
++            submitAndWait(); // what was recorded before runs first, outside the measurement
+         VkCommandBuffer c = cmd();
+         barrier();
+         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipes[p]);
+@@ -501,10 +565,64 @@
+             vkCmdPushConstants(c, m_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes, push);
+         vkCmdDispatch(c, groups, 1, 1);
+         ++m_commands;
++        // ER-278: the submission budget. Estimated cost: an ordered draw (gs_draw, one invocation) 0.25 ms per pixel of
++        // its range (PS2X_GS_HW_TIMING measured about 0.2 ms; whole primitives, i.e. lines, points and the self-test's
++        // small ones, 50 ms); any other dispatch 5 ms (the worst measured: ER-277's ordered clear 95 ms, rare; parallel
++        // draws under 8 ms).
++        double cost = 5.0;
++        if (p == kPipeDraw && pushBytes >= 24u)
++        {
++            uint32_t w[6];
++            std::memcpy(w, push, sizeof(w));
++            cost = (w[4] == 0u && w[5] == 0xFFFFFFFFu) ? 50.0 : 0.25 * static_cast<double>(w[5] - w[4]);
++        }
++        m_pendingMs += cost;
++        if (m_pendingMs > kSubmitBudgetMs && !dt.on)
++            submit(); // no wait: the queue runs it while the host records the next commands
++        if (dt.on)
++        {
++            const auto t0 = std::chrono::steady_clock::now();
++            submitAndWait();
++            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++            uint32_t w[8] = {};
++            std::memcpy(w, push, std::min<uint32_t>(pushBytes, sizeof(w)));
++            ++dt.count[p];
++            dt.total[p] += ms;
++            if (ms > dt.worst[p])
++            {
++                dt.worst[p] = ms;
++                dt.worstGroups[p] = groups;
++                std::memcpy(dt.worstPush[p], w, sizeof(w));
++            }
++            if (ms > dt.slowMs)
++                std::fprintf(stderr, "[er278] slow dispatch: %s %.1f ms, %u groups, push %u %u %u %u %u %u %u %u\n",
++                             kPipeNames[p], ms, groups, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++        }
++    }
++
++    void VkHost::printTiming()
++    {
++        DispatchTiming &dt = dispatchTiming();
++        if (!dt.on)
++            return;
++        for (uint32_t i = 0; i < kPipeCount; ++i)
++            if (dt.count[i])
++                std::fprintf(stderr,
++                             "[er278] timing %s: %llu dispatches, %.1f ms total, mean %.3f ms, worst %.1f ms (%u groups, push %u %u %u %u %u %u %u %u)\n",
++                             kPipeNames[i], static_cast<unsigned long long>(dt.count[i]), dt.total[i],
++                             dt.total[i] / static_cast<double>(dt.count[i]), dt.worst[i], dt.worstGroups[i], dt.worstPush[i][0],
++                             dt.worstPush[i][1], dt.worstPush[i][2], dt.worstPush[i][3], dt.worstPush[i][4], dt.worstPush[i][5],
++                             dt.worstPush[i][6], dt.worstPush[i][7]);
++        std::fill(std::begin(dt.count), std::end(dt.count), 0ull); // shutdown may run twice
+     }
+ 
+     void VkHost::copy(const Buf &src, VkDeviceSize srcOff, const Buf &dst, VkDeviceSize dstOff, VkDeviceSize bytes)
+     {
++        if (FILE *df = dryFile())
++        {
++            std::fprintf(df, "C %llu\n", static_cast<unsigned long long>(bytes));
++            return;
++        }
+         if (bytes == 0u)
+             return;
+         VkCommandBuffer c = cmd();
+@@ -516,6 +634,11 @@
+ 
+     void VkHost::fill(const Buf &dst, VkDeviceSize off, VkDeviceSize bytes, uint32_t value)
+     {
++        if (FILE *df = dryFile())
++        {
++            std::fprintf(df, "F %llu\n", static_cast<unsigned long long>(bytes));
++            return;
++        }
+         if (bytes == 0u)
+             return;
+         VkCommandBuffer c = cmd();
+@@ -526,6 +649,12 @@
+ 
+     uint64_t VkHost::submit()
+     {
++        if (FILE *df = dryFile())
++        {
++            m_pendingMs = 0.0;
++            std::fprintf(df, "S\n");
++            return ++m_timelineValue;
++        }
+         if (!m_recording)
+             return m_timelineValue;
+         VkCommandBuffer c = m_cmds[m_cmdIndex];
+@@ -545,7 +674,10 @@
+         si.pCommandBuffers = &c;
+         si.signalSemaphoreCount = 1;
+         si.pSignalSemaphores = &m_timeline;
+-        vkQueueSubmit(m_queue, 1, &si, VK_NULL_HANDLE);
++        m_pendingMs = 0.0; // ER-278: the submission budget starts again
++        const VkResult sr = vkQueueSubmit(m_queue, 1, &si, VK_NULL_HANDLE);
++        if (sr != VK_SUCCESS) // ER-278 local: a lost device must not pass silently
++            std::fprintf(stderr, "[er278] vkQueueSubmit: %s\n", vkr(sr));
+         m_cmdValue[m_cmdIndex] = value;
+         m_recording = false;
+         m_commands = 0;
+@@ -555,13 +687,17 @@
+ 
+     void VkHost::wait(uint64_t value)
+     {
++        if (dryFile())
++            return;
+         if (value == 0u || !m_timeline)
+             return;
+         VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+         wi.semaphoreCount = 1;
+         wi.pSemaphores = &m_timeline;
+         wi.pValues = &value;
+-        vkWaitSemaphores(m_device, &wi, UINT64_MAX);
++        const VkResult wr = vkWaitSemaphores(m_device, &wi, UINT64_MAX);
++        if (wr != VK_SUCCESS) // ER-278 local
++            std::fprintf(stderr, "[er278] vkWaitSemaphores: %s\n", vkr(wr));
+     }
+ 
+     VkDeviceSize VkHost::stageReserve(VkDeviceSize bytes)
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-01 13:28:49.018037900 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-01 13:28:49.045001400 -0500
+@@ -32,6 +32,8 @@
+         kPipeClear,
+         kPipeClut,
+         kPipeDraw,
++        kPipeDrawPar, // ER-278: one triangle / sprite, one pixel per invocation
++        kPipeDrawAux, // ER-278: the page cache record around it
+         kPipeCount
+     };
+ 
+@@ -70,6 +72,8 @@
+         VkDeviceSize stage(const void *data, VkDeviceSize bytes);
+         VkDeviceSize stageReserve(VkDeviceSize bytes); // aligned to 16
+         static uint32_t groupsFor(uint64_t items, uint32_t local = 64u, uint32_t maxGroups = 4096u);
++        void printTiming(); // ER-278: PS2X_GS_HW_TIMING summary (er277_vk.cpp)
++        static bool dryRun(); // ER-278: PS2X_GS_HW_DRYRUN (no GPU work; commands written to a file)
+ 
+     private:
+         bool createBuffer(Buf &b, VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, std::string &why);
+@@ -99,5 +103,9 @@
+         uint64_t m_timelineValue = 0;
+         uint64_t m_submitCount = 0;
+         VkDeviceSize m_stagingHead = 0;
++        // ER-278: estimated GPU work recorded since the last submit; submitted once over the budget (Windows resets
++        // the GPU when one submission runs for about 2 s)
++        double m_pendingMs = 0.0;
++        static constexpr double kSubmitBudgetMs = 300.0;
+     };
+ }
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h b/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h	2026-12-01 13:28:48.739566700 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h	2026-12-01 13:28:48.757322100 -0500
+@@ -547,8 +547,21 @@
+     return sf32_add(sf32_add(p1, p0, mx), p2, mx);
+ }
+ 
+-GSKK_FN void gsk_drawTriangle(GskState S, GskVtx v0, GskVtx v1, GskVtx v2)
++// ER-278 local: the triangle in three parts, so the GPU can run one pixel per invocation (gs_draw_par.comp) with the
++// same operations: gsk_triSetup (everything before the loops), gsk_triRow (the per-row factors), gsk_triPixel (one
++// pixel). Every value is a pure function of its operands and the MXCSR bits, so computing a row's factors once per
++// pixel instead of once per row gives the same bits. gsk_drawTriangle runs them in the reference's loop order.
++struct GskTri
++{
++    uint32_t fx2, fy2, e0x, e0y, e1x, e1y, winding, inv;
++    uint32_t exR, exG, exB, exA, exF, exZ; // ER-270's exact-constant flags (0 / 1)
++    int32_t minX, maxX, minY, maxY;        // the box, clamped to the scissor (empty when min > max)
++    uint32_t valid;                        // 0: dropped by the |denom| < 0.001 rule
++};
++
++GSKK_FN GskTri gsk_triSetup(GskState S, GskVtx v0, GskVtx v1, GskVtx v2)
+ {
++    GskTri T;
+     uint32_t mx = S.mx;
+     uint32_t fofx = gsk_i2f(S.ofx, mx);
+     uint32_t fofy = gsk_i2f(S.ofy, mx);
+@@ -564,136 +577,177 @@
+     uint32_t mxx = sf32_maxss(fx2, sf32_maxss(fx1, fx0, mx), mx);
+     uint32_t mny = sf32_minss(fy2, sf32_minss(fy1, fy0, mx), mx);
+     uint32_t mxy = sf32_maxss(fy2, sf32_maxss(fy1, fy0, mx), mx);
+-    int32_t minX = gsk_clampInt(sf32_toI32(sf32_floor(mnx, mx), mx), S.scX0, S.scX1);
+-    int32_t maxX = gsk_clampInt(sf32_toI32(sf32_ceil(mxx, mx), mx), S.scX0, S.scX1);
+-    int32_t minY = gsk_clampInt(sf32_toI32(sf32_floor(mny, mx), mx), S.scY0, S.scY1);
+-    int32_t maxY = gsk_clampInt(sf32_toI32(sf32_ceil(mxy, mx), mx), S.scY0, S.scY1);
+-
+-    uint32_t e0x = sf32_sub(fy1, fy2, mx);
+-    uint32_t e0y = sf32_sub(fx2, fx1, mx);
+-    uint32_t e1x = sf32_sub(fy2, fy0, mx);
+-    uint32_t e1y = sf32_sub(fx0, fx2, mx);
+-    uint32_t denom = sf32_add(sf32_mul(sf32_sub(fy0, fy2, mx), e0y, mx), sf32_mul(e1y, e0x, mx), mx);
++    T.minX = gsk_clampInt(sf32_toI32(sf32_floor(mnx, mx), mx), S.scX0, S.scX1);
++    T.maxX = gsk_clampInt(sf32_toI32(sf32_ceil(mxx, mx), mx), S.scX0, S.scX1);
++    T.minY = gsk_clampInt(sf32_toI32(sf32_floor(mny, mx), mx), S.scY0, S.scY1);
++    T.maxY = gsk_clampInt(sf32_toI32(sf32_ceil(mxy, mx), mx), S.scY0, S.scY1);
++
++    T.fx2 = fx2;
++    T.fy2 = fy2;
++    T.e0x = sf32_sub(fy1, fy2, mx);
++    T.e0y = sf32_sub(fx2, fx1, mx);
++    T.e1x = sf32_sub(fy2, fy0, mx);
++    T.e1y = sf32_sub(fx0, fx2, mx);
++    uint32_t denom = sf32_add(sf32_mul(sf32_sub(fy0, fy2, mx), T.e0y, mx), sf32_mul(T.e1y, T.e0x, mx), mx);
+     uint32_t absDenom = sf32_fabs(denom);
+-    if (sf32_gt(GSK_F_MIN_DENOM, absDenom, mx))
+-        return;
+-    uint32_t winding = sf32_gt(GSK_F_ZERO, denom, mx) ? GSK_F_MONE : GSK_F_ONE;
+-    uint32_t inv = sf32_div(GSK_F_ONE, absDenom, mx);
++    T.valid = sf32_gt(GSK_F_MIN_DENOM, absDenom, mx) ? 0u : 1u;
++    T.winding = sf32_gt(GSK_F_ZERO, denom, mx) ? GSK_F_MONE : GSK_F_ONE;
++    T.inv = sf32_div(GSK_F_ONE, absDenom, mx);
+ 
+     bool ex = S.er270 != 0u;
+-    bool exR = ex && v0.r == v1.r && v1.r == v2.r;
+-    bool exG = ex && v0.g == v1.g && v1.g == v2.g;
+-    bool exB = ex && v0.b == v1.b && v1.b == v2.b;
+-    bool exA = ex && v0.a == v1.a && v1.a == v2.a;
+-    bool exF = ex && v0.fog == v1.fog && v1.fog == v2.fog;
+-    bool exZ = ex && sf64_eq(v0.z, v1.z, mx) && sf64_eq(v1.z, v2.z, mx);
+-
+-    for (int32_t y = minY; y <= maxY; ++y)
+-    {
+-        uint32_t py = sf32_add(gsk_i2f(y, mx), GSK_F_HALF, mx);
+-        uint32_t dy = sf32_sub(py, fy2, mx);
+-        uint32_t row0 = sf32_mul(dy, e0y, mx);
+-        uint32_t row1 = sf32_mul(dy, e1y, mx);
+-        for (int32_t x = minX; x <= maxX; ++x)
++    T.exR = (ex && v0.r == v1.r && v1.r == v2.r) ? 1u : 0u;
++    T.exG = (ex && v0.g == v1.g && v1.g == v2.g) ? 1u : 0u;
++    T.exB = (ex && v0.b == v1.b && v1.b == v2.b) ? 1u : 0u;
++    T.exA = (ex && v0.a == v1.a && v1.a == v2.a) ? 1u : 0u;
++    T.exF = (ex && v0.fog == v1.fog && v1.fog == v2.fog) ? 1u : 0u;
++    T.exZ = (ex && sf64_eq(v0.z, v1.z, mx) && sf64_eq(v1.z, v2.z, mx)) ? 1u : 0u;
++    return T;
++}
++
++GSKK_FN void gsk_triRow(GskState S, GskTri T, int32_t y, GSK_INOUT(uint32_t) row0, GSK_INOUT(uint32_t) row1)
++{
++    uint32_t mx = S.mx;
++    uint32_t py = sf32_add(gsk_i2f(y, mx), GSK_F_HALF, mx);
++    uint32_t dy = sf32_sub(py, T.fy2, mx);
++    row0 = sf32_mul(dy, T.e0y, mx);
++    row1 = sf32_mul(dy, T.e1y, mx);
++}
++
++// one pixel; returns false when the pixel is not covered (nothing read, nothing written)
++GSKK_FN bool gsk_triPixel(GskState S, GskTri T, GskVtx v0, GskVtx v1, GskVtx v2, int32_t x, int32_t y, uint32_t row0, uint32_t row1)
++{
++    uint32_t mx = S.mx;
++    uint32_t px = sf32_add(gsk_i2f(x, mx), GSK_F_HALF, mx);
++    uint32_t dx = sf32_sub(px, T.fx2, mx);
++    uint32_t w0 = sf32_mul(sf32_mul(sf32_add(sf32_mul(dx, T.e0x, mx), row0, mx), T.winding, mx), T.inv, mx);
++    uint32_t w1 = sf32_mul(sf32_mul(sf32_add(sf32_mul(dx, T.e1x, mx), row1, mx), T.winding, mx), T.inv, mx);
++    uint32_t w2 = sf32_sub(sf32_sub(GSK_F_ONE, w0, mx), w1, mx);
++    if (sf32_gt(GSK_F_NEG_EDGE_EPS, w0, mx) || sf32_gt(GSK_F_NEG_EDGE_EPS, w1, mx) || sf32_gt(GSK_F_NEG_EDGE_EPS, w2, mx))
++        return false;
++
++    uint64_t z;
++    if (T.exZ != 0u)
++        z = v0.z;
++    else
++    {
++        uint64_t a1 = sf64_mul(sf32_toF64(w1, mx), v1.z, mx);
++        uint64_t a0 = sf64_mul(sf32_toF64(w0, mx), v0.z, mx);
++        uint64_t a2 = sf64_mul(sf32_toF64(w2, mx), v2.z, mx);
++        z = sf64_add(sf64_add(a1, a0, mx), a2, mx);
++    }
++
++    uint32_t r, g, b, a;
++    if (S.iip != 0u)
++    {
++        r = (T.exR != 0u) ? v0.r : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.r, v1.r, v2.r, w0, w1, w2, mx), mx));
++        g = (T.exG != 0u) ? v0.g : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.g, v1.g, v2.g, w0, w1, w2, mx), mx));
++        b = (T.exB != 0u) ? v0.b : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.b, v1.b, v2.b, w0, w1, w2, mx), mx));
++        a = (T.exA != 0u) ? v0.a : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.a, v1.a, v2.a, w0, w1, w2, mx), mx));
++    }
++    else
++    {
++        r = v2.r;
++        g = v2.g;
++        b = v2.b;
++        a = v2.a;
++    }
++
++    if (S.tme != 0u)
++    {
++        uint32_t is = 0u, it = 0u, iq = GSK_F_ONE, iu = 0u, iv = 0u;
++        if (S.fst != 0u)
++        {
++            uint32_t su = sf32_add(sf32_add(sf32_mul(gsk_i2f(int32_t(v0.u), mx), w0, mx), sf32_mul(gsk_i2f(int32_t(v1.u), mx), w1, mx), mx),
++                                   sf32_mul(gsk_i2f(int32_t(v2.u), mx), w2, mx), mx);
++            uint32_t sv = sf32_add(sf32_add(sf32_mul(gsk_i2f(int32_t(v0.v), mx), w0, mx), sf32_mul(gsk_i2f(int32_t(v1.v), mx), w1, mx), mx),
++                                   sf32_mul(gsk_i2f(int32_t(v2.v), mx), w2, mx), mx);
++            iu = uint32_t(sf32_toI32(su, mx)) & 0xFFFFu;
++            iv = uint32_t(sf32_toI32(sv, mx)) & 0xFFFFu;
++        }
++        else
+         {
+-            uint32_t px = sf32_add(gsk_i2f(x, mx), GSK_F_HALF, mx);
+-            uint32_t dx = sf32_sub(px, fx2, mx);
+-            uint32_t w0 = sf32_mul(sf32_mul(sf32_add(sf32_mul(dx, e0x, mx), row0, mx), winding, mx), inv, mx);
+-            uint32_t w1 = sf32_mul(sf32_mul(sf32_add(sf32_mul(dx, e1x, mx), row1, mx), winding, mx), inv, mx);
+-            uint32_t w2 = sf32_sub(sf32_sub(GSK_F_ONE, w0, mx), w1, mx);
+-            if (sf32_gt(GSK_F_NEG_EDGE_EPS, w0, mx) || sf32_gt(GSK_F_NEG_EDGE_EPS, w1, mx) || sf32_gt(GSK_F_NEG_EDGE_EPS, w2, mx))
+-                continue;
+-
+-            uint64_t z;
+-            if (exZ)
+-                z = v0.z;
+-            else
+-            {
+-                uint64_t a1 = sf64_mul(sf32_toF64(w1, mx), v1.z, mx);
+-                uint64_t a0 = sf64_mul(sf32_toF64(w0, mx), v0.z, mx);
+-                uint64_t a2 = sf64_mul(sf32_toF64(w2, mx), v2.z, mx);
+-                z = sf64_add(sf64_add(a1, a0, mx), a2, mx);
+-            }
+-
+-            uint32_t r, g, b, a;
+-            if (S.iip != 0u)
+-            {
+-                r = exR ? v0.r : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.r, v1.r, v2.r, w0, w1, w2, mx), mx));
+-                g = exG ? v0.g : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.g, v1.g, v2.g, w0, w1, w2, mx), mx));
+-                b = exB ? v0.b : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.b, v1.b, v2.b, w0, w1, w2, mx), mx));
+-                a = exA ? v0.a : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.a, v1.a, v2.a, w0, w1, w2, mx), mx));
+-            }
+-            else
+-            {
+-                r = v2.r;
+-                g = v2.g;
+-                b = v2.b;
+-                a = v2.a;
+-            }
+-
+-            if (S.tme != 0u)
+-            {
+-                uint32_t is = 0u, it = 0u, iq = GSK_F_ONE, iu = 0u, iv = 0u;
+-                if (S.fst != 0u)
+-                {
+-                    uint32_t su = sf32_add(sf32_add(sf32_mul(gsk_i2f(int32_t(v0.u), mx), w0, mx), sf32_mul(gsk_i2f(int32_t(v1.u), mx), w1, mx), mx),
+-                                           sf32_mul(gsk_i2f(int32_t(v2.u), mx), w2, mx), mx);
+-                    uint32_t sv = sf32_add(sf32_add(sf32_mul(gsk_i2f(int32_t(v0.v), mx), w0, mx), sf32_mul(gsk_i2f(int32_t(v1.v), mx), w1, mx), mx),
+-                                           sf32_mul(gsk_i2f(int32_t(v2.v), mx), w2, mx), mx);
+-                    iu = uint32_t(sf32_toI32(su, mx)) & 0xFFFFu;
+-                    iv = uint32_t(sf32_toI32(sv, mx)) & 0xFFFFu;
+-                }
+-                else
+-                {
+-                    is = sf32_add(sf32_add(sf32_mul(w0, v0.s, mx), sf32_mul(w1, v1.s, mx), mx), sf32_mul(w2, v2.s, mx), mx);
+-                    it = sf32_add(sf32_add(sf32_mul(w0, v0.t, mx), sf32_mul(w1, v1.t, mx), mx), sf32_mul(w2, v2.t, mx), mx);
+-                    iq = sf32_add(sf32_add(sf32_mul(w0, v0.q, mx), sf32_mul(w1, v1.q, mx), mx), sf32_mul(w2, v2.q, mx), mx);
+-                }
+-                uint32_t texel = gsk_sample(S, is, it, iq, iu, iv, false);
+-                uint32_t c = gsk_combine(S, r, g, b, a, texel);
+-                r = c & 0xFFu;
+-                g = (c >> 8) & 0xFFu;
+-                b = (c >> 16) & 0xFFu;
+-                a = c >> 24;
+-            }
+-            uint32_t fog = exF ? v0.fog : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.fog, v1.fog, v2.fog, w0, w1, w2, mx), mx));
+-            gsk_pixel(S, x, y, gsk_d2u32(sf64_add(z, GSK_D_HALF, mx), mx), r, g, b, a, fog);
++            is = sf32_add(sf32_add(sf32_mul(w0, v0.s, mx), sf32_mul(w1, v1.s, mx), mx), sf32_mul(w2, v2.s, mx), mx);
++            it = sf32_add(sf32_add(sf32_mul(w0, v0.t, mx), sf32_mul(w1, v1.t, mx), mx), sf32_mul(w2, v2.t, mx), mx);
++            iq = sf32_add(sf32_add(sf32_mul(w0, v0.q, mx), sf32_mul(w1, v1.q, mx), mx), sf32_mul(w2, v2.q, mx), mx);
+         }
++        uint32_t texel = gsk_sample(S, is, it, iq, iu, iv, false);
++        uint32_t c = gsk_combine(S, r, g, b, a, texel);
++        r = c & 0xFFu;
++        g = (c >> 8) & 0xFFu;
++        b = (c >> 16) & 0xFFu;
++        a = c >> 24;
+     }
++    uint32_t fog = (T.exF != 0u) ? v0.fog : gsk_clampU8(sf32_toI32(gsk_sumColour(v0.fog, v1.fog, v2.fog, w0, w1, w2, mx), mx));
++    gsk_pixel(S, x, y, gsk_d2u32(sf64_add(z, GSK_D_HALF, mx), mx), r, g, b, a, fog);
++    return true;
+ }
+ 
+-GSKK_FN void gsk_drawSprite(GskState S, GskVtx v0, GskVtx v1)
++// rows y0..y1 of the triangle (inclusive, intersected with its box), in the reference's loop order
++GSKK_FN void gsk_drawTriangleRows(GskState S, GskVtx v0, GskVtx v1, GskVtx v2, int32_t y0, int32_t y1)
++{
++    GskTri T = gsk_triSetup(S, v0, v1, v2);
++    if (T.valid == 0u)
++        return;
++    int32_t ya = (T.minY > y0) ? T.minY : y0;
++    int32_t yb = (T.maxY < y1) ? T.maxY : y1;
++    for (int32_t y = ya; y <= yb; ++y)
++    {
++        uint32_t row0 = 0u;
++        uint32_t row1 = 0u;
++        gsk_triRow(S, T, y, row0, row1);
++        for (int32_t x = T.minX; x <= T.maxX; ++x)
++            gsk_triPixel(S, T, v0, v1, v2, x, y, row0, row1);
++    }
++}
++
++GSKK_FN void gsk_drawTriangle(GskState S, GskVtx v0, GskVtx v1, GskVtx v2)
++{
++    gsk_drawTriangleRows(S, v0, v1, v2, int32_t(0x80000000u), 0x7FFFFFFF);
++}
++
++// ER-278 local: the sprite in three parts as the triangle above (gsk_sprSetup, gsk_sprRow, gsk_sprPixel), the same
++// operations per row and per pixel; gsk_drawSprite runs them in the reference's loop order.
++struct GskSpr
++{
++    int32_t ux0, uy0;           // the unclipped first pixel
++    int32_t dx0, dy0, dx1, dy1; // the box, clamped to the scissor
++    uint32_t z1;
++    uint32_t u0f, v0f, spriteW, spriteH, du, dv; // texture set-up (TME only)
++    uint32_t valid;                              // 0: fully outside the scissor
++};
++
++GSKK_FN GskSpr gsk_sprSetup(GskState S, GskVtx v0, GskVtx v1)
+ {
++    GskSpr P;
+     uint32_t mx = S.mx;
+     int32_t x0 = sf32_toI32(v0.x, mx) - S.ofx;
+     int32_t y0 = sf32_toI32(v0.y, mx) - S.ofy;
+     int32_t x1 = sf32_toI32(v1.x, mx) - S.ofx;
+     int32_t y1 = sf32_toI32(v1.y, mx) - S.ofy;
+-    uint32_t z1 = gsk_d2u32(v1.z, mx);
++    P.z1 = gsk_d2u32(v1.z, mx);
+     bool flipU = x0 > x1;
+     bool flipV = y0 > y1;
+     if (flipU) { int32_t t = x0; x0 = x1; x1 = t; }
+     if (flipV) { int32_t t = y0; y0 = y1; y1 = t; }
+-    int32_t ux0 = x0;
+-    int32_t uy0 = y0;
++    P.ux0 = x0;
++    P.uy0 = y0;
+     int32_t spanX = (x1 - x0 > 1) ? (x1 - x0) : 1;
+     int32_t spanY = (y1 - y0 > 1) ? (y1 - y0) : 1;
+-    int32_t ux1 = ux0 + spanX - 1;
+-    int32_t uy1 = uy0 + spanY - 1;
+-    if (ux1 < S.scX0 || ux0 > S.scX1 || uy1 < S.scY0 || uy0 > S.scY1)
+-        return;
+-    int32_t dx0 = gsk_clampInt(ux0, S.scX0, S.scX1);
+-    int32_t dy0 = gsk_clampInt(uy0, S.scY0, S.scY1);
+-    int32_t dx1 = gsk_clampInt(ux1, S.scX0, S.scX1);
+-    int32_t dy1 = gsk_clampInt(uy1, S.scY0, S.scY1);
+-
+-    if (S.tme == 0u)
+-    {
+-        for (int32_t y = dy0; y <= dy1; ++y)
+-            for (int32_t x = dx0; x <= dx1; ++x)
+-                gsk_pixel(S, x, y, z1, v1.r, v1.g, v1.b, v1.a, v1.fog);
+-        return;
+-    }
++    int32_t ux1 = P.ux0 + spanX - 1;
++    int32_t uy1 = P.uy0 + spanY - 1;
++    P.valid = (ux1 < S.scX0 || P.ux0 > S.scX1 || uy1 < S.scY0 || P.uy0 > S.scY1) ? 0u : 1u;
++    P.dx0 = gsk_clampInt(P.ux0, S.scX0, S.scX1);
++    P.dy0 = gsk_clampInt(P.uy0, S.scY0, S.scY1);
++    P.dx1 = gsk_clampInt(ux1, S.scX0, S.scX1);
++    P.dy1 = gsk_clampInt(uy1, S.scY0, S.scY1);
++    P.u0f = 0u;
++    P.v0f = 0u;
++    P.spriteW = 0u;
++    P.spriteH = 0u;
++    P.du = 0u;
++    P.dv = 0u;
++    if (S.tme == 0u || P.valid == 0u)
++        return P;
+ 
+     uint32_t u0f, v0f, u1f, v1f;
+     if (S.fst != 0u)
+@@ -716,43 +770,80 @@
+     }
+     if (flipU && S.er200Flip != 0u) { uint32_t t = u0f; u0f = u1f; u1f = t; }
+     if (flipV && S.er200Flip != 0u) { uint32_t t = v0f; v0f = v1f; v1f = t; }
+-    uint32_t spriteW = sf32_maxss(GSK_F_ONE, gsk_i2f(spanX, mx), mx);
+-    uint32_t spriteH = sf32_maxss(GSK_F_ONE, gsk_i2f(spanY, mx), mx);
+-    uint32_t du = sf32_sub(u1f, u0f, mx);
+-    uint32_t dv = sf32_sub(v1f, v0f, mx);
++    P.u0f = u0f;
++    P.v0f = v0f;
++    P.spriteW = sf32_maxss(GSK_F_ONE, gsk_i2f(spanX, mx), mx);
++    P.spriteH = sf32_maxss(GSK_F_ONE, gsk_i2f(spanY, mx), mx);
++    P.du = sf32_sub(u1f, u0f, mx);
++    P.dv = sf32_sub(v1f, v0f, mx);
++    return P;
++}
++
++// the per-row texture values (TME only): sampleV (FST) or rowT (STQ)
++GSKK_FN void gsk_sprRow(GskState S, GskSpr P, int32_t y, GSK_INOUT(uint32_t) sampleV, GSK_INOUT(uint32_t) rowT)
++{
++    uint32_t mx = S.mx;
++    sampleV = 0u;
++    rowT = 0u;
++    if (S.tme == 0u)
++        return;
++    uint32_t ty = sf32_div(sf32_add(gsk_i2f(y - P.uy0, mx), GSK_F_HALF, mx), P.spriteH, mx);
++    uint32_t texVf = sf32_add(sf32_mul(ty, P.dv, mx), P.v0f, mx);
++    if (S.fst != 0u)
++        sampleV = uint32_t(gsk_clampInt(sf32_toI32(sf32_add(sf32_mul(texVf, GSK_F_SIXTEEN, mx), GSK_F_HALF, mx), mx), 0, 0xFFFF));
++    else
++        rowT = sf32_div(texVf, gsk_i2f(S.texH, mx), mx);
++}
++
++GSKK_FN void gsk_sprPixel(GskState S, GskSpr P, GskVtx v1, int32_t x, int32_t y, uint32_t sampleV, uint32_t rowT)
++{
++    if (S.tme == 0u)
++    {
++        gsk_pixel(S, x, y, P.z1, v1.r, v1.g, v1.b, v1.a, v1.fog);
++        return;
++    }
++    uint32_t mx = S.mx;
+     bool folded = S.er143 != 0u; // Er143DrawSprite's folded 1 / fabsQ(1.0f)
++    uint32_t tx = sf32_div(sf32_add(gsk_i2f(x - P.ux0, mx), GSK_F_HALF, mx), P.spriteW, mx);
++    uint32_t texUf = sf32_add(sf32_mul(tx, P.du, mx), P.u0f, mx);
++    uint32_t texel;
++    if (S.fst != 0u)
++    {
++        uint32_t sampleU = uint32_t(gsk_clampInt(sf32_toI32(sf32_add(sf32_mul(texUf, GSK_F_SIXTEEN, mx), GSK_F_HALF, mx), mx), 0, 0xFFFF));
++        texel = gsk_sample(S, 0u, 0u, GSK_F_ONE, sampleU, sampleV, folded);
++    }
++    else
++    {
++        uint32_t colS = sf32_div(texUf, gsk_i2f(S.texW, mx), mx);
++        texel = gsk_sample(S, colS, rowT, GSK_F_ONE, 0u, 0u, folded);
++    }
++    uint32_t c = gsk_combine(S, v1.r, v1.g, v1.b, v1.a, texel);
++    gsk_pixel(S, x, y, P.z1, c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu, c >> 24, v1.fog);
++}
+ 
+-    for (int32_t y = dy0; y <= dy1; ++y)
++// rows y0..y1 of the sprite (inclusive, intersected with its box), in the reference's loop order
++GSKK_FN void gsk_drawSpriteRows(GskState S, GskVtx v0, GskVtx v1, int32_t y0, int32_t y1)
++{
++    GskSpr P = gsk_sprSetup(S, v0, v1);
++    if (P.valid == 0u)
++        return;
++    int32_t ya = (P.dy0 > y0) ? P.dy0 : y0;
++    int32_t yb = (P.dy1 < y1) ? P.dy1 : y1;
++    for (int32_t y = ya; y <= yb; ++y)
+     {
+-        uint32_t ty = sf32_div(sf32_add(gsk_i2f(y - uy0, mx), GSK_F_HALF, mx), spriteH, mx);
+-        uint32_t texVf = sf32_add(sf32_mul(ty, dv, mx), v0f, mx);
+         uint32_t sampleV = 0u;
+         uint32_t rowT = 0u;
+-        if (S.fst != 0u)
+-            sampleV = uint32_t(gsk_clampInt(sf32_toI32(sf32_add(sf32_mul(texVf, GSK_F_SIXTEEN, mx), GSK_F_HALF, mx), mx), 0, 0xFFFF));
+-        else
+-            rowT = sf32_div(texVf, gsk_i2f(S.texH, mx), mx);
+-        for (int32_t x = dx0; x <= dx1; ++x)
+-        {
+-            uint32_t tx = sf32_div(sf32_add(gsk_i2f(x - ux0, mx), GSK_F_HALF, mx), spriteW, mx);
+-            uint32_t texUf = sf32_add(sf32_mul(tx, du, mx), u0f, mx);
+-            uint32_t texel;
+-            if (S.fst != 0u)
+-            {
+-                uint32_t sampleU = uint32_t(gsk_clampInt(sf32_toI32(sf32_add(sf32_mul(texUf, GSK_F_SIXTEEN, mx), GSK_F_HALF, mx), mx), 0, 0xFFFF));
+-                texel = gsk_sample(S, 0u, 0u, GSK_F_ONE, sampleU, sampleV, folded);
+-            }
+-            else
+-            {
+-                uint32_t colS = sf32_div(texUf, gsk_i2f(S.texW, mx), mx);
+-                texel = gsk_sample(S, colS, rowT, GSK_F_ONE, 0u, 0u, folded);
+-            }
+-            uint32_t c = gsk_combine(S, v1.r, v1.g, v1.b, v1.a, texel);
+-            gsk_pixel(S, x, y, z1, c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu, c >> 24, v1.fog);
+-        }
++        gsk_sprRow(S, P, y, sampleV, rowT);
++        for (int32_t x = P.dx0; x <= P.dx1; ++x)
++            gsk_sprPixel(S, P, v1, x, y, sampleV, rowT);
+     }
+ }
+ 
++GSKK_FN void gsk_drawSprite(GskState S, GskVtx v0, GskVtx v1)
++{
++    gsk_drawSpriteRows(S, v0, v1, int32_t(0x80000000u), 0x7FFFFFFF);
++}
++
+ // DrawLine (original path only): Bresenham, t = step / totalSteps, colour v0 + (v1 - v0) * t with the difference in int
+ GSKK_FN uint32_t gsk_lineLerp(uint32_t c0, uint32_t c1, uint32_t t, uint32_t mx)
+ {
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-01 13:28:48.850697700 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-01 13:28:48.878975000 -0500
+@@ -22,6 +22,16 @@
+ // in the reference's order shows that no pixel reads bytes an earlier pixel wrote and no two pixels write the same
+ // bytes; otherwise one invocation copies pixel by pixel. Every write changes only the bits the reference changes
+ // (atomic AND / OR), so invocations writing other bits of the same word do not interfere.
++//
++// ER-278 local: the draws on the GPU (PS2X_GS_HW_DRAW, Unofficial: unset or `gpu` = this path; `ordered` = every
++// draw by the one-invocation ordered path on the GPU; `cpu` = ER-277's shared kernel on the CPU). One primitive per
++// dispatch, in GS order (recordDraw): a triangle or sprite whose pixels cannot interact through memory runs one pixel
++// per invocation (gs_draw_par.comp: frame format CT32 / CT24 / CT16 / CT16S, a Z format when TEST.ZTE is on, the
++// frame and Z rectangles disjoint pixel by pixel under the upload rule above, frame and Z pages apart, no texture page
++// among them); everything else runs the reference's loop literally (gs_draw.comp, split into row ranges). Texel reads
++// of the parallel path return local memory; the texture page cache record (design 4.5) is checked before such a
++// textured primitive (gs_draw_aux.comp: a stale record whose page the primitive may read sends it to the ordered path
++// on the GPU, decided there) and set after it from the page of its last read.
+ #include "runtime/gs/gs_gpu_backend.h"
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/gs/ps2_gs_common.h"
+@@ -63,6 +73,19 @@
+         constexpr VkDeviceSize kRbL2h = 8u << 20;
+         constexpr VkDeviceSize kRbL2hMax = VkHost::kReadbackBytes - kRbL2h;
+         constexpr VkDeviceSize kUploadChunk = 16u << 20;
++        // ER-278: two scratch words at the end (the copies use the start): the stale flag and the last-read key
++        constexpr uint32_t kFlagWord = static_cast<uint32_t>(VkHost::kScratchBytes / 4u) - 2u;
++        constexpr uint32_t kKeyWord = kFlagWord + 1u;
++        constexpr uint32_t kRecWords = 112u;        // the primitive record (96) and its texture page set (16)
++        // pixels per ordered dispatch: the ordered path runs on one GPU thread, about 0.2 ms per pixel in soft float
++        // (PS2X_GS_HW_TIMING: 2,048 pixels took up to 430 ms), and Windows resets the GPU when one dispatch runs for
++        // about 2 s (32,768 pixels did, and 2,048 once under four-way contention: VK_ERROR_DEVICE_LOST, nvlddmkm event
++        // 153). 256 pixels: about 50-75 ms, over 25 times under the limit.
++        constexpr uint64_t kOrderedPixels = 256u;
++        // a primitive above this many pixels that needs the stale check waits for the check's answer (readback at
++        // kRbFlag) instead of recording kOrderedPixels-sized conditional dispatches that almost always do nothing
++        constexpr uint64_t kCheckWaitPixels = 4u * kOrderedPixels;
++        constexpr VkDeviceSize kRbFlag = 6u << 20; // free readback space between the cache record and kRbL2h
+ 
+         // "CPU1" blob layout (GSCpuBackend::SaveCaptureState)
+         constexpr size_t kBlobClut = 4u;
+@@ -193,6 +216,25 @@
+             return r;
+         }
+ 
++        // ER-278: the largest coordinate wrapTextureCoordinate can return (gsk_wrap), or UINT32_MAX for any
++        uint32_t texMax(int32_t size, uint32_t mode, uint32_t rmin, uint32_t rmax)
++        {
++            mode &= 3u;
++            if (mode == 0u || mode == 1u) // REPEAT: c & (size - 1); CLAMP: [0, size - 1]
++                return size >= 1 ? static_cast<uint32_t>(size - 1) : UINT32_MAX;
++            if (mode == 2u) // REGION_CLAMP: min(max(c, min), max), within [0, max]
++                return rmax;
++            return rmin | rmax; // REGION_REPEAT: (c & min) | max
++        }
++
++        bool anyBit(const std::array<uint64_t, 8> &a, const std::array<uint64_t, 8> &b)
++        {
++            for (size_t i = 0; i < 8u; ++i)
++                if ((a[i] & b[i]) != 0u)
++                    return true;
++            return false;
++        }
++
+         uint32_t xorshift(uint32_t &s)
+         {
+             s ^= s << 13;
+@@ -235,6 +277,7 @@
+         void SnapshotPresentPages(std::vector<uint8_t> &out, const GSPresentPageMask &mask, bool poison) const override;
+         PresentationFrame PresentFromPageSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request,
+                                                   std::vector<uint8_t> &recycle) override;
++        void Er278SyncHostMirror() override; // ER-278
+ 
+     private:
+         enum : uint8_t
+@@ -263,6 +306,19 @@
+         void localToHost();
+         void finishL2h() const;
+         bool selfTest(std::string &log);
++        // ER-278: one primitive record (Er278Record's 96 words) into GPU commands; returns the pages it may write
++        std::array<uint64_t, 8> recordDraw(const uint32_t *rec96, bool forceOrdered);
++        void orderedRange(uint32_t inWord, uint64_t pixels, uint32_t condWord);
++
++        enum class DrawMode
++        {
++            Gpu,     // the parallel path where proven, else the ordered path, both on the GPU (default)
++            Ordered, // every draw through the ordered path on the GPU
++            Cpu,     // ER-277: the shared kernel on the CPU (host mirror)
++        };
++        DrawMode m_drawMode = DrawMode::Gpu;
++        uint32_t m_lastPath = 0u; // the last recordDraw: 0 empty, 1 parallel, 2 parallel with the stale check, 3 ordered,
++                                  // 4 stale (the check's answer read back): ordered
+ 
+         mutable std::mutex m_mutex;
+         VkHost m_vk;
+@@ -279,7 +335,34 @@
+         bool m_hostAllPending = false; // LoadCaptureState: the frontend copies local memory into the mirror next
+         uint32_t m_clutSlot = 0u;
+         std::array<uint32_t, 2> m_cbp{};
+-        bool m_eager = false; // PS2X_GS_THREAD=check: the mirror is kept whole after every call (the check compares it)
++        bool m_eager = false; // PS2X_GS_THREAD=check (ER-277 pulled after every call; ER-278: Er278SyncHostMirror does it)
++        // ER-278: what the host knows of the texture page cache record without reading it. Fresh: its copy equals local
++        // memory for its page (or it holds no page); m_recPages: a superset of the pages it can be on while fresh.
++        // Any write to one of those pages makes it possibly stale (recNoteWrite, from markGpu / markHost); TEXFLUSH and
++        // Reset make it fresh again (no page); LoadCaptureState makes it unknown.
++        bool m_recFresh = true;
++        std::array<uint64_t, 8> m_recPages{};
++        void recNoteWrite(const std::array<uint64_t, 8> &pages)
++        {
++            for (size_t i = 0; i < 8u; ++i)
++                if ((pages[i] & m_recPages[i]) != 0u)
++                    m_recFresh = false;
++        }
++        void recSetNone()
++        {
++            m_recFresh = true;
++            m_recPages.fill(0ull);
++            m_recLoadPending = false;
++        }
++        // LoadCaptureState's record, compared with local memory once the frontend has written the mirror
++        bool m_recLoadPending = false;
++        uint32_t m_recLoadBase = 0u;
++        std::vector<uint8_t> m_recLoadBytes;
++        void recAddPages(const std::array<uint64_t, 8> &pages)
++        {
++            for (size_t i = 0; i < 8u; ++i)
++                m_recPages[i] |= pages[i];
++        }
+ 
+         GSTransferCommand m_transfer{};
+         GSTransferSnapshot m_transferState{};
+@@ -290,6 +373,9 @@
+ 
+         struct Stats
+         {
++            uint64_t drawsPar = 0, drawsOrd = 0, drawsCpu = 0, drawsEmpty = 0, ordType = 0, ordFormat = 0, ordAlias = 0,
++                     ordFeedback = 0, ordForced = 0, cacheChecks = 0, drawDispatches = 0, checkWaits = 0,
++                     staleOrdered = 0; // ER-278
+             uint64_t draws = 0, uploads = 0, uploadsOrdered = 0, copies = 0, copiesOrdered = 0, l2h = 0, clears = 0,
+                      clearsOrdered = 0, cluts = 0, clutSkips = 0, texflush = 0, pushedPages = 0, pulledPages = 0,
+                      pulls = 0, snapshots = 0, pageSnapshots = 0, engineSyncs = 0, cachePushes = 0, readVram = 0,
+@@ -301,7 +387,12 @@
+     GSGpuBackend::~GSGpuBackend()
+     {
+         if (m_st.draws || m_st.uploads || m_st.clears)
+-            std::cerr << "[er277] stats: draws " << m_st.draws << " (CPU kernel), uploads " << m_st.uploads << " ("
++            std::cerr << "[er277] stats: draws " << m_st.draws << " (GPU parallel " << m_st.drawsPar << ", GPU ordered "
++                      << m_st.drawsOrd << " [type " << m_st.ordType << ", format " << m_st.ordFormat << ", alias "
++                      << m_st.ordAlias << ", feedback " << m_st.ordFeedback << ", forced " << m_st.ordForced
++                      << "], empty " << m_st.drawsEmpty << ", CPU kernel " << m_st.drawsCpu << "; cache checks "
++                      << m_st.cacheChecks << " (" << m_st.checkWaits << " waited, " << m_st.staleOrdered
++                      << " stale: ordered), draw dispatches " << m_st.drawDispatches << "), uploads " << m_st.uploads << " ("
+                       << m_st.uploadsOrdered << " ordered), local-to-local " << m_st.copies << " (" << m_st.copiesOrdered
+                       << " ordered), local-to-host " << m_st.l2h << ", clears " << m_st.clears << " (" << m_st.clearsOrdered
+                       << " ordered), CLUT loads " << m_st.cluts << " (" << m_st.clutSkips << " skipped by CLD), TEXFLUSH "
+@@ -322,6 +413,20 @@
+             m_page[p] = kHostNewer;
+         m_hostNewer = kPages;
+         m_gpuNewer = 0u;
++        // ER-278: is the loaded record fresh? (its copy against the page it names; a base that names no page is fresh)
++        if (m_recLoadPending && m_host)
++        {
++            m_recLoadPending = false;
++            const uint32_t b = m_recLoadBase;
++            if (b >= GSMem::MEMORY_SIZE || (b & (kPageBytes - 1u)) != 0u)
++                recSetNone();
++            else
++            {
++                m_recFresh = std::memcmp(m_host + b, m_recLoadBytes.data(), kPageBytes) == 0;
++                m_recPages.fill(0ull);
++                m_recPages[(b >> 13) >> 6] |= 1ull << ((b >> 13) & 63u);
++            }
++        }
+     }
+ 
+     void GSGpuBackend::pushHostPages()
+@@ -385,6 +490,7 @@
+ 
+     void GSGpuBackend::markGpu(const std::array<uint64_t, 8> &pages)
+     {
++        recNoteWrite(pages); // ER-278
+         for (uint32_t p = 0; p < kPages; ++p)
+             if ((pages[p >> 6] >> (p & 63u)) & 1ull)
+             {
+@@ -398,6 +504,7 @@
+ 
+     void GSGpuBackend::markHost(const std::array<uint64_t, 8> &pages)
+     {
++        recNoteWrite(pages); // ER-278
+         for (uint32_t p = 0; p < kPages; ++p)
+             if ((pages[p >> 6] >> (p & 63u)) & 1ull)
+             {
+@@ -465,10 +572,17 @@
+         ++m_st.cachePushes;
+     }
+ 
+-    // PS2X_GS_THREAD=check compares the frontend's local memory with the Software shadow after drains: keep it whole.
++    // PS2X_GS_THREAD=check compares the frontend's local memory with the Software shadow after drains. ER-277 kept it
++    // whole after every call; ER-278: the frontend now calls Er278SyncHostMirror right after those drains (its only
++    // direct reads of local memory), so nothing is pulled here (every GPU draw would otherwise wait for the GPU).
+     void GSGpuBackend::afterCall()
+     {
+-        if (m_eager)
++    }
++
++    void GSGpuBackend::Er278SyncHostMirror()
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (m_host)
+             pullGpuPages();
+     }
+ 
+@@ -502,12 +616,28 @@
+             m_vk.copy(m_vk.staging, off, m_vk.tables, 0, words.size() * 4u);
+             m_vk.submitAndWait();
+         }
++        // ER-278: where the draws run (Unofficial switch name)
++        if (const char *d = std::getenv("PS2X_GS_HW_DRAW"))
++        {
++            if (std::strcmp(d, "cpu") == 0)
++                m_drawMode = DrawMode::Cpu;
++            else if (std::strcmp(d, "ordered") == 0)
++                m_drawMode = DrawMode::Ordered;
++        }
++        log += std::string("[er278] draws: ") +
++               (m_drawMode == DrawMode::Cpu       ? "cpu (ER-277: the shared kernel on the CPU)"
++                : m_drawMode == DrawMode::Ordered ? "ordered (every draw by the ordered path on the GPU)"
++                                                  : "gpu (one pixel per invocation where proven, else the ordered path)") +
++               "\n";
+         m_engine = std::make_unique<GSCpuBackend>();
+         m_engine->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
+         m_engine->Er277SetDirtyPages(&m_engineDirty);
+         std::string tlog;
+-        const bool pass = selfTest(tlog);
++        // ER-278: PS2X_GS_HW_DRYRUN sends nothing to the GPU, so the self-test cannot run (and is not claimed)
++        const bool pass = VkHost::dryRun() ? (tlog = "[er278] self-test skipped (PS2X_GS_HW_DRYRUN: no GPU work)\n", true)
++                                           : selfTest(tlog);
+         log += tlog;
++        m_st = Stats{}; // ER-278: the stats line counts the replay's or game's own commands, not the self-test's
+         if (!pass)
+         {
+             why = "the start-up self-test found a difference";
+@@ -517,6 +647,7 @@
+         m_vk.fill(m_vk.clut, 0, m_vk.clut.size, 0u);
+         m_vk.fill(m_vk.cache, 0, VkHost::kCacheBytes, 0u);
+         m_vk.fill(m_vk.cache, 0, 4u, 0xFFFFFFFFu);
++        m_vk.fill(m_vk.scratch, static_cast<VkDeviceSize>(kFlagWord) * 4u, 8u, 0u); // ER-278: flag and key
+         m_vk.submitAndWait();
+         m_engine = std::make_unique<GSCpuBackend>();
+         m_engine->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
+@@ -524,6 +655,7 @@
+         m_clutSlot = 0u;
+         m_clutHostValid = true;
+         m_cacheState = kBoth;
++        recSetNone(); // ER-278
+         const char *th = std::getenv("PS2X_GS_THREAD");
+         m_eager = th && std::strcmp(th, "check") == 0;
+         return true;
+@@ -572,6 +704,7 @@
+         m_vk.fill(m_vk.cache, 0, 4u, 0xFFFFFFFFu);
+         m_clutHostValid = true;
+         m_cacheState = kHostNewer; // the engine's record (bytes kept, base invalid) is the one to push before use
++        recSetNone(); // ER-278
+         m_cbp.fill(0u);
+         m_transfer = {};
+         m_transfer.direction = 3u;
+@@ -588,14 +721,211 @@
+         std::lock_guard<std::mutex> lock(m_mutex);
+         if (!m_host || batch.vertexCount == 0u)
+             return;
+-        pullGpuPages();
+-        ensureEngineState();
+-        m_engineDirty.fill(0ull);
+-        m_engine->Submit(batch);
+-        markHost(m_engineDirty);
+-        if (batch.state.prim.tme)
+-            m_cacheState = kHostNewer;
+         ++m_st.draws;
++        if (m_drawMode == DrawMode::Cpu)
++        {
++            pullGpuPages();
++            ensureEngineState();
++            m_engineDirty.fill(0ull);
++            m_engine->Submit(batch);
++            markHost(m_engineDirty);
++            if (batch.state.prim.tme)
++                m_cacheState = kHostNewer;
++            ++m_st.drawsCpu;
++            return;
++        }
++        // ER-278: on the GPU, from the same record the CPU kernel draws (this thread's MXCSR)
++        uint32_t rec[96];
++        m_engine->Er278Record(batch, rec);
++        pushHostPages();
++        ensureGpuCache();
++        markGpu(recordDraw(rec, m_drawMode == DrawMode::Ordered));
++        if (batch.state.prim.tme)
++            m_cacheState = kGpuNewer;
++        afterCall();
++    }
++
++    // ER-278: the ordered path for one triangle or sprite: pixel indices [0, pixels) of its box in row-major order (the
++    // reference's loop order), kOrderedPixels per dispatch
++    void GSGpuBackend::orderedRange(uint32_t inWord, uint64_t pixels, uint32_t condWord)
++    {
++        for (uint64_t i = 0u; i < pixels; i += kOrderedPixels)
++        {
++            const uint32_t pc[6] = {inWord, 1u, m_clutSlot, condWord, static_cast<uint32_t>(i),
++                                    static_cast<uint32_t>(std::min<uint64_t>(pixels, i + kOrderedPixels))};
++            m_vk.dispatch(kPipeDraw, pc, sizeof(pc), 1u);
++            ++m_st.drawDispatches;
++        }
++    }
++
++    std::array<uint64_t, 8> GSGpuBackend::recordDraw(const uint32_t *rec, bool forceOrdered)
++    {
++        HostAddr h;
++        HostAddr::GskState S;
++        HostAddr::GskVtx V[3];
++        std::memcpy(&S, rec, sizeof(S));
++        for (uint32_t i = 0; i < 3u; ++i)
++            std::memcpy(&V[i], rec + 54u + i * 14u, sizeof(V[i]));
++        std::array<uint64_t, 8> fp{}, zp{}, tp{}, none{};
++        const uint32_t t = S.primType;
++        const bool sprite = t == GS_PRIM_SPRITE;
++        const bool tri = t == GS_PRIM_TRIANGLE || t == GS_PRIM_TRISTRIP || t == GS_PRIM_TRIFAN;
++        const bool zte = ((S.test >> 16) & 1u) != 0u;
++        // the box (the shared kernel's own set-up, on the host); a triangle or sprite reads and writes nothing outside
++        // it; lines and points write only pixels inside the scissor rectangle
++        int32_t x0 = S.scX0, x1 = S.scX1, y0 = S.scY0, y1 = S.scY1;
++        if (sprite)
++        {
++            const HostAddr::GskSpr P = h.gsk_sprSetup(S, V[0], V[1]);
++            if (P.valid == 0u || P.dx1 < P.dx0 || P.dy1 < P.dy0)
++            {
++                ++m_st.drawsEmpty; // the reference reads and writes nothing
++                m_lastPath = 0u;
++                return none;
++            }
++            x0 = P.dx0, x1 = P.dx1, y0 = P.dy0, y1 = P.dy1;
++        }
++        else if (tri)
++        {
++            const HostAddr::GskTri T = h.gsk_triSetup(S, V[0], V[1], V[2]);
++            if (T.valid == 0u || T.maxX < T.minX || T.maxY < T.minY)
++            {
++                ++m_st.drawsEmpty;
++                m_lastPath = 0u;
++                return none;
++            }
++            x0 = T.minX, x1 = T.maxX, y0 = T.minY, y1 = T.maxY;
++        }
++        const bool emptyRect = x1 < x0 || y1 < y0; // lines / points with an empty scissor: no pixel is written
++        const bool boxOk = x0 >= 0 && y0 >= 0 && !emptyRect;
++        bool frameDisjoint = false, zDisjoint = true;
++        if (boxOk)
++        {
++            const RectInfo rf = rectInfo(S.fpsm, S.fbp, S.fbw, static_cast<uint32_t>(x0), static_cast<uint32_t>(x1),
++                                         static_cast<uint32_t>(y0), static_cast<uint32_t>(y1));
++            fp = rf.pages;
++            frameDisjoint = rf.disjoint;
++            if (zte)
++            {
++                const RectInfo rz = rectInfo(S.zpsm, S.zbp, S.fbw, static_cast<uint32_t>(x0), static_cast<uint32_t>(x1),
++                                             static_cast<uint32_t>(y0), static_cast<uint32_t>(y1));
++                zp = rz.pages;
++                zDisjoint = rz.disjoint;
++            }
++        }
++        else if (!emptyRect)
++        {
++            fp.fill(~0ull);
++            zp.fill(~0ull);
++        }
++        const bool texReads = S.tme != 0u && h.gsk_psmValid(S.tpsm);
++        if (texReads)
++        {
++            const uint32_t um = texMax(S.texW, S.wrapU, S.minU, S.maxU);
++            const uint32_t vm = texMax(S.texH, S.wrapV, S.minV, S.maxV);
++            if (um == UINT32_MAX || vm == UINT32_MAX)
++                tp.fill(~0ull);
++            else
++                tp = rectInfo(S.tpsm, S.tbp0, S.tbw, 0u, um, 0u, vm).pages;
++        }
++        const bool fOk = S.fpsm == GS_PSM_CT32 || S.fpsm == GS_PSM_CT24 || S.fpsm == GS_PSM_CT16 || S.fpsm == GS_PSM_CT16S;
++        const bool zOk = !zte || S.zpsm == GS_PSM_Z32 || S.zpsm == GS_PSM_Z24 || S.zpsm == GS_PSM_Z16 || S.zpsm == GS_PSM_Z16S;
++        std::array<uint64_t, 8> written{};
++        for (size_t i = 0; i < 8u; ++i)
++            written[i] = fp[i] | zp[i];
++        bool parallel = false;
++        if (forceOrdered)
++            ++m_st.ordForced;
++        else if (!sprite && !tri)
++            ++m_st.ordType;
++        else if (!fOk || !zOk)
++            ++m_st.ordFormat;
++        else if (!boxOk || !frameDisjoint || !zDisjoint || anyBit(fp, zp))
++            ++m_st.ordAlias;
++        else if (texReads && anyBit(tp, written))
++            ++m_st.ordFeedback;
++        else
++            parallel = true;
++
++        uint32_t words[kRecWords];
++        std::memcpy(words, rec, 96u * 4u);
++        std::memcpy(words + 96u, tp.data(), 64u);
++        const uint32_t inWord = static_cast<uint32_t>(m_vk.stage(words, sizeof(words)) / 4u);
++        // the box's pixel count (for a triangle or sprite the box is never empty here; x0 < 0 only reaches the ordered
++        // path, whose shader takes the box from its own set-up, the same numbers)
++        const uint64_t pixels = (sprite || tri) ? (static_cast<uint64_t>(static_cast<int64_t>(x1) - x0) + 1u) *
++                                                      (static_cast<uint64_t>(static_cast<int64_t>(y1) - y0) + 1u)
++                                                : 0u;
++        if (parallel)
++        {
++            const uint32_t groups = VkHost::groupsFor(pixels);
++            // the stale check only when the host cannot prove the record fresh (or its page outside the texture set)
++            const bool check = texReads && !m_recFresh && anyBit(tp, m_recPages);
++            bool gpuDecides = check; // the GPU picks the path (conditional dispatches) ...
++            bool stale = false;
++            if (check)
++            {
++                const uint32_t pre[4] = {0u, inWord, kFlagWord, kKeyWord};
++                m_vk.dispatch(kPipeDrawAux, pre, sizeof(pre), 1u);
++                ++m_st.cacheChecks;
++                if (pixels > kCheckWaitPixels) // ... unless the primitive is large: then the host reads the answer
++                {
++                    m_vk.copy(m_vk.scratch, static_cast<VkDeviceSize>(kFlagWord) * 4u, m_vk.readback, kRbFlag, 4u);
++                    m_vk.submitAndWait();
++                    uint32_t flag = 0u;
++                    std::memcpy(&flag, m_vk.readback.map + kRbFlag, 4u);
++                    stale = flag != 0u;
++                    gpuDecides = false;
++                    ++m_st.checkWaits;
++                }
++            }
++            if (stale)
++            {
++                // the reads before the first miss return the stale copy: the ordered path draws it (and leaves the
++                // record as the reference does)
++                orderedRange(inWord, pixels, 0xFFFFFFFFu);
++                recAddPages(tp);
++                ++m_st.staleOrdered;
++                m_lastPath = 4u;
++            }
++            else
++            {
++                const uint32_t pc[5] = {inWord, m_clutSlot, 64u * groups, gpuDecides ? kFlagWord : 0xFFFFFFFFu, kKeyWord};
++                m_vk.dispatch(kPipeDrawPar, pc, sizeof(pc), groups);
++                ++m_st.drawDispatches;
++                if (gpuDecides)
++                    orderedRange(inWord, pixels, kFlagWord); // draws only if the record was stale
++                if (texReads)
++                {
++                    const uint32_t post[4] = {1u, inWord, gpuDecides ? kFlagWord : 0xFFFFFFFFu, kKeyWord};
++                    m_vk.dispatch(kPipeDrawAux, post, sizeof(post), 1u);
++                    recAddPages(tp); // the record is on a page it read (fresh), or where it was
++                }
++                m_lastPath = check ? 2u : 1u;
++            }
++            ++m_st.drawsPar;
++        }
++        else
++        {
++            if (sprite || tri)
++                orderedRange(inWord, pixels, 0xFFFFFFFFu);
++            else
++            {
++                // lines and points: one dispatch for the whole primitive (a line is bounded by its own length)
++                const uint32_t pc[6] = {inWord, 1u, m_clutSlot, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu};
++                m_vk.dispatch(kPipeDraw, pc, sizeof(pc), 1u);
++                ++m_st.drawDispatches;
++            }
++            ++m_st.drawsOrd;
++            m_lastPath = 3u;
++            if (texReads)
++            {
++                recAddPages(tp);
++                if (anyBit(tp, written)) // feedback: the copy taken at a miss may be written later in the primitive
++                    m_recFresh = false;
++            }
++        }
++        return written;
+     }
+ 
+     void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+@@ -623,6 +953,15 @@
+         const uint32_t pc[10] = {tex0.psm, tex0.cpsm, tex0.csm, tex0.csa, tex0.cbp, texclut.cbw, texclut.cou,
+                                  texclut.cov, m_clutSlot, dst};
+         m_vk.dispatch(kPipeClut, pc, sizeof(pc), 1u);
++        // ER-278: the pages the load reads (gsk_clutLoad's addresses: CSM1 one row from COU x 16, CSM2 16 x 16 at 0, 0)
++        {
++            const uint32_t csmBw = tex0.csm == 0u ? 1u : std::max<uint32_t>(texclut.cbw, 1u);
++            const uint32_t cx0 = tex0.csm == 0u ? 0u : static_cast<uint32_t>(texclut.cou) << 4;
++            const uint32_t cx1 = tex0.csm == 0u ? 15u : cx0 + 255u;
++            const uint32_t cy0 = tex0.csm == 0u ? 0u : texclut.cov;
++            const uint32_t cy1 = tex0.csm == 0u ? 15u : texclut.cov;
++            recAddPages(rectInfo(tex0.cpsm, tex0.cbp, csmBw, cx0, cx1, cy0, cy1).pages);
++        }
+         m_clutSlot = dst;
+         m_clutHostValid = false;
+         m_cacheState = kGpuNewer;
+@@ -948,6 +1287,7 @@
+             m_engine->TextureFlush();
+         if (m_cacheState != kHostNewer)
+             m_vk.fill(m_vk.cache, 0, 4u, 0xFFFFFFFFu);
++        recSetNone(); // ER-278
+         ++m_st.texflush;
+         afterCall();
+     }
+@@ -1198,6 +1538,11 @@
+             return false;
+         m_l2hReadPos = static_cast<size_t>(readPos);
+         m_hostAllPending = true; // GS::er142LoadState copies local memory into the mirror right after this call
++        m_recFresh = false;      // ER-278: the capture's record may be stale (decided in hostWroteAllPendingCheck)
++        m_recPages.fill(~0ull);
++        m_recLoadPending = true;
++        m_recLoadBase = pageBase;
++        m_recLoadBytes.assign(pageBytes, pageBytes + kPageBytes);
+         return p == end;
+     }
+ 
+@@ -1296,6 +1641,8 @@
+         }
+ 
+         // (b) the ordered draw: random local memory, CLUT and cache; 96 small random primitives
++        std::vector<uint8_t> b2mem;            // ER-278: (b)'s start state and primitives, for (d)
++        std::vector<uint32_t> b2clut, b2rec, b2prims;
+         {
+             std::vector<uint8_t> mem(GSMem::MEMORY_SIZE);
+             uint32_t s = 0x2770002u;
+@@ -1404,6 +1751,10 @@
+                     std::memcpy(w + 54u + v * 14u, &V, sizeof(V));
+                 }
+             }
++            b2mem = mem;
++            b2clut = clut;
++            b2rec = rec;
++            b2prims = prims;
+             // GPU side: memory, CLUT slot 0, cache record, primitives
+             VkDeviceSize off = m_vk.stage(mem.data(), mem.size());
+             m_vk.copy(m_vk.staging, off, m_vk.vram, 0, mem.size());
+@@ -1412,8 +1763,12 @@
+             off = m_vk.stage(rec.data(), rec.size() * 4u);
+             m_vk.copy(m_vk.staging, off, m_vk.cache, 0, rec.size() * 4u);
+             off = m_vk.stage(prims.data(), prims.size() * 4u);
+-            const uint32_t pc[3] = {static_cast<uint32_t>(off / 4u), kPrims, 0u};
+-            m_vk.dispatch(kPipeDraw, pc, sizeof(pc), 1u);
++            // ER-278: one dispatch per primitive (a long single dispatch risks the Windows GPU timeout)
++            for (uint32_t p = 0; p < kPrims; ++p)
++            {
++                const uint32_t pc[6] = {static_cast<uint32_t>(off / 4u) + p * 96u, 1u, 0u, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu};
++                m_vk.dispatch(kPipeDraw, pc, sizeof(pc), 1u);
++            }
+             m_vk.copy(m_vk.vram, 0, m_vk.readback, 0, mem.size());
+             m_vk.copy(m_vk.cache, 0, m_vk.readback, kRbCache, rec.size() * 4u);
+             m_vk.copy(m_vk.clut, 0, m_vk.readback, kRbClut, clut.size() * 4u);
+@@ -1459,6 +1814,159 @@
+             pass = pass && vdiff == 0u && recSame && clutSame;
+         }
+ 
++        // (d) ER-278: the backend's draw path (recordDraw: parallel where proven, else ordered, the page cache record
++        // around it) on (b)'s start state and primitives, plus a sequence that makes the record stale (a textured
++        // sprite, an untextured one writing its texture page, the textured one again: its reads hit the stale copy)
++        // and one with feedback (its texture page is its frame page); against the same kernel on the CPU
++        {
++            auto spr = [&](uint32_t tme, uint32_t tbp, uint32_t fbp, float x0, float y0, float x1, float y1, uint32_t rgba) {
++                HostAddr::GskState S{};
++                S.mx = 0x1F80u;
++                S.primType = GS_PRIM_SPRITE;
++                S.tme = tme;
++                S.fst = 1u;
++                S.scX0 = 0;
++                S.scX1 = 63;
++                S.scY0 = 0;
++                S.scY1 = 31;
++                S.fbp = fbp;
++                S.fbw = 1u;
++                S.fpsm = GS_PSM_CT32;
++                S.zpsm = GS_PSM_Z32;
++                S.tbp0 = tbp;
++                S.tbw = 1u;
++                S.tpsm = GS_PSM_CT32;
++                S.tcc = 1u;
++                S.tfx = 1u;
++                S.cpsm = GS_PSM_CT32;
++                S.texW = 32;
++                S.texH = 32;
++                S.er143 = 1u;
++                std::vector<uint32_t> w(96u, 0u);
++                std::memcpy(w.data(), &S, sizeof(S));
++                HostAddr::GskVtx V[2]{};
++                std::memcpy(&V[0].x, &x0, 4);
++                std::memcpy(&V[0].y, &y0, 4);
++                std::memcpy(&V[1].x, &x1, 4);
++                std::memcpy(&V[1].y, &y1, 4);
++                V[0].u = 1u * 16u;
++                V[0].v = 2u * 16u;
++                V[1].u = 31u * 16u;
++                V[1].v = 30u * 16u;
++                V[1].r = rgba & 0xFFu;
++                V[1].g = (rgba >> 8) & 0xFFu;
++                V[1].b = (rgba >> 16) & 0xFFu;
++                V[1].a = rgba >> 24;
++                std::memcpy(w.data() + 54u, &V[0], sizeof(V[0]));
++                std::memcpy(w.data() + 68u, &V[1], sizeof(V[1]));
++                b2prims.insert(b2prims.end(), w.begin(), w.end());
++            };
++            spr(1u, 128u * 32u, 200u * 32u, 0.0f, 0.0f, 20.0f, 18.0f, 0x80808080u);  // reads page 128
++            spr(0u, 0u, 128u * 32u, 2.0f, 1.0f, 12.0f, 9.0f, 0x11223344u);           // writes page 128: the record is stale
++            spr(1u, 128u * 32u, 201u * 32u, 0.0f, 0.0f, 20.0f, 18.0f, 0x80808080u);  // reads the stale copy (ordered)
++            spr(1u, 202u * 32u, 202u * 32u, 0.0f, 0.0f, 30.0f, 20.0f, 0x80808080u);  // feedback (ordered)
++            spr(1u, 128u * 32u, 203u * 32u, 0.0f, 0.0f, 20.0f, 18.0f, 0x80808080u);  // the record is on page 202: parallel
++            spr(0u, 0u, 128u * 32u, 30.0f, 3.0f, 40.0f, 12.0f, 0x55667788u);         // writes page 128 again: stale
++            spr(1u, 128u * 32u, 205u * 32u, 0.0f, 0.0f, 62.0f, 31.0f, 0x80808080u);  // large: the host waits for the check (stale)
++            spr(1u, 128u * 32u, 206u * 32u, 0.0f, 0.0f, 62.0f, 31.0f, 0x80808080u);  // large again (the record may still be stale)
++            const uint32_t n = static_cast<uint32_t>(b2prims.size() / 96u);
++            std::vector<uint8_t> mem;
++            std::vector<uint32_t> clut, rec;
++            const Stats before = m_st;
++            const uint32_t clutSlot = m_clutSlot;
++            // lockstep (only after a difference): compare after every primitive and name the first one that differs
++            uint32_t firstPath = 0u;
++            auto runD = [&](bool lockstep, uint32_t &firstPrim, uint32_t &vdiff, uint32_t &first, bool &recSame) {
++                mem = b2mem;
++                clut = b2clut;
++                rec = b2rec;
++                VkDeviceSize off = m_vk.stage(mem.data(), mem.size());
++                m_vk.copy(m_vk.staging, off, m_vk.vram, 0, mem.size());
++                off = m_vk.stage(clut.data(), clut.size() * 4u);
++                m_vk.copy(m_vk.staging, off, m_vk.clut, 0, clut.size() * 4u);
++                off = m_vk.stage(rec.data(), rec.size() * 4u);
++                m_vk.copy(m_vk.staging, off, m_vk.cache, 0, rec.size() * 4u);
++                m_clutSlot = 0u;
++                m_vk.fill(m_vk.scratch, static_cast<VkDeviceSize>(kFlagWord) * 4u, 8u, 0u);
++                recSetNone(); // (b)'s record holds no page
++                HostKernel K;
++                K.vram = mem.data();
++                K.cacheRec = rec.data();
++                K.clut = clut.data();
++                firstPrim = UINT32_MAX;
++                for (uint32_t p = 0; p < n; ++p)
++                {
++                    const uint32_t *w = &b2prims[static_cast<size_t>(p) * 96u];
++                    recNoteWrite(recordDraw(w, false)); // as Submit's markGpu
++                    HostKernel::GskState S;
++                    std::memcpy(&S, w, sizeof(S));
++                    HostKernel::GskVtx V[3];
++                    for (uint32_t v = 0; v < 3u; ++v)
++                        std::memcpy(&V[v], w + 54u + v * 14u, sizeof(V[v]));
++                    const uint32_t t = S.primType;
++                    if (t == GS_PRIM_SPRITE)
++                        K.gsk_drawSprite(S, V[0], V[1]);
++                    else if (t == GS_PRIM_TRIANGLE || t == GS_PRIM_TRISTRIP || t == GS_PRIM_TRIFAN)
++                        K.gsk_drawTriangle(S, V[0], V[1], V[2]);
++                    else if (t == GS_PRIM_LINE || t == GS_PRIM_LINESTRIP)
++                        K.gsk_drawLine(S, V[0], V[1]);
++                    else
++                        K.gsk_drawPoint(S, V[0]);
++                    if (lockstep && firstPrim == UINT32_MAX)
++                    {
++                        m_vk.copy(m_vk.vram, 0, m_vk.readback, 0, mem.size());
++                        m_vk.copy(m_vk.cache, 0, m_vk.readback, kRbCache, rec.size() * 4u);
++                        m_vk.submitAndWait();
++                        if (std::memcmp(mem.data(), m_vk.readback.map, mem.size()) != 0 ||
++                            std::memcmp(rec.data(), m_vk.readback.map + kRbCache, rec.size() * 4u) != 0)
++                        {
++                            firstPrim = p;
++                            firstPath = m_lastPath;
++                        }
++                    }
++                }
++                m_clutSlot = clutSlot;
++                m_vk.copy(m_vk.vram, 0, m_vk.readback, 0, mem.size());
++                m_vk.copy(m_vk.cache, 0, m_vk.readback, kRbCache, rec.size() * 4u);
++                m_vk.submitAndWait();
++                vdiff = 0u;
++                first = 0u;
++                for (size_t i = 0; i < mem.size(); ++i)
++                    if (mem[i] != m_vk.readback.map[i] && vdiff++ == 0u)
++                        first = static_cast<uint32_t>(i);
++                recSame = std::memcmp(rec.data(), m_vk.readback.map + kRbCache, rec.size() * 4u) == 0;
++            };
++            uint32_t firstPrim = UINT32_MAX, vdiff = 0u, first = 0u;
++            bool recSame = true;
++            runD(false, firstPrim, vdiff, first, recSame);
++            if (vdiff != 0u || !recSame)
++            {
++                uint32_t v2 = 0u, f2 = 0u;
++                bool r2 = true;
++                const Stats keep = m_st;
++                runD(true, firstPrim, v2, f2, r2);
++                m_st = keep;
++                if (firstPrim != UINT32_MAX)
++                {
++                    HostAddr::GskState S;
++                    std::memcpy(&S, &b2prims[static_cast<size_t>(firstPrim) * 96u], sizeof(S));
++                    L << "[er278] self-test: first difference after primitive " << firstPrim << " (path " << firstPath << ", type " << S.primType << ", tme "
++                      << S.tme << ", fpsm 0x" << std::hex << S.fpsm << ", zpsm 0x" << S.zpsm << ", test 0x" << S.test << ", tpsm 0x"
++                      << S.tpsm << std::dec << ", fbp " << S.fbp << ", fbw " << S.fbw << ", zbp " << S.zbp << ", tbp " << S.tbp0
++                      << ", tbw " << S.tbw << ", texW " << S.texW << ", texH " << S.texH << ", linear " << S.linear << ")\n";
++                }
++            }
++            L << "[er278] self-test: the GPU draw path, " << n << " primitives (parallel " << (m_st.drawsPar - before.drawsPar)
++              << ", ordered " << (m_st.drawsOrd - before.drawsOrd) << ", empty " << (m_st.drawsEmpty - before.drawsEmpty)
++              << ", cache checks " << (m_st.cacheChecks - before.cacheChecks) << ", waited " << (m_st.checkWaits - before.checkWaits)
++              << ", stale ordered " << (m_st.staleOrdered - before.staleOrdered) << "): local memory "
++              << (vdiff == 0u ? "equal" : "DIFFERS") << " to the CPU kernel";
++            if (vdiff)
++                L << " (" << vdiff << " bytes, first at 0x" << std::hex << first << std::dec << ")";
++            L << ", page cache record " << (recSame ? "equal" : "DIFFERS") << "\n";
++            pass = pass && vdiff == 0u && recSame;
++        }
++
+         // (c) the non-draw commands (and one draw) through this backend, against Software
+         {
+             std::vector<uint8_t> hwMem(GSMem::MEMORY_SIZE), swMem(GSMem::MEMORY_SIZE);
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-12-01 13:28:50.014149400 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-12-01 13:28:50.038741000 -0500
+@@ -2523,6 +2523,7 @@
+     if (!m_er141Shadow || !m_backend || !m_localMemoryStorage)
+         return;
+     beDrainUnlocked();
++    m_backend->Er278SyncHostMirror(); // ER-278 local: the Hardware backend's pages into local memory first
+     std::memcpy(m_er141ShadowVram.data(), m_localMemoryStorage, m_localMemorySize);
+     m_er141Shadow->Initialize(m_er141ShadowVram.data(), m_localMemorySize);
+     std::vector<uint8_t> state;
+@@ -2535,6 +2536,7 @@
+     if (!m_er141Shadow || !m_backend || !m_localMemoryStorage)
+         return;
+     beDrainUnlocked();
++    m_backend->Er278SyncHostMirror(); // ER-278 local: the Hardware backend's pages into local memory first
+     ++m_er141Checks;
+     bool resync = false;
+     if (std::memcmp(m_localMemoryStorage, m_er141ShadowVram.data(), m_localMemorySize) != 0)
+diff -ruN a/ps2xRuntime/tools/er276_gs_fuzz.cpp b/ps2xRuntime/tools/er276_gs_fuzz.cpp
+--- a/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-12-01 13:28:49.683932800 -0500
++++ b/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-12-01 13:28:49.713964500 -0500
+@@ -17,6 +17,10 @@
+ //        through GetTransferSnapshot.
+ //   --every N (ER-277 local): local memory and the state blob are compared after every N-th step only (returned
+ //        values still after every step), so state builds up between comparisons; default 1.
++//   --akernel (ER-278 local): A is the shared kernel on the CPU (PS2X_GS_KERNEL's path) instead of Software, so with
++//        --hw the run compares the GPU with the same kernel on the CPU directly (design 6.1 step 3).
++//   --spread (ER-278 local): frame, Z and texture buffers in separate areas of local memory most of the time, so most
++//        triangles and sprites take the Hardware renderer's parallel path (without it most of them overlap a texture).
+ //   PS2X_SPRITE_FLIP / PS2X_GS_EXACT_CONSTANT apply to both backends as in the game.
+ // Exit code 0 = no difference; 1 = a difference (the first is printed, with the primitive).
+ 
+@@ -76,6 +80,7 @@
+         Rng r;
+         bool allModes = true;
+         bool big = false;
++        bool spread = false; // ER-278 local
+         explicit Fuzz(uint64_t seed) : r(seed) {}
+ 
+         uint32_t mxcsr()
+@@ -107,6 +112,12 @@
+             c.zbuf.psm = kZPsms[r.below(sizeof(kZPsms))];
+             c.zbuf.zmask = r.chance(25);
+             c.tex0.tbp0 = r.below(64) * 32u + (r.chance(30) ? r.below(32) : 0u);
++            if (spread && !r.chance(10)) // ER-278 local: frame pages 0-119, Z 160-279, textures from page 320
++            {
++                c.frame.fbp = r.below(60);
++                c.zbuf.zbp = 160u + r.below(60);
++                c.tex0.tbp0 = (320u + r.below(150)) * 32u + (r.chance(30) ? r.below(32) : 0u);
++            }
+             c.tex0.tbw = static_cast<uint8_t>(r.below(8));
+             c.tex0.psm = kTexPsms[r.below(sizeof(kTexPsms))];
+             c.tex0.tw = static_cast<uint8_t>(r.below(11));
+@@ -257,6 +268,8 @@
+     int er143 = 1;
+     bool allModes = true;
+     bool big = false;
++    bool akernel = false; // ER-278 local
++    bool spread = false;  // ER-278 local
+     bool hw = false;   // ER-277 local
+     bool xfer = false; // ER-277 local
+     uint32_t every = 1u; // ER-277 local
+@@ -270,10 +283,12 @@
+         else if (a == "--er143" && i + 1 < argc) er143 = std::atoi(argv[++i]);
+         else if (a == "--mx" && i + 1 < argc) allModes = std::string(argv[++i]) != "game";
+         else if (a == "--big") big = true;
++        else if (a == "--akernel") akernel = true;
++        else if (a == "--spread") spread = true;
+         else if (a == "--hw") hw = true;
+         else if (a == "--xfer") xfer = true;
+         else if (a == "--every" && i + 1 < argc) every = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
+-        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N]\n"); return 2; }
++        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N] [--akernel] [--spread]\n"); return 2; }
+     }
+ 
+     const size_t kMem = GSMem::MEMORY_SIZE;
+@@ -281,6 +296,7 @@
+     Fuzz fz(seed);
+     fz.allModes = allModes;
+     fz.big = big;
++    fz.spread = spread;
+     for (size_t i = 0; i < kMem; i += 8)
+     {
+         const uint64_t v = fz.r.next();
+@@ -289,7 +305,7 @@
+     memB = memA;
+ 
+     auto A = std::make_unique<GSCpuBackend>();
+-    A->Er276SetMode(GSCpuBackend::Er276Mode::Off);
++    A->Er276SetMode(akernel ? GSCpuBackend::Er276Mode::Kernel : GSCpuBackend::Er276Mode::Off);
+     A->Er143SetFastRaster(er143 != 0);
+     std::unique_ptr<GSRasterBackend> B;
+     if (hw)

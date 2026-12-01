@@ -3448,3 +3448,196 @@ the ordered fallbacks counted are the self-test's own aliasing cases. Speed is E
 - Struct padding in the "CPU1" blob's transfer fields is not compared (as ER-141's check and the fuzzer skip it).
 - Unofficial labels: `GSGpuBackend`, `PS2X_GS_RENDERER`, `PS2X_GS_HW_DEVICE`, `PS2X_GS_HARDWARE`, page states "both /
   host newer / GPU newer", CLUT version, page cache record, ordered path, two-phase.
+
+## 37. ER-278: the Hardware renderer's draws on the GPU, equal to Software (ER-144's build card c) (Sun 29 Nov - Tue 1 Dec 2026)
+
+Written by ER-278 (Opus 5.5, high), Sun 29 Nov 2026 from 23:35 Eastern to Tue 1 Dec 13:31 Eastern (paused several times on
+LuciDin's and DISP-07's word, for the machine's lag and after each GPU driver reset: Mon 00:13 - 03:16, 03:17 - 04:38,
+07:21 - 15:06, 18:00 - 18:10, 18:33 - Tue 02:57, 03:21 - 04:06, 04:49 - 09:47). Question (design `docs/gs_compute_design.md` 4.3,
+4.5, 5.2, 6.1 step 3): can the shared kernel draw every primitive on the GPU, one dispatch per primitive in GS order,
+with Software's results bit for bit? **Short answer: yes, 0 differences anywhere** (377 of 377 Hardware / Software pairs in the replay matrix,
+240,000 fuzz steps on the final build and 820,000 on earlier ones). The twenty-eighth local patch `er278_gs_gpu_draw.patch`
+(inside the Hardware renderer, which stays off by default) moves the draws from patch 27's CPU kernel onto the GPU: a
+triangle or sprite whose pixels cannot interact through memory runs one pixel per invocation, everything else runs the
+reference's loop literally on the GPU, and the texture page cache record follows design 4.5. Software is unchanged and
+the default; patch 27's CPU-kernel draws stay selectable (`PS2X_GS_HW_DRAW=cpu`). On the way the card met the Windows
+GPU timeout (five driver resets and one context-switch exception, 37.7), which now bounds every single-thread dispatch
+and every submission. Change:
+`tools/recomp/ER-278_gs_gpu_draw.md`.
+
+### 37.1 The kernel in per-pixel form
+
+`gs_exact_kernel.h`'s triangle and sprite are split into a set-up, a per-row and a per-pixel function with the same
+operations in the same order for every pixel; the ordered draw runs them in the reference's loops. Every soft-float
+operation is a pure function of its operands and the MXCSR bits, so a row's factors computed once per pixel equal
+those computed once per row. Re-proven on the CPU against Software (`er276_gs_fuzz` without `--hw`): seeds 501
+(200,000 steps), 502 (100,000, ER-143 off), 503 (30,000, `--big`): 296,895 primitives, 0 differences.
+
+### 37.2 One primitive, one dispatch
+
+The record (GskState and three vertices with the thread's MXCSR) comes from `Er278Record`, the code the CPU kernel
+draws from. The host runs the kernel's own set-up for the box (a dropped or empty primitive reads and writes nothing:
+skipped) and decides:
+
+| Path | When | Shader |
+|---|---|---|
+| parallel | a triangle or sprite; frame CT32 / CT24 / CT16 / CT16S; with ZTE a Z format Z32 / Z24 / Z16 / Z16S; frame and Z rectangles disjoint pixel by pixel (x below FBW x 64, page span within 4 MiB, patch 27's rule); frame and Z pages apart; no page of the conservative texture set among them | `gs_draw_par.comp`: one pixel per invocation, frame / Z accesses atomic, texels read straight from local memory |
+| ordered | everything else (lines, points, other formats, aliasing, feedback; and a primitive whose page cache record is stale, decided on the GPU or, for a large one, by the host after reading the check back) | `gs_draw.comp`: one invocation, the reference's loops, eager page cache; triangles and sprites in ranges of 256 pixel indices of the box (row-major, the reference's order) per dispatch, lines and points whole |
+
+The texture set is the rectangle from 0 to the largest coordinate each wrap mode can return (REPEAT / CLAMP size - 1,
+REGION_CLAMP MAX, REGION_REPEAT MIN | MAX), each page and the next. In the replay of the ER-141 beach capture 23,119 of
+23,130 draws take the parallel path (4 ordered by feedback, 7 empty).
+
+### 37.3 The texture page cache record
+
+Reads before a primitive's first miss return the record's copy, which differs from local memory only if the record is
+stale (design 4.5). A textured parallel primitive: if the host cannot prove the record fresh (or its page outside the
+primitive's texture set), `gs_draw_aux.comp` mode 0 compares the 8 KiB copy with local memory on the GPU. For a
+primitive of up to 1,024 pixels the GPU decides: if the record is stale the parallel dispatch returns and conditional
+ordered dispatches draw it (no wait). For a larger one the host reads the answer back at once (one wait) and records
+only the path that applies (otherwise a full-screen sprite would carry about 1,100 conditional dispatches that almost
+always do nothing). After it, mode 1
+sets the record to the page of the last read in the reference's read order (`((pixel index + 1) << 9) | page`, one
+`atomicMax` per invocation) with a copy of local memory: the copy taken at the last miss equals local memory because
+nothing the primitive writes is read. The host's "fresh" state: TEXFLUSH and Reset make it fresh (no page); any write to
+a page the record can be on makes it possibly stale; an ordered primitive with feedback makes it possibly stale; a
+loaded capture's record is compared with local memory once the frontend has copied memory in.
+
+### 37.4 The start-up self-test, part (d)
+
+The backend's draw path on part (b)'s random state and 96 primitives plus eight designed sprites (a textured one, an
+untextured one writing its texture page so the record goes stale, the textured one again, which must read the stale
+copy, one with feedback, one more, then another write to that page and a large textured sprite twice, for the
+host-wait path): 104 primitives (30 parallel, 71 ordered, 3 empty, 15 checks, 2 waited, both stale and drawn by the ordered path),
+local memory and the record equal to the same kernel on the CPU. On a difference it replays in lockstep and names the first differing
+primitive and its path.
+
+### 37.5 Fuzzer
+
+`er276_gs_fuzz --hw --xfer` (Hardware with GPU draws against Software; `--akernel`: against the CPU kernel directly;
+`--spread`: frame, Z and textures apart so most primitives take the parallel path):
+
+| Build | Runs | Steps | Primitives | CLUT loads | TEXFLUSH | Transfers / clears / writes | Differences |
+|---|---|---|---|---|---|---|---|
+| **final** (Tue 1 Dec 11:46 - 13:19, one GPU job) | seed 131 `--big` and 132 `--big --spread` (every 10); 141 `--mx game --spread`; 151 `--akernel --spread`; 152 `--akernel` with every switch off (every 25) | 240,000 | 187,065 | 19,224 | 4,860 | 28,851 | **0** |
+| 32,768-pixel ordered chunks, no submission budget (Mon 04:59 - 06:28) | seeds 101-108 (exact constant x sprite flip x ER-143 on / off, half `--spread`, 100,000 each, every 25), 121 (20,000, every step) | 820,000 | 639,795 | 65,652 | 16,259 | 98,294 | 0 |
+| 2,048-pixel chunks | seed 122 (`--spread`, 20,000, every step) | 20,000 | 15,639 | 1,554 | 418 | 2,389 | 0 |
+| 256-pixel chunks, before the large-check wait | seed 131 `--big` with dispatch timing (37.7) | 20,000 | 15,667 | 1,616 | 375 | 2,342 | 0 |
+
+The earlier builds draw with the same semantics; they differ only in how the ordered path is split into dispatches
+and submissions (and, for the first two, in the stale check of large primitives). The 32,768-pixel build's other runs
+(seeds 131, 132 at first; 141, 151, 131, 132 on the 2,048 build) were cut short by the GPU resets of 37.7, which the
+fuzzer caught as differences after VK_ERROR_DEVICE_LOST; their results are not counted.
+
+**Negative controls** (a separate build tree, `game_build\out\neg`, plants switched by environment variables that
+existed only there; the source was reverted and checked by SHA-1): the feedback rule removed, so feedback primitives
+take the parallel path: the fuzzer found a difference at step 0 (self-test part (d) did not: its feedback sprite came
+out equal); the stale check removed: self-test part (d) caught it at primitive 98 and Hardware refused to start.
+
+### 37.6 Replay matrix
+
+`er142_gs_replay` over all 29 readable captures, Software and Hardware, `PS2X_GS_THREAD` 0 / 1 / check x
+`PS2X_SPRITE_FLIP` 1 / 0 x `PS2X_GS_EXACT_CONSTANT` 1 / 0, plus `PS2X_GS_RASTER=0`: 754 replays
+(`C:\rs\recomp\work_er278\scripts\matrix.sh`, the final build, one GPU job, Tue 1 Dec 09:47 - 11:46):
+
+| Result | Count |
+|---|---|
+| Hardware / Software pairs with the same end-VRAM SHA-256 and presented-frames digest | **377 of 377** |
+| Check-mode replays (ER-141's Software shadow) with a mismatch | **0 of 232** (Hardware's 116 included) |
+| Settings where thread modes 0 / 1 / check disagree | 0 |
+| Hardware replays that fell back to Software | 0 (every one logged `renderer: hardware`) |
+| Latch mismatches against the live run | the same on both renderers, as in spikes 35.3 and 36.5: ER-274's known latch in `gs_20261128_145024_2` (every setting) and `gs_20261129_173512_0` with patch 24 off (captured with it on) |
+
+**Software unchanged**: the replay tool built before ER-278 (`work_er278\pre\er142_gs_replay.exe`) and the final
+build with `PS2X_GS_RENDERER` unset give the same end VRAM and presented frames in 261 of 261 replays.
+
+Earlier, partial runs on builds without the submission budget (37.7) are kept as `matrix_prebudget.txt` (691 lines:
+338 of 340 pairs equal, the 2 others being the two replays a GPU reset hit) and `matrix_aborted.txt`.
+
+### 37.7 The Windows GPU timeout (five driver resets) and the dispatch and submission budgets
+
+Windows resets the GPU when one dispatch runs for about 2 s (TDR; System log `nvlddmkm` event 153; every Vulkan device
+on the machine then returns VK_ERROR_DEVICE_LOST). The ordered path runs on one GPU thread, and soft float there costs
+about **0.2 ms per pixel** (`PS2X_GS_HW_TIMING`, new: each dispatch alone in a submission, host-timed):
+
+| Build | Ordered pixels per dispatch | What happened |
+|---|---|---|
+| first | 32,768 (row ranges) | Mon 06:29:12 and 06:29:30: two resets in `--big` fuzz runs (seeds 131, 132); the fuzzer caught the garbage |
+| second | 2,048 (row ranges); self-test (b) one primitive per dispatch | Mon 07:19:51: a third reset with four fuzz jobs sharing the GPU; DISP-07's watchdog (`work_er278\scripts\watchdog.ps1`) stopped every GPU job at 07:20:02 |
+| measured (2,048, one job, seed 131, 9,000 steps, Mon 15:07) | | worst dispatch per pipeline: ordered draw 545 ms (38,574 dispatches, mean 25 ms; all 199 dispatches over 100 ms were ordered draws); ER-277's ordered clear 94 ms, copy 58 ms, upload 32 ms; parallel draw 7.4 ms; aux 1.7 ms; CLUT 7.4 ms |
+| 256 | ranges of pixel indices (a single wide row is split too) | `--big` seed 131, 20,000 steps, one job, timing on: 0 differences; worst dispatch: ordered draw 77 ms (585,452 dispatches, none over 100 ms), parallel 4.2 ms, ER-277's clear / copy / upload 95 / 57 / 33 ms |
+| 256, 3 jobs (Tue 03:20) | | `nvlddmkm` event 13, "Graphics FECS Exception: Logging error 0x2" (the context-switch unit); watchdog stop |
+| 256, one job (Tue 04:48) | | event 153 twice, 5 s apart, on the first two Hardware replays of `gs_20261123_171551_2` (ER-142's menu capture) |
+| final: 256 plus a submission budget | | that capture 5 s, equal to Software; the whole matrix and the fuzz runs on one job with no driver event |
+
+**The submission, not the dispatch, is what Windows times.** A CPU-only dry run (`PS2X_GS_HW_DRYRUN=<file>`, new:
+every dispatch, copy, fill and submit written to a file, nothing sent to the GPU, the self-test skipped) of
+`gs_20261123_171551_2` showed 13 submissions for the whole capture, one of them holding 1,120 ordered-path dispatches
+(two large sprites drawn by the ordered path because their frame and Z pages overlap): about 57 s of GPU work in one
+submission, although each dispatch takes about 50 ms. The backend submitted only at sync points (readbacks, latches,
+flushes); ER-277's CPU draws used to force a sync around nearly every draw, so it never met this. **Fix:** the Vulkan
+host estimates the work it records (an ordered draw 0.25 ms per pixel of its range, a whole primitive 50 ms, any other
+dispatch 5 ms) and submits without waiting once the estimate passes 300 ms (`kSubmitBudgetMs`): 256 submissions in
+the dry run, the worst estimated at 320 ms. The commands keep their order on the one queue, and every dispatch starts
+with a full barrier whose scope covers everything submitted earlier, so results cannot change. The 03:20 context-switch
+exception fits the same picture (one process holding the GPU for tens of seconds while two others wait; Unconfirmed).
+DISP-07's watchdog (`work_er278\scripts\watchdog.ps1`: any new `nvlddmkm` event or VK_ERROR_DEVICE_LOST in a run log
+stops every GPU job) stopped the runs within 15 s each time.
+
+A lost device is logged (`[er278] vkQueueSubmit / vkWaitSemaphores: VK_ERROR_DEVICE_LOST`) but not yet acted on
+(DISP-07 noted the Software fallback on ER-280). ER-277's ordered transfers stay one invocation per command (94 ms
+worst here); a very large ordered clear could in principle approach the limit (Unconfirmed; 0 ordered clears in the
+gameplay captures).
+
+### 37.8 Check mode
+
+ER-277 pulled the GPU's pages into the host mirror after every call when `PS2X_GS_THREAD=check`, which with GPU draws
+makes every draw wait (the beach capture's check replay ran over 23 minutes with the GPU shared). The frontend reads
+local memory directly only in ER-141's check, right after a drain (`er141ShadowSyncUnlocked`, `er141CheckStateUnlocked`);
+it now calls `Er278SyncHostMirror` there (a no-op for Software) and the backend pulls only then: 154 s with the GPU
+shared, 0 mismatches.
+
+### 37.9 Replay times (Unconfirmed as speed figures: one dispatch per primitive, a full barrier between commands)
+
+`scripts/timing.sh`, default settings (GS thread on), one replay at a time with the GPU otherwise idle, replay time
+without start-up (Tue 1 Dec 13:19 - 13:28):
+
+| Capture (spike 35's names) | Software ms | Hardware ms |
+|---|---|---|
+| ER-141 corridor / beach | 37 / 40 | 1,380 / 5,990 |
+| ER-270's six beach captures | 22 - 47 | 4,144 - 8,033 |
+| ER-276 title / story text / story picture (boat) | 9 / 8 / 8 | 1,300 / 3,181 / 4,800 |
+| ER-276 cutscene captures (six: story picture to cutscene, cutscene start, ship x 2, boat, Cain in the boat) | 40 - 66 | 3,616 - 8,429 |
+| ER-276 memory-card load / save room / beach / pause Options | 11 / 16 / 33 / 14 | 3,532 / 661 / 4,409 / 4,616 |
+| ER-142 menus 0 / 1 / 2 / 3, corridor (4) | 31 / 35 / 22 / 31, 49 | 709 / 1,014 / 4,926 / 1,209, 1,781 |
+| ER-200 Agetec movie / FMV / FromSoftware logo | 348 / 410 / 401 | 146,068 / 171,948 / 30,273 |
+
+Hardware is about 40 to 420 times slower than Software here, as a renderer with one dispatch per primitive, a full barrier
+between commands and soft float on every pixel must be: per draw, a few dispatches of tens of microseconds each; the
+movie captures send their full-screen sprites down the ordered path (the conservative feedback rule: their texture
+set overlaps their frame), about 0.2 ms per pixel on one GPU thread. Batching (ER-279's passes and binning) and the
+hardware-float path (ER-281) are where speed comes from; tightening the texture set to the sampled coordinates
+(ER-279's page tracker) moves the movie sprites to the parallel path.
+
+### 37.10 Files
+
+- Recomp: `patches/er278_gs_gpu_draw.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 28,
+  `tools/recomp/ER-278_gs_gpu_draw.md`, this section.
+- Patch 28's files (in `game_build\ps2xRuntime`): new `shaders/gs/gs_draw_par.comp`, `gs_draw_aux.comp`; changed
+  `CMakeLists.txt`, `include/runtime/gs/gs_backend.h`, `gs_cpu_backend.h`, `src/lib/gs/gs_frontend.cpp`,
+  `src/lib/gs/gpu/gs_exact_kernel.h`, `gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`, `er276_kernel_backend.inl`,
+  `shaders/gs/gs_common.glsl`, `gs_draw.comp`, `tools/er276_gs_fuzz.cpp`.
+- Outside git: `C:\rs\recomp\work_er278\` (`a\` files before the change, `pre\` the tools before it, `scripts\`,
+  `logs\`, fuzz results, `matrix.txt`, `matrix_pre.txt`, `timing.txt`, `PAUSE.md`); `game_build\out\neg\` the
+  negative-control build.
+
+### 37.11 Not verified / Unconfirmed / Unofficial
+
+- The live game in Hardware mode (ER-280). The game exe is rebuilt with patch 28, Software default.
+- Other GPUs and drivers; the TDR budget is sized for this RTX 3050 (0.2 ms per pixel on one thread).
+- First start of a new exe: about 4 minutes (the driver compiles the soft-float pipelines; ER-277: 90 s); ER-295.
+- The submission budget's cost model is an estimate (measured 0.2 ms per ordered pixel here, budgeted 0.25); a slower
+  GPU needs a larger margin.
+- Self-test part (d)'s feedback sprite did not catch the planted feedback-rule error (the fuzzer did, at step 0).
+- Unofficial labels: `PS2X_GS_HW_DRAW`, `PS2X_GS_HW_TIMING`, `PS2X_GS_HW_DRYRUN`, submission budget, parallel path, ordered path, fresh record, stale check,
+  `Er278Record`, `Er278SyncHostMirror`.
