@@ -3641,3 +3641,286 @@ hardware-float path (ER-281) are where speed comes from; tightening the texture 
 - Self-test part (d)'s feedback sprite did not catch the planted feedback-rule error (the fuzzer did, at step 0).
 - Unofficial labels: `PS2X_GS_HW_DRAW`, `PS2X_GS_HW_TIMING`, `PS2X_GS_HW_DRYRUN`, submission budget, parallel path, ordered path, fresh record, stale check,
   `Er278Record`, `Er278SyncHostMirror`.
+
+## 38. ER-279: passes, 32 x 32 tiles, the page tracker and the pass-level page cache, equal to Software (ER-144's build card d) (Tue 1 Dec 2026)
+
+Written by ER-279 (Opus 5.5, high), Tue 1 Dec 2026 from 14:02 Eastern. Question (design `docs/gs_compute_design.md` 4.5,
+5.1-5.3): can the Hardware renderer draw many primitives per dispatch, in passes of 32 x 32 tiles, with Software's
+results bit for bit, and how fast is it? **Short answer: yes, exactly (377 of 377 replay pairs, 410,000 fuzz steps, 0 differences; the title capture's counters as ER-276 predicted), 5-26 times faster than ER-278 on gameplay (100-500 times on movies and title) but still 4-17 times slower than Software there.** The twenty-ninth local patch
+`er279_gs_passes.patch` (inside the Hardware renderer, which stays off by default) replaces ER-278's one dispatch per
+primitive with passes; ER-278's per-primitive path stays selectable (`PS2X_GS_HW_DRAW=prim`) and still draws what a
+pass cannot take. Software is unchanged and the default. Change: `tools/recomp/ER-279_gs_passes.md`.
+
+### 38.1 Passes and the page tracker (design 5.1, 5.3)
+
+A pass is a run of consecutive triangles and sprites with one frame / Z target (ER-276's count mode's key: FBP, FBW,
+frame psm, and ZBP / Z psm when Z is read or written). The host (the GS thread) admits a primitive only when its
+pixels cannot reach another pixel's bytes or a texel another primitive of the pass reads:
+
+| Check | Rule | Else |
+|---|---|---|
+| format, box | triangle or sprite, frame CT32 / CT24 / CT16 / CT16S, Z format when ZTE (ER-278's sets), box inside 0..2047 | ER-278's per-primitive path |
+| pixel ownership | frame and Z rectangles pixel-disjoint (x below FBW x 64, page span within 4 MiB), frame and Z pages apart | ER-278's per-primitive path |
+| feedback | no texture page among its frame / Z pages | ER-278's per-primitive path |
+| target | the pass's key | new pass (break "target") |
+| RAW / WAR | no page it reads written earlier in the pass; no page it writes read earlier | new pass |
+| pass-level ownership | frame pages against the pass's Z pages and back, the pass's page span within 4 MiB | new pass ("alias") |
+| budget | at most 128 primitive boxes on any 8 x 8 block of the pass (the per-invocation work bound, 38.6), 16,384 primitives, 16 M stale-lead pixels, 512 CLUT loads | new pass ("budget") |
+
+Page sets are conservative. Two refinements against ER-278: the next page is counted only for a block base that is not
+page aligned (checked at start against the eight page tables: every block-0 entry stays inside its page cell), and a
+sprite's texture pages come from the coordinates it samples (38.3).
+
+Commands that arrive while a pass is open are recorded at once and so run before the pass's raster: an upload,
+local-to-local copy or clear only when it touches no page the pass reads or writes (else the pass closes first,
+"transfer"), a CLUT load only when it reads no page the pass writes ("CLUT") and the page cache rule of 38.4 allows it,
+a TEXFLUSH by the same rule. Readbacks, latches, snapshots, state saves and loads, resets, ReadVram / WriteVram close
+the pass ("sync").
+
+### 38.2 Binning and the tile raster (design 5.2)
+
+The host bins each admitted primitive by its box (the shared kernel's own set-up, run on the host: the reference's
+loop range) into the 32 x 32 tiles it meets; each tile's list holds primitive indices in GS order. At the close the
+records (the 96-word record, the set-up, CLUT version, box), tile headers and lists go into the pass buffer (32 MiB,
+binding 7). `gs_tile.comp`: four workgroups of 16 x 16 per tile, one invocation per pixel, the tile's list in order, and
+for each primitive whose box holds the pixel the same per-pixel function as the reference's loop. Exact because no
+other invocation touches the pixel's frame / Z bits and no texel read in the pass is written in it.
+
+### 38.3 Sprite texture pages from the sampled coordinates
+
+ER-278 took a primitive's whole texture rectangle (0 to the largest coordinate its wrap mode can return), so the movie
+captures' full-screen sprites, whose texture rectangle reaches into their own frame, all took the one-thread ordered
+path (146-172 s per replay). A sprite's sample coordinate depends only on its column (u) or row (v), through the
+kernel's own steps: tx = (x - X0 + 0.5) / W, texUf = tx du + u0, then for FST the 1/16 fixed point clamped to 0..0xFFFF
+and back, for STQ / texW and x texW (folded or not as the kernel does), then the nearest truncation or the bilinear
+floor and floor + 1. Every step is non-decreasing in its operand under one rounding mode (FTZ and DAZ keep the order;
+the multiply by du reverses it when du < 0), so over the box's columns u lies between its values at the first and the
+last column, computed on the host with the same soft-float functions. The narrowing is refused (the whole rectangle is
+used) if any step meets NaN, an infinity, a conversion outside int32 or a column difference that wraps. The wrap mode
+then maps the interval: REPEAT to one or two intervals modulo the (power of two) size, or the whole size; CLAMP and
+REGION_CLAMP monotonically; REGION_REPEAT keeps ER-278's [0, MIN | MAX]. Triangles keep ER-278's rectangle. Result:
+every movie, logo and menu sprite is narrowed (dry runs: no sprite kept the whole rectangle), and no capture sends a
+primitive to the per-primitive path for feedback any more.
+
+### 38.4 The pass-level page cache record and the stale lead (design 4.5)
+
+Inside a pass no page a primitive reads is written, so after the pass's first miss every read returns local memory,
+and the record the pass leaves is the page of its last read with a copy of local memory: each primitive's last read,
+as ((pixel index + 1) << 9) | page, goes into a per-primitive key (atomicMax per subgroup), and after the raster
+`gs_pass_aux.comp` mode 1 takes the last primitive with a key and copies that page into the record (or leaves the
+record if nothing read). Before the first miss, reads of the record's page P0 return its copy C0, which differs from
+memory only if the record is stale. The host keeps ER-278's "fresh" tracking; a textured primitive admitted while the
+record may be stale and may be read (its page set meets the record's possible pages) makes the pass a stale-lead
+pass. Before its raster the GPU then decides, with no host wait (ER-278 waited for large primitives):
+`gs_pass_aux.comp` mode 0 (is C0 different from memory and P0 in the pass's texture page set) and `gs_lead.comp`,
+which follows the read addresses of every textured primitive of the pass with the kernel (nothing written) and finds
+the first read in GS order whose page is not P0: the first such primitive and, per primitive, the key (pixel index << 2
+| read number) of its first such read. The raster serves the reads before it from C0 (and counts them, and those that
+differ from memory); if no read leaves P0 the record keeps C0. A CLUT load or TEXFLUSH that arrives inside a pass sets
+the record itself before the raster runs, which is only right when the pass's earlier primitives do not depend on the
+record: allowed in a pass with no stale-lead candidate (and a CLUT load only if the record is fresh or the load cannot
+read its page), after which the lead counts from the next primitive; otherwise the pass closes first ("cache order").
+
+### 38.5 The named test: the title capture
+
+ER-276's count mode (`PS2X_GS_KERNEL=count`, spike 35.4) predicted for `er276\gs_20261128_203143_0`: 12 primitives
+(11 touching memory), 64 stale reads (draw 3, a CT32 sprite at TBP 6720: reads 0-63 before its first miss), 0
+ordered-path triggers, 11 passes with breaks target 2 / transfer 8 / sync 1. ER-279's Hardware replay (default
+settings): **11 passes, breaks target 2 / transfer 8 / sync 1, 11 tile primitives (1 empty), 0 on the per-primitive
+path, 64 reads served from the record's copy, 64 of them stale**; end VRAM = live (479747a7...), presented frames
+e36944ec..., equal to Software. ER-278 had 3 of these primitives on the ordered path (2 by the next-page alias rule, 1
+by the texture rectangle) and 6 stale checks, all waited for on the host. Not compared: stale CLUT entry reads (0
+predicted; CLUT loads run ER-277's literal path, which has no counter).
+
+### 38.6 Dispatch and submission bounds (the Windows GPU timeout)
+
+ER-278's rules stay: about 300 ms of estimated work per submission (`kSubmitBudgetMs`), ordered draws in 256-pixel
+ranges. New: a tile workgroup's longest invocation is bounded by the most primitive boxes on one 8 x 8 block of the
+pass (at most 128) times the time of one full soft-float pixel; first GPU runs used a diagnostic cap of 8 and 32
+(`PS2X_GS_HW_BLOCKCAP`) with every dispatch timed alone (`PS2X_GS_HW_TIMING`, now measured with GPU timestamps): the
+worst tile dispatch at cap 32 took 31 ms against 22 ms estimated with 0.6 ms per pixel, so the estimate is 1.0 ms per
+pixel (128 ms at the full cap). The raster is split into dispatches of tiles whose total-work estimate stays under
+120 ms; the stale-lead finder is bounded by 16 M pixels per pass (64 per invocation at most); ER-277's ordered clears,
+copies and uploads now run 32,768 items per dispatch (ER-278 measured up to 95 ms for a whole one). Diagnostics:
+`PS2X_GS_HW_PIPECACHE=<file>` keeps the driver's compiled pipelines between runs (first compile 347 s, then 0.02 s;
+results cannot change; ER-295 owns the shipped answer) and a dry run creates no pipelines.
+
+### 38.7 Replay matrix
+
+`er142_gs_replay` over all 29 readable captures, Software and Hardware (the passes), `PS2X_GS_THREAD` 0 / 1 / check x
+`PS2X_SPRITE_FLIP` 1 / 0 x `PS2X_GS_EXACT_CONSTANT` 1 / 0, plus `PS2X_GS_RASTER=0`, plus one replay per capture of ER-278's
+per-primitive path (`PS2X_GS_HW_DRAW=prim`, default settings): 783 replays (`scripts/matrix.sh`, the final build, one GPU
+job, Tue 1 Dec 17:41 - 18:10; the same on the build before the TEXFLUSH fix, 15:01 - 15:36, `matrix_prefix.txt`):
+
+| Result | Count |
+|---|---|
+| Hardware (passes) / Software pairs with the same end-VRAM SHA-256 and presented-frames digest | **377 of 377** |
+| ER-278's per-primitive path / Software pairs | **29 of 29** |
+| Check-mode replays (ER-141's Software shadow) with a mismatch | **0 of 232** (Hardware's 116 included) |
+| Settings where thread modes 0 / 1 / check disagree | 0 |
+| Hardware replays that fell back to Software | 0 |
+| Latch mismatches against the live run | the same on both renderers, as in spikes 35-37: ER-274's latch in `gs_20261128_145024_2` (every setting), `gs_20261129_173512_0` with patch 24 off |
+
+**Software unchanged**: the Software lines equal ER-278's final matrix (the same tool before ER-279) in 377 of 377.
+
+Passes per capture (CPU-only dry runs of the final build: the host decisions are the same as on the GPU) against ER-276's count mode (passes under its SF rules):
+
+| Capture | ER-276 count: passes (target / transfer / sync) | ER-279: passes (target / transfer / sync / budget / cache order / other) | tile primitives | per-primitive path |
+|---|---|---|---|---|
+| `gs_20261124_162033_0` | 8 (2 / 0 / 6) | 32 (2 / 0 / 7 / 23 / 0 / 0) | 9625 | 0 |
+| `gs_20261124_162129_1` | 8 (1 / 2 / 5) | 89 (1 / 2 / 5 / 64 / 17 / 0) | 23123 | 0 |
+| `base_agetec` | 34 (0 / 0 / 34) | 40 (0 / 0 / 34 / 0 / 6 / 0) | 40 | 0 |
+| `base_fmv` | 40 (0 / 0 / 40) | 40 (0 / 0 / 40 / 0 / 0 / 0) | 40 | 0 |
+| `base_fromlogo` | 317 (0 / 265 / 52) | 317 (0 / 265 / 52 / 0 / 0 / 0) | 360 | 0 |
+| `gs_20261128_142734_0` | 8 (1 / 2 / 5) | 49 (1 / 2 / 5 / 24 / 17 / 0) | 14635 | 0 |
+| `gs_20261128_142743_1` | 7 (1 / 1 / 5) | 81 (1 / 2 / 5 / 56 / 17 / 0) | 22252 | 0 |
+| `gs_20261128_142806_2` | 6 (0 / 1 / 5) | 18 (0 / 2 / 4 / 12 / 0 / 0) | 6873 | 0 |
+| `gs_20261128_145011_0` | 5 (1 / 2 / 2) | 20 (1 / 2 / 2 / 15 / 0 / 0) | 11187 | 0 |
+| `gs_20261128_145019_1` | 7 (1 / 1 / 5) | 60 (1 / 2 / 4 / 36 / 17 / 0) | 16866 | 0 |
+| `gs_20261128_145024_2` | 4 (1 / 0 / 3) | 101 (1 / 1 / 2 / 80 / 17 / 0) | 14548 | 0 |
+| `gs_20261128_203143_0` | 11 (2 / 8 / 1) | 11 (2 / 8 / 1 / 0 / 0 / 0) | 11 | 0 |
+| `gs_20261128_203155_1` | 1 (0 / 0 / 1) | 1 (0 / 0 / 1 / 0 / 0 / 0) | 1 | 0 |
+| `gs_20261128_203231_2` | 7 (3 / 1 / 3) | 110 (3 / 1 / 3 / 30 / 73 / 0) | 30569 | 0 |
+| `gs_20261128_203243_3` | 7 (3 / 1 / 3) | 120 (3 / 1 / 3 / 39 / 74 / 0) | 32685 | 0 |
+| `gs_20261129_173200_0` | 1 (0 / 0 / 1) | 1 (0 / 0 / 1 / 0 / 0 / 0) | 1 | 0 |
+| `gs_20261129_173315_1` | 5 (0 / 2 / 3) | 112 (0 / 1 / 4 / 43 / 64 / 0) | 25527 | 0 |
+| `gs_20261129_173512_0` | 6 (0 / 2 / 4) | 105 (0 / 2 / 4 / 25 / 74 / 0) | 29861 | 0 |
+| `gs_20261129_173522_1` | 6 (0 / 1 / 5) | 116 (0 / 1 / 5 / 36 / 74 / 0) | 32624 | 0 |
+| `gs_20261129_173536_2` | 5 (0 / 1 / 4) | 129 (0 / 1 / 4 / 76 / 48 / 0) | 23216 | 0 |
+| `gs_20261129_173731_0` | 41 (0 / 40 / 1) | 46 (0 / 35 / 1 / 0 / 9 / 1) | 57 | 1 |
+| `gs_20261129_173742_1` | 3 (1 / 0 / 2) | 4 (1 / 0 / 2 / 1 / 0 / 0) | 1647 | 0 |
+| `gs_20261129_173806_2` | 5 (1 / 2 / 2) | 47 (1 / 2 / 2 / 25 / 17 / 0) | 15355 | 0 |
+| `gs_20261129_173814_3` | 163 (0 / 162 / 1) | 173 (0 / 141 / 1 / 0 / 30 / 1) | 198 | 1 |
+| `gs_20261123_171518_0` | 6 (1 / 0 / 5) | 7 (1 / 0 / 5 / 1 / 0 / 0) | 1727 | 0 |
+| `gs_20261123_171536_1` | 9 (3 / 0 / 6) | 11 (3 / 0 / 6 / 2 / 0 / 0) | 4163 | 0 |
+| `gs_20261123_171551_2` | 124 (0 / 121 / 3) | 203 (0 / 60 / 2 / 0 / 140 / 1) | 237 | 1 |
+| `gs_20261123_171601_3` | 4 (0 / 0 / 4) | 8 (0 / 0 / 4 / 4 / 0 / 0) | 3388 | 0 |
+| `gs_20261123_171619_4` | 19 (0 / 10 / 9) | 41 (0 / 10 / 10 / 19 / 2 / 0) | 10051 | 0 |
+
+The movies, the logo, the title and most menus have ER-276's passes or a few more; gameplay has many more, from the
+per-block work bound (budget) and from CLUT loads arriving inside stale-lead passes (cache order: gameplay runs with a
+record the host cannot prove fresh, so nearly every gameplay pass is checked). No gameplay capture puts a primitive on
+the per-primitive path any more (ER-278: 4 to 1,650 per capture, by its conservative feedback and alias rules); three
+menu captures still send one each (38.10).
+
+### 38.8 Fuzzer
+
+`er276_gs_fuzz --hw --xfer` (Hardware with the passes against Software, or against the CPU kernel with `--akernel`). ER-278's
+modes give the passes one primitive each (every primitive has its own random target), so a new mode `--runs N` holds the
+frame / Z target, scissor and offset for runs of 1..N primitives over a shared area, takes textures from eight shared
+slots and aims half the uploads, copies and CLUT sources at those slots: passes of many overlapping primitives, every
+kind of pass break, CLUT loads and TEXFLUSHes inside passes, and stale records met by the stale lead. Final build, one
+GPU job (`C:\rs\recomp\work_er279\fuzz_campaign.txt`, Tue 1 Dec 15:53 - 17:41):
+
+| Seed | Switches (exact / flip / ER-143) | Mode | Steps (compared every) | Primitives | CLUT loads | TEXFLUSH | Transfers / clears / writes | Differences |
+|---|---|---|---|---|---|---|---|---|
+| 201 | 1 / 1 / 1 | `--runs 40` | 100,000 (25) | 77,994 | 8,038 | 2,010 | 11,958 | 0 |
+| 202 | 1 / 1 / 1 | `--runs 40 --big` | 20,000 (10) | 15,683 | 1,556 | 393 | 2,368 | 0 |
+| 203 | 1 / 1 / 1 | `--runs 200` | 50,000 (50) | 38,997 | 3,996 | 969 | 6,038 | 0 |
+| 204 | 0 / 0 / 0 | `--runs 40 --akernel` | 50,000 (25) | 38,920 | 4,022 | 968 | 6,090 | 0 |
+| 205 | 1 / 1 / 1 | `--runs 40 --mx game` | 50,000 (25) | 39,088 | 3,929 | 984 | 5,999 | 0 |
+| 206 | 0 / 1 / 0 | `--spread` | 50,000 (25) | 39,040 | 4,080 | 1,007 | 5,873 | 0 |
+| 207 | 1 / 0 / 1 | `--big --spread` | 20,000 (10) | 15,644 | 1,621 | 381 | 2,354 | 0 |
+| 208 | 0 / 0 / 0 | (plain) | 50,000 (25) | 39,006 | 4,087 | 985 | 5,922 | 0 |
+| 209 | 1 / 1 / 1 | `--runs 12` | 20,000 (1) | 15,605 | 1,646 | 416 | 2,333 | 0 |
+| **total** | | | **410,000** | **319,977** | **32,975** | **8,113** | **48,935** | **0** |
+
+**One bug found and fixed on the way** (15:43, seed 201, step 20,099): local memory equal, but the page cache record's
+bytes differed while both records named no page. A TEXFLUSH inside a pass after textured primitives was recorded at once
+and so ran before their raster: TEXFLUSH keeps the record's bytes, which in the reference are then the copy of the last
+page those primitives read, on the GPU still the pre-pass copy. Invisible in the frames (the next read misses either
+way) but part of the state the capture and check mode compare. Found with two new diagnostics (`--trace-from`,
+`PS2X_GS_HW_PASSLOG`); fixed by closing the pass before such a TEXFLUSH ("cache order"). Seed 201 then passed its 100,000
+steps; the matrix of 38.7 was run again on the fixed build.
+
+### 38.9 Negative controls
+
+A separate build tree (`game_build\out\neg`), plants switched by environment variables that existed only there, the
+source restored afterwards and checked by SHA-1:
+
+| Plant | Caught by |
+|---|---|
+| the RAW / WAR checks removed | fuzzer `--runs 40`, seed 301, step 549 (the record differs) |
+| the stale lead removed (no primitive is a lead candidate) | the title capture (end VRAM 76009622... instead of the live 479747a7...) and self-test part (e) (2,241 bytes differ: Hardware refuses to start) |
+| sprite texture page sets emptied | fuzzer `--runs 40`, seed 302, step 294 |
+
+Self-test part (e) first missed the removed stale lead: its later sprites redrew the pixels the lead had decided, from
+a fresh record. Each round now draws into its own frame pages and the last sprite below the two before it; then it
+catches the plant (ER-278's self-test (d) had the same kind of gap, ER-303).
+
+### 38.10 Speed
+
+`scripts/timing.sh`, default settings (GS thread on), one replay at a time, Tue 1 Dec 18:11 - 18:13 with the GPU otherwise
+nearly idle (2-13 % before the run; other software used it at 67-76 % around 15:00, which doubled replay times then);
+replay time without start-up; GPU busy = the sum of each submission's GPU time from timestamps (overlaps removed). Every
+Hardware replay here ended with Software's end VRAM and presented frames (the final build's last check, besides 38.7).
+
+| Capture | Software ms | Hardware ms (ER-279) | GPU busy ms | Hardware ms (ER-278) | ER-279 / Software |
+|---|---|---|---|---|---|
+| ER-141 corridor | 39 | 252 | 222 | 1,380 | 6.5x |
+| ER-141 beach | 40 | 377 | 392 | 5,990 | 9.5x |
+| Agetec movie | 354 | 368 | 162 | 146,068 | 1.0x |
+| FMV | 426 | 468 | 190 | 171,948 | 1.1x |
+| FromSoftware logo | 410 | 278 | 61 | 30,273 | 0.7x |
+| ER-270 beach 1 | 47 | 312 | 279 | 8,033 | 6.6x |
+| ER-270 beach 2 | 48 | 383 | 347 | 5,817 | 8.0x |
+| ER-270 beach (far cliff) | 42 | 179 | 155 | 4,144 | 4.2x |
+| ER-270 beach 4 | 41 | 218 | 203 | 5,349 | 5.3x |
+| ER-270 beach 5 | 37 | 310 | 298 | 7,062 | 8.4x |
+| ER-270 beach 6 | 22 | 385 | 368 | 5,064 | 17.4x |
+| title | 9 | 8 | 4 | 1,300 | 0.9x |
+| story text | 8 | 6 | 2 | 3,181 | 0.8x |
+| story picture to cutscene | 46 | 560 | 533 | 8,429 | 12.2x |
+| cutscene (ship) | 42 | 603 | 581 | 8,106 | 14.5x |
+| story picture (boat) | 9 | 12 | 8 | 4,800 | 1.4x |
+| cutscene (Cain in the boat) | 67 | 648 | 623 | 5,430 | 9.7x |
+| cutscene start | 54 | 557 | 520 | 8,395 | 10.3x |
+| cutscene (ship) 2 | 46 | 581 | 592 | 8,146 | 12.7x |
+| cutscene (boat) | 64 | 635 | 613 | 3,616 | 9.9x |
+| memory-card load | 11 | 3524 | 3520 | 3,532 | 322.7x |
+| save room | 16 | 66 | 56 | 661 | 4.0x |
+| beach (ER-276) | 33 | 257 | 277 | 4,409 | 7.7x |
+| pause Options | 15 | 4598 | 4593 | 4,616 | 312.1x |
+| ER-142 menu 0 | 32 | 86 | 61 | 709 | 2.7x |
+| ER-142 menu 1 | 36 | 152 | 124 | 1,014 | 4.2x |
+| ER-142 menu 2 | 22 | 4793 | 4779 | 4,926 | 217.1x |
+| ER-142 menu 3 | 31 | 137 | 112 | 1,209 | 4.4x |
+| ER-142 corridor | 51 | 256 | 212 | 1,781 | 5.0x |
+
+**What it means.** One dispatch per primitive with a full barrier between them was ER-278's bound; passes remove it:
+Hardware is now 5-26 times faster than ER-278 on gameplay and 100-500 times on the movies, logo, title and story screens, at Software's speed on the
+movies, faster on the FromSoftware logo and the title. On gameplay and the cutscene it is still **4-17x slower than
+Software** (GPU busy 155-623 ms per capture against Software's 22-67 ms GS-thread replay): the GPU raster itself is the
+bound, the soft-float pixel. Estimate from the corridor: about 0.5 ms of lane time per box pixel against ER-278's 0.2 ms on
+one GPU thread alone, i.e. little latency hiding (the kernel's register use) and about a third of the lanes of a warp
+busy on small triangles. One try to raise lane use (each invocation skipping to its next covered primitive) was 3x
+slower (divergent per-lane loops) and was reverted. The design's lever is the hardware-float path (ER-281). **The card's
+aim (below Software's GS-thread ms on gameplay captures) is not met.** Three menu captures stay as slow as on ER-278
+(3.5-4.8 s): each has one full-screen (640 x 224) textured primitive whose conservative page sets meet its own frame /
+Z pages, so ER-278's one-thread path draws it in 560 dispatches (ER-276's exact count found no real feedback there).
+
+### 38.11 Files
+
+- Recomp: `patches/er279_gs_passes.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 29,
+  `tools/recomp/ER-279_gs_passes.md`, this section.
+- Patch 29's files (in `game_build\ps2xRuntime`): new `shaders/gs/gs_tile.comp`, `gs_lead.comp`, `gs_pass_aux.comp`;
+  changed `CMakeLists.txt`, `shaders/gs/gs_common.glsl`, `gs_clear.comp`, `gs_copy.comp`, `gs_upload.comp`,
+  `src/lib/gs/gpu/gs_exact_kernel.h`, `gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`, `tools/er276_gs_fuzz.cpp`.
+- Outside git: `C:\rs\recomp\work_er279\` (`a\` the files before the change, `pre\` the tools before it, `scripts\`,
+  `logs\`, `matrix.txt`, `matrix_prefix.txt`, `matrix_agg.txt`, `fuzz_campaign.txt`, `fuzz_logs\`, `timing.txt`,
+  `dry_all.txt`, `pass_table.txt`, `speed_table.txt`, `pipecache.bin`, `PAUSE.md`); `game_build\out\neg\` the
+  negative-control build.
+
+### 38.12 Not verified / Unconfirmed / Unofficial
+
+- The live game in Hardware mode (ER-280); other GPUs and drivers.
+- The speed aim on gameplay (38.10): not met; the per-pixel lane-time figures are estimates from one capture.
+- The dispatch bounds: the tile estimate (1.0 ms per box pixel per invocation, 128 boxes per 8 x 8 block) is measured on
+  one capture at cap 32 with this GPU otherwise idle; under heavy use by other software a dispatch takes longer (the
+  margin to the 2 s limit is about 5-8x on these estimates: worst raster estimate 142 ms, worst submission 427 ms). No
+  driver event in this card's GPU runs.
+- Stale CLUT entry reads are not counted on the Hardware renderer (CLUT loads run ER-277's literal path).
+- The three menu primitives on the per-primitive path (38.10): which page set meets which (not read out).
+- Triangles keep the whole texture rectangle; CLUT loads inside a stale-lead pass close it (gameplay pays passes).
+- Unofficial labels: pass, tile raster, stale lead, stale-lead candidate, cache order, `PS2X_GS_HW_BLOCKCAP`,
+  `PS2X_GS_HW_PIPECACHE`, `PS2X_GS_HW_PASSLOG`, `--runs`, `--trace-from`, `submitTile`, `flushPass`.
