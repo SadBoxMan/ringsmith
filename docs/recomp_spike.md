@@ -3924,3 +3924,241 @@ Z pages, so ER-278's one-thread path draws it in 560 dispatches (ER-276's exact 
 - Triangles keep the whole texture rectangle; CLUT loads inside a stale-lead pass close it (gameplay pays passes).
 - Unofficial labels: pass, tile raster, stale lead, stale-lead candidate, cache order, `PS2X_GS_HW_BLOCKCAP`,
   `PS2X_GS_HW_PIPECACHE`, `PS2X_GS_HW_PASSLOG`, `--runs`, `--trace-from`, `submitTile`, `flushPass`.
+
+## 39. ER-281: the hardware-float path of the Hardware renderer, proven equal to soft float (ER-144's build card f) (Tue 1 - Wed 2 Dec 2026)
+
+Written by ER-281 (Opus 5.5, high), Tue 1 Dec 2026 from 20:53 Eastern to Wed 2 Dec 14:00 Eastern (paused by
+LuciDin 21:56 - 22:27, 22:29 - 22:33, 23:00 - 23:57 and Wed 00:02 - 11:35). Question (design `docs/gs_compute_design.md`
+4.2 and open question Q6; ER-279's speed finding, 38.10): where does the soft-float (SF) tile raster spend its time,
+and can the same per-pixel arithmetic run on the GPU's own fp32 / fp64 units (HF) with the same bits, fast enough to
+bring gameplay below Software? **Short answer: yes. Every HF operation equals SF in 544.5 G cases on the GPU (0
+mismatches, both rounding modes, run twice with different seeds), the fuzzer 460,000 steps 0 differences, the replay matrix 377 of 377 Hardware / Software pairs equal with HF (check mode 0 mismatches);
+the gameplay raster is 30-50 times faster than SF, and the Hardware renderer's GPU time is below Software's replay time
+on 20 of 23 gameplay and cutscene captures (the other three 1.03-1.07x). What bounds it now is CLUT loads (ER-277's
+one-invocation path, about 0.17 ms each) and per-pass fixed costs, not the arithmetic.** The thirtieth local patch
+`er281_gs_hardfloat.patch` (inside the Hardware renderer, which stays off by default; `PS2X_GS_HW_ARITH=hf`, default
+`sf`) adds the HF raster; ER-279's SF raster is unchanged (its SPIR-V is byte-identical) and stays the default and the
+reference; Software is unchanged and the default. Change: `tools/recomp/ER-281_gs_hardfloat.md`.
+
+### 39.1 Where the soft-float raster's time goes (the brief's step 1)
+
+The driver's own statistics (VK_KHR_pipeline_executable_properties, new diagnostic `PS2X_GS_HW_PIPESTATS`; NVIDIA
+RTX 3050, driver 610.47; "local" and "shared" are the driver's local-memory and shared-memory figures, read as spills:
+no shader here declares shared memory):
+
+| Pipeline | Registers | Binary | Local / shared memory |
+|---|---|---|---|
+| `gs_tile` (ER-279, SF) | 80 | 3.2 MB | 112 bytes per thread / 33 KB per workgroup of 256 (about 132 bytes per thread) |
+| `gs_draw_par` (ER-278, SF) | 80 | 3.7 MB | 80 bytes / 8.4 KB per workgroup of 64 |
+| `gs_tile_defer` (ER-281, SF) | 72 | 3.2 MB | 176 bytes / 6.9 KB per workgroup of 64 |
+| `gs_tile_hf_rte` / `_rtz` (ER-281, HF) | 128 | 267 / 261 KB | none |
+
+The SF kernel is fully inlined integer code: a 3.2 MB binary, far beyond the SMs' instruction caches, with spills.
+That fits ER-278's 0.2 ms per pixel on one GPU thread and ER-279's 0.5 ms of lane time per box pixel: latency
+(instruction fetch, spills), not arithmetic throughput (a reading: there is no profiler on this machine, so the split
+is Unconfirmed). Occupancy: SF 80 registers plus the shared-memory spill (about 3 workgroups of 256 per SM); HF 128
+registers (2 workgroups of 256 per SM, a third of the warp slots), no spill. Per dispatch (`PS2X_GS_HW_TIMING`, the
+ER-141 corridor): the raster took about 235 ms in SF and 5.2 ms in HF; with HF the replay's GPU time is about 34 ms,
+of which about 27 ms are its 157 CLUT loads (one invocation each, a 512-entry slot copy and, on a cache miss, an 8 KiB
+page copy).
+
+### 39.2 The HF operations and why each gives the SSE bits
+
+`shaders/gs/gs_hardfloat.glsl` replaces the shared kernel's per-pixel soft-float calls by name (`#define`), so
+`gs_exact_kernel.h` compiles unchanged into HF code. A primitive is drawn by HF only in the pipeline of its rounding
+mode (MXCSR RC nearest or toward zero, FTZ = DAZ = 0; SPIR-V float controls RoundingModeRTE / RoundingModeRTZ and
+SignedZeroInfNanPreserve for 32- and 64-bit floats; every result `precise`, so no fused multiply-add). Vulkan makes
+add, sub and mul correctly rounded in that mode; it promises neither denormals on this GPU
+(`shaderDenormPreserveFloat32 = false`) nor a correctly rounded division. So:
+
+| Operation | HF | Why it equals SSE |
+|---|---|---|
+| add, sub, mul (binary32 and binary64) | the GPU's own, every result noted | the range rule: with operands zero or 2^-100..2^101 (2^-900..2^901) a non-zero exact sum is normal; a product is normal or noted out of range (a zero from two non-zero operands included). A pixel with any result out of range is drawn by SF |
+| div | the GPU's quotient as a candidate, corrected by exact integer comparisons (24 x 24-bit products) with the dividend: toward zero the largest q with q x B <= A, to nearest the q between the midpoints, ties even | exact by construction; a zero divisor, a candidate far out or more than 4 steps goes to SF |
+| compares | the GPU's | exact for values in range |
+| (int)float, (u32)double | written out: truncation in range, the integer indefinite outside | exact for any input |
+| (float)int | the GPU's | exact for \|i\| <= 2^24 and INT_MIN; others go to SF |
+| floorf, float to double | the GPU's | exact for values in range |
+
+Design Q6 asked for a written bound proving that inputs inside host thresholds never meet a subnormal intermediate.
+It is replaced by a local rule checked at run time on every result, with the pixel drawn by SF when it fails: no
+global bound is needed, and nothing is left for Fable. The host checks every float input of a primitive's pixel path
+(record word 121); glslang keeps one width per execution mode, so the host adds the 32-bit float-control modes to the
+HF modules before creating them (`er281AddFloatControls32`, logged with the module's new SHA-256).
+
+### 39.3 Per-operation proof (`er281_hf_optest`, on the GPU, both rounding modes)
+
+Each case: operands from a generator, the HF operation and the SF operation (ER-276's, proven equal to the CPU's SSE
+in every MXCSR mode, spike 35.2) on the GPU, and, unless HF marked the case for SF, the bits must be equal. Generators:
+random over the range and a little beyond, every exponent pair 25..229 with random mantissas, near cancellation (add /
+sub) or power-of-two scaled operands (mul / div), a division sweep over every dividend mantissa, every bit pattern
+(unary binary32 operations) or every int32, binary64 random including widened floats and integer-valued z.
+Two full runs (seeds 2811 and 2812, Wed 13:32 - 13:33 for the second, 70 s of GPU time):
+
+| Operation | Generators | Cases (both modes) | Marked for SF | Outside the precondition | Mismatches | Marked and different | Division candidate not SSE |
+|---|---|---|---|---|---|---|---|
+| add32 | random, exponent pairs, near cancellation / scaled | 64982876160 | 509130356 | 2988017486 | **0** | 0 | - |
+| sub32 | random, exponent pairs, near cancellation / scaled | 64982876160 | 509139437 | 2988017462 | **0** | 0 | - |
+| mul32 | random, exponent pairs, near cancellation / scaled | 64982876160 | 15093540285 | 2771042610 | **0** | 0 | - |
+| div32 | random, exponent pairs, near cancellation / scaled, div mantissa sweep | 133702352896 | 15952757672 | 2771040396 | **0** | 13782020 | 0 |
+| gt32 | random, exponent pairs, near cancellation / scaled | 64982876160 | 0 | 2988021610 | **0** | 0 | - |
+| ge32 | random, exponent pairs, near cancellation / scaled | 64982876160 | 0 | 2988016350 | **0** | 0 | - |
+| toI32 | every pattern | 8589934592 | 0 | 0 | **0** | 0 | - |
+| fromI32 | every pattern | 8589934592 | 8522825724 | 0 | **0** | 0 | - |
+| floor32 | every pattern | 8589934592 | 0 | 1845493756 | **0** | 0 | - |
+| toF64 | every pattern | 8589934592 | 0 | 1845493756 | **0** | 0 | - |
+| add64 | binary64 random | 17179869184 | 10496 | 359057812 | **0** | 0 | - |
+| mul64 | binary64 random | 17179869184 | 2385138392 | 359057812 | **0** | 0 | - |
+| toI64 | binary64 random | 17179869184 | 0 | 0 | **0** | 0 | - |
+
+Total per run: **544,516,079,616 cases, 0 mismatches** (both runs). "Outside the precondition" are operands out of
+range, which the kernel never feeds an HF operation unmarked. Negative control: `--swap-mx` (the SF side in the other
+rounding mode) gives 31 M mismatches in a 1/256 run, in every rounding-dependent operation, binary32 and binary64:
+both pipelines really run their declared mode, the host-added 32-bit modes included.
+
+Evidence counters (second run): **the GPU's own division was correctly rounded in all 133.7 G division cases** (the
+correction never changed a result on this driver), and **marked cases whose HF bits differ occur only for division**
+(zero divisors, quotients out of range: 6.9 M per mode); for add, sub and mul every marked (out-of-range) result still
+matched SSE, so this driver keeps fp32 denormals in practice. The range rule and the division correction are therefore
+portability guards here, required by Vulkan's promises, not by this GPU.
+
+**Start-up self-test** (new): with HF on, the backend first runs these shaders on 1,048,576 cases of every operation
+and generator in both modes (44,040,192 cases, a few milliseconds); any mismatch keeps the raster on SF. That is what
+protects another GPU or driver.
+
+### 39.4 The HF raster, deferral and passes
+
+A pass whose primitives the host cleared draws its tiles with `gs_tile_hf_rte` or `gs_tile_hf_rtz` (ER-279's tile
+raster with the HF operations). A pixel that meets a primitive the host did not clear, or a result out of range,
+writes nothing for that primitive and goes on a deferred list (pixel and list position, scratch); `gs_tile_defer`
+(SF, indirect) draws it from that primitive on, right after, in the same pass. Exact because inside a pass no pixel
+affects another (ER-279's page tracker): a pixel's primitives only need to run in GS order on that pixel, and the
+last-read keys (atomicMax) and stale-lead counters (sums) do not depend on which dispatch adds them. With HF on a pass
+also breaks where the rounding mode changes. Both dispatches keep ER-279's soft-float estimate for the submission
+budget (neither can take longer). CPU-only dry runs of the 29 captures: **every tile primitive cleared for HF**,
+0-4 rounding-mode breaks per capture. Over the timing
+replays of all 29 captures, **79,771,482 pixel-primitive pairs were drawn in HF and none deferred**.
+
+### 39.5 Fuzzer
+
+`er276_gs_fuzz --hw --xfer` with `PS2X_GS_HW_ARITH=hf` (Hardware against Software, or the CPU kernel with
+`--akernel`), one GPU job, watchdog armed (seed 401 Tue 21:44 - 21:55, the others Wed 11:36 - 13:26; the build of
+these runs differs from the final one only by the start-up self-test, which runs before any command):
+
+| Seed | Switches (exact / flip / ER-143) | Mode | Steps (compared every) | Primitives | CLUT loads | TEXFLUSH | Transfers / clears / writes | Pairs drawn in HF | Deferred (host flag / range) | Drawn in SF after a deferral | Differences |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 401 | 1 / 1 / 1 | `--runs 40 --mx game` | 100000 (25) | 78056 | 7960 | 1980 | 12004 | 19186891 | 2474203 / 22545 | 2712648 | 0 |
+| 403 | 0 / 0 / 0 | `--runs 40 --akernel --mx game` | 50000 (25) | 38870 | 4027 | 1046 | 6057 | 10157647 | 1338044 / 10696 | 1451884 | 0 |
+| 404 | 1 / 1 / 1 | `--runs 200` | 50000 (50) | 39057 | 3969 | 998 | 5976 | 5810299 | 2412514 / 4468 | 3072687 | 0 |
+| 405 | 0 / 1 / 0 | `--spread --mx game` | 50000 (25) | 39105 | 3943 | 1003 | 5949 | 9878411 | 1238154 / 10545 | 1248699 | 0 |
+| 406 | 1 / 0 / 1 | `--big --spread` | 20000 (10) | 15589 | 1637 | 400 | 2374 | 22355491 | 3322365 / 14111 | 3336476 | 0 |
+| 407 | 0 / 0 / 0 | `(plain)` | 50000 (25) | 38999 | 3983 | 1042 | 5976 | 4797083 | 548693 / 2299 | 550992 | 0 |
+| 408 | 1 / 1 / 1 | `--runs 12 --mx game` | 20000 (1) | 15619 | 1582 | 419 | 2380 | 3806852 | 569854 / 5059 | 574913 | 0 |
+| 409 | 1 / 1 / 1 | `--runs 40` | 100000 (25) | 77933 | 8090 | 1946 | 12031 | 11272146 | 4307781 / 11604 | 5543175 | 0 |
+| 402 | 1 / 1 / 1 | `--runs 40 --big --mx game` | 20000 (10) | 15639 | 1581 | 413 | 2367 | 39700137 | 5210163 / 61598 | 5610654 | 0 |
+| **total** | | | **460,000** | **358,867** | **36,772** | **9,247** | **55,114** | **126,964,957** | **21,421,771 / 142,925** | **24,102,128** | **0** |
+
+The random MXCSR modes (half of the steps outside `--mx game`) and random float bit patterns exercise the host flag
+and the deferral; out-of-range results (143 K) exercise the guard and the SF redraw from the middle of a tile list.
+
+### 39.6 Negative controls
+
+Plants in the separate tree `game_build\out\neg` (the source restored afterwards and checked by SHA-1):
+
+| Plant | Result |
+|---|---|
+| A: the range guard off (`hf_bad()` always false) | not caught: fuzz 5,000 steps, corridor, cutscene, title all equal. Expected on this driver: no capture ever has a result out of range, and out-of-range fp32 results still match SSE here (39.3) |
+| B: the division uncorrected (the GPU's quotient used) | not caught: the same runs equal. Expected: this driver's division is correctly rounded (39.3, 133.7 G cases) |
+| C: the host picks the other rounding-mode pipeline for every HF pass | not caught: fuzz 5,000 steps, corridor and cutscene equal. **A finding**: a one-ulp difference in a float intermediate almost never reaches the kernel's 8-bit colours, fog and integer z, so the fuzzer and the replay matrix prove the logic but are nearly blind to ulp-level errors; that is what the per-operation proof (and the start-up self-test) is for |
+| D: floorf as truncation | caught: the start-up self-test's pass-path part (ER-279's (e)) found a difference and the Hardware renderer refused to start (the corridor fell back to Software; the fuzzer could not create its backend) |
+
+### 39.7 Replay matrix
+
+`er142_gs_replay` over all 29 readable captures, Software and Hardware with the HF raster (`hwhf`), `PS2X_GS_THREAD`
+0 / 1 / check x `PS2X_SPRITE_FLIP` 1 / 0 x `PS2X_GS_EXACT_CONSTANT` 1 / 0, plus `PS2X_GS_RASTER=0`, plus one replay per
+capture of ER-279's SF raster (`hwsf`, default settings): 783 replays (`scripts/matrix.sh`, the final build, one GPU job,
+Wed 2 Dec 13:34 - 13:56, no driver event):
+
+| Result | Count |
+|---|---|
+| Hardware (HF raster) / Software pairs with the same end-VRAM SHA-256 and presented-frames digest | **377 of 377** |
+| Hardware (ER-279's SF raster) / Software pairs | **29 of 29** |
+| Check-mode replays (ER-141's Software shadow) with a mismatch | **0 of 232** (HF's 116 included) |
+| Settings where thread modes 0 / 1 / check disagree | 0 |
+| Hardware replays that fell back to Software | 0 |
+| HF replays with a deferred pixel | 0 of 377 (every pixel drawn in HF) |
+| Latch mismatches against the live run | the same on both renderers, as in spikes 35-38: ER-274's latch in `gs_20261128_145024_2` (every setting), `gs_20261129_173512_0` with patch 24 off |
+
+**Software unchanged**: the Software lines equal ER-279's final matrix (the same tool before ER-281) in 377 of 377.
+
+### 39.8 Speed
+
+`scripts/timing.sh`, default settings (GS thread on), one replay at a time, Tue 1 Dec 22:27 - 22:29 and 22:34 - 22:35
+with the GPU otherwise idle (5-6 % before); replay time without start-up; GPU busy from timestamps. Every row has the
+same end-VRAM SHA-256 and presented-frames digest on all three renderers.
+
+| Capture | Software ms | Hardware SF ms (GPU busy) | Hardware HF ms (GPU busy) | HF GPU / Software | hashes |
+|---|---|---|---|---|---|
+| ER-141 corridor | 41 | 280 (248) | 66 (34) | 0.82x | equal |
+| ER-141 beach | 43 | 441 (463) | 57 (26) | 0.60x | equal |
+| Agetec movie | 390 | 472 (229) | 402 (147) | 0.38x | equal |
+| FMV | 462 | 644 (288) | 429 (119) | 0.26x | equal |
+| FromSoftware logo | 448 | 342 (76) | 338 (44) | 0.10x | equal |
+| ER-270 beach 1 | 56 | 456 (402) | 67 (22) | 0.39x | equal |
+| ER-270 beach 2 | 58 | 489 (450) | 60 (24) | 0.41x | equal |
+| ER-270 beach (far cliff) | 44 | 204 (180) | 36 (12) | 0.28x | equal |
+| ER-270 beach 4 | 39 | 268 (252) | 27 (13) | 0.32x | equal |
+| ER-270 beach 5 | 40 | 394 (381) | 45 (23) | 0.57x | equal |
+| ER-270 beach 6 | 24 | 436 (415) | 48 (26) | 1.07x | equal |
+| title | 13 | 10 (4) | 8 (3) | 0.20x | equal |
+| story text | 11 | 13 (2) | 11 (1) | 0.11x | equal |
+| story picture to cutscene | 62 | 671 (640) | 67 (38) | 0.61x | equal |
+| cutscene (ship) | 43 | 742 (720) | 66 (45) | 1.04x | equal |
+| story picture (boat) | 9 | 14 (9) | 10 (6) | 0.64x | equal |
+| cutscene (Cain in the boat) | 71 | 766 (741) | 70 (41) | 0.58x | equal |
+| cutscene start | 57 | 673 (634) | 73 (40) | 0.70x | equal |
+| cutscene (ship) 2 | 47 | 697 (715) | 71 (40) | 0.84x | equal |
+| cutscene (boat) | 71 | 761 (738) | 65 (42) | 0.59x | equal |
+| memory-card load | 12 | 4130 (4124) | 4142 (4135) | 349.24x | equal |
+| save room | 18 | 82 (72) | 21 (12) | 0.66x | equal |
+| beach (ER-276) | 35 | 318 (350) | 37 (23) | 0.66x | equal |
+| pause Options | 16 | 5266 (5259) | 5286 (5281) | 321.28x | equal |
+| ER-142 menu 0 | 35 | 103 (77) | 40 (11) | 0.31x | equal |
+| ER-142 menu 1 | 41 | 207 (175) | 48 (17) | 0.43x | equal |
+| ER-142 menu 2 | 29 | 5688 (5672) | 5723 (5705) | 194.97x | equal |
+| ER-142 menu 3 | 34 | 175 (151) | 37 (14) | 0.41x | equal |
+| ER-142 corridor | 53 | 317 (272) | 103 (54) | 1.03x | equal |
+
+**What it means.** The HF raster removes the soft-float pixel as the bound: gameplay and cutscene GPU time drops from
+72-741 ms (SF on this run) to 12-54 ms, below Software's GS-thread replay on 20 of 23 gameplay and cutscene captures
+(the three others at 1.03-1.07x: ER-270 beach 6, cutscene (ship), ER-142 corridor). What bounds it now: **CLUT loads**
+(ER-277's one-invocation path, about 0.17 ms each: 64-179 per gameplay capture, e.g. about 30 of the ER-142
+corridor's 54 ms) and **per-pass fixed costs** (barriers, blob copies and record kernels for 17-130 passes per capture,
+ER-305). The movies and logo were already near Software and stay there (their cost is uploads and the presenter
+snapshot); the three menu captures stay at 4-6 s in both arithmetics (one full-screen primitive each on the
+one-thread path, ER-304). Hardware replay time (host and GPU) is still above Software on most gameplay captures
+(HF 27-103 ms against 24-71): the host's pass building and the per-readback waits are ER-280's.
+
+### 39.9 Files
+
+- Recomp: `patches/er281_gs_hardfloat.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 30,
+  `tools/recomp/ER-281_gs_hardfloat.md`, this section.
+- Patch 30's files (in `game_build\ps2xRuntime`): new `shaders/gs/gs_hardfloat.glsl`, `gs_tile_hf.glsl`,
+  `gs_tile_hf_rte.comp`, `gs_tile_hf_rtz.comp`, `gs_tile_defer.comp`, `gs_hftest.glsl`, `gs_hftest_rte.comp`,
+  `gs_hftest_rtz.comp`, `tools/er281_hf_optest.cpp`; changed `CMakeLists.txt`, `shaders/gs/gs_common.glsl`,
+  `src/lib/gs/gpu/gs_exact_kernel.h`, `gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`.
+- Outside git: `C:\rs\recomp\work_er281\` (`a\` the files before the change, `pre\` the tools before it, `scripts\`,
+  `logs\`, `optest_full.txt`, `optest_full2.txt`, `fuzz_campaign_401.txt`, `fuzz_campaign3.txt`, `fuzz_logs\`,
+  `matrix.txt`, `matrix_agg.txt`, `timing.txt`, `speed_table.txt`, `dry_all.txt`, `neg*\`, `neg_logs\`,
+  `pipecache.bin`, `NOTES.md`, `PAUSE.md`).
+
+### 39.10 Not verified / Unconfirmed / Unofficial
+
+- The live game in Hardware mode (ER-280); other GPUs and drivers (the start-up self-test is the guard).
+- The split of the SF raster's time between instruction fetch, spills and occupancy (no profiler; 39.1 is a reading
+  of the driver's statistics).
+- Ulp-level errors are nearly invisible to the fuzzer and the matrix (39.6 C); HF's ulp exactness rests on the
+  per-operation proof (two runs of 544.5 G cases) and the start-up self-test.
+- The register count of the HF tile shader (128) limits occupancy; not tuned (the raster is no longer the bound).
+- Unofficial labels: SF, HF, range rule, deferred list, rounding-mode break, `PS2X_GS_HW_ARITH`,
+  `PS2X_GS_HW_PIPESTATS`, `PS2X_GS_HW_PIPESTATS_ONLY`, `er281_hf_optest`, `hfSelfTest`.

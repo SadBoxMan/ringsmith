@@ -1,0 +1,1746 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-02 13:34:36.200056300 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-02 13:34:36.225963500 -0500
+@@ -650,9 +650,12 @@
+     set(ER277_SHADER_DEPS
+         "${ER277_SHADER_SRC}/gs_common.glsl"
+         "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu/gs_softfloat.h"
+-        "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu/gs_exact_kernel.h")
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu/gs_exact_kernel.h"
++        "${ER277_SHADER_SRC}/gs_hardfloat.glsl" # ER-281
++        "${ER277_SHADER_SRC}/gs_tile_hf.glsl"   # ER-281
++        "${ER277_SHADER_SRC}/gs_hftest.glsl")   # ER-281
+     set(ER277_SHADER_HEADERS "")
+-    foreach(ER277_NAME gs_sftest gs_upload gs_copy gs_readback gs_clear gs_clut gs_draw gs_draw_par gs_draw_aux gs_tile gs_lead gs_pass_aux) # ER-278: gs_draw_par, gs_draw_aux; ER-279: the last three
++    foreach(ER277_NAME gs_sftest gs_upload gs_copy gs_readback gs_clear gs_clut gs_draw gs_draw_par gs_draw_aux gs_tile gs_lead gs_pass_aux gs_tile_hf_rte gs_tile_hf_rtz gs_tile_defer gs_hftest_rte gs_hftest_rtz) # ER-278: gs_draw_par, gs_draw_aux; ER-279: gs_tile, gs_lead, gs_pass_aux; ER-281: the last five
+         set(ER277_OUT "${ER277_SHADER_OUT}/er277_spv_${ER277_NAME}.h")
+         add_custom_command(OUTPUT "${ER277_OUT}"
+             COMMAND glslang-standalone -V --target-env vulkan1.3
+@@ -672,6 +675,17 @@
+     target_compile_definitions(ps2_runtime PUBLIC PS2X_GS_HARDWARE=1)
+ endif()
+ 
++# ER-281 local (Ringsmith): the per-operation proof of the Hardware renderer's hardware-float path (HF against SF on
++# the GPU, both rounding modes). Not built by default: cmake --build <dir> --target er281_hf_optest
++if(PS2X_GS_HARDWARE AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
++    add_executable(er281_hf_optest EXCLUDE_FROM_ALL tools/er281_hf_optest.cpp)
++    target_include_directories(er281_hf_optest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu)
++    target_link_libraries(er281_hf_optest PRIVATE ps2_runtime)
++    if(MSVC)
++        target_link_options(er281_hf_optest PRIVATE "/FORCE:MULTIPLE")
++    endif()
++endif()
++
+ # ER-257 local (Ringsmith): VU1 run replay (ER-139's capture; links the same ps2_runtime as the game). Not built by
+ # default: cmake --build <dir> --target er139_vu1_replay
+ add_executable(er139_vu1_replay EXCLUDE_FROM_ALL tools/er139_vu1_replay.cpp)
+diff -ruN a/ps2xRuntime/shaders/gs/gs_common.glsl b/ps2xRuntime/shaders/gs/gs_common.glsl
+--- a/ps2xRuntime/shaders/gs/gs_common.glsl	2026-12-02 13:34:36.979993600 -0500
++++ b/ps2xRuntime/shaders/gs/gs_common.glsl	2026-12-02 13:34:37.006457400 -0500
+@@ -178,6 +178,9 @@
+ 
+ #define GSKK_FN
+ #include "gs_softfloat.h"
++#ifdef ER281_HF
++#include "gs_hardfloat.glsl" // ER-281 local: the per-pixel operations in hardware float (gs_tile_hf.glsl, gs_hftest.glsl)
++#endif
+ #include "gs_exact_kernel.h"
+ 
+ // One pixel written with exactly the bits WriteVramUnlocked / PixelStorageTraits<psm>::Write change (gsk_vramWrite's
+diff -ruN a/ps2xRuntime/shaders/gs/gs_hardfloat.glsl b/ps2xRuntime/shaders/gs/gs_hardfloat.glsl
+--- a/ps2xRuntime/shaders/gs/gs_hardfloat.glsl	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_hardfloat.glsl	2026-12-02 13:34:37.098944800 -0500
+@@ -0,0 +1,264 @@
++// ER-281 local (Ringsmith): hardware float (HF) for the exact GS kernel (docs/gs_compute_design.md 4.2, "HF").
++//
++// The per-pixel operations of gs_exact_kernel.h (triangle and sprite pixels, sampling, the bilinear lerp, the colour,
++// fog and z sums) on the GPU's own fp32 / fp64 units instead of gs_softfloat.h's integer code, each giving the bits
++// the x86 SSE instruction gives (and so the bits of the SF function it replaces), under these conditions:
++//
++// - The pipeline runs in the primitive's rounding mode: the including shader declares RoundingModeRTE or
++//   RoundingModeRTZ for 32 and 64 bits (SPIR-V float controls, through GL_EXT_spirv_intrinsics) and
++//   SignedZeroInfNanPreserve, and every result is `precise` (NoContraction: no fused multiply-add). The host sends only
++//   primitives whose MXCSR has that RC and FTZ = DAZ = 0 (gs_gpu_backend.cpp, record word 121); the others are drawn
++//   by SF. Vulkan requires add, sub and mul to be correctly rounded, so with normal operands and a normal (or exactly
++//   zero) result the GPU gives the SSE result. Vulkan does not promise denormal behaviour on this GPU
++//   (shaderDenormPreserveFloat32 = false), nor a correctly rounded division.
++// - The range rule ("in range"): a binary32 value is zero or 2^-100 <= |x| < 2^101 (exponent field 27..227); a
++//   binary64 value is zero or 2^-900 <= |x| < 2^901 (field 123..1923). The host checks every float input of the pixel
++//   path (record word 121); here every result is noted (hf_note32 / hf_note64) and the pixel's verdict hf_bad() says
++//   whether any result left the range. Why that is enough, per operation, for operands in range:
++//     add / sub: a non-zero exact sum is a multiple of 2^-123 (2^-952) and below 2^102 (2^902): normal, so the GPU's
++//       correctly rounded result is SSE's; an exact zero is a zero on both (with the same sign: IEEE, both modes).
++//     mul: if the exact product is normal the results agree; if it is below 2^-126 (2^-1022) the GPU result, whatever
++//       it is (denormal or flushed), is below 2^-100 (2^-900) and noted out of range, a zero from two non-zero operands
++//       included; an overflow is noted out of range too. A zero operand gives a signed zero on both.
++//     div: the GPU's quotient is only a candidate; it is corrected to the correctly rounded quotient (RNE or RTZ) by
++//       exact integer comparisons of the candidate (and its neighbours or midpoints) times the divisor with the
++//       dividend (hf32_div); a candidate out of range, a correction that does not settle in 4 steps, or a zero
++//       divisor marks the pixel bad.
++//     conversions: (int)float truncates on both for |x| < 2^31 and gives INT_MIN otherwise (written out, any input);
++//       (float)int is exact for |i| <= 2^24 and for INT_MIN (other values mark the pixel bad); float -> double is exact
++//       for values in range; floorf is exact; (u32)double = the low 32 bits of the int64 truncation, INT64_MIN outside
++//       +-2^63 (written out, any input).
++//     compares: exact for values in range.
++//   A pixel with hf_bad() is not written (gsk_pixel's GSK_HF_GUARD hook) and is drawn again by SF from that primitive
++//   on (gs_tile_hf.glsl, gs_tile_defer.comp). Values computed after a bad result are garbage, but they only reach
++//   in-bounds texel reads (masked addresses) and counters that the caller restores.
++// - The functions keep gs_softfloat.h's signatures (bit patterns in uint / uint64_t, the MXCSR argument unused: the
++//   pipeline's mode applies) and replace them by name (the #defines at the end), so gs_exact_kernel.h compiles
++//   unchanged into HF code; the set-up functions it also contains are not used by the pixel shaders.
++
++#ifndef GS_HARDFLOAT_GLSL
++#define GS_HARDFLOAT_GLSL
++
++bool g_hfBad = false;        // a division, conversion or 64-bit result outside the proven cases
++uint g_hfMin = 0x3F800000u;  // the smallest magnitude of a noted binary32 result (an exact zero counts as 1.0)
++uint g_hfMax = 0u;           // the largest
++uint g_hfMin64 = 0x3FF00000u; // binary64: high words
++uint g_hfMax64 = 0u;
++
++#define HF32_LO (27u << 23)              // 2^-100
++#define HF32_HI ((227u << 23) | 0x7FFFFFu) // just below 2^101
++#define HF64_LO (123u << 20)             // 2^-900 (high word)
++#define HF64_HI ((1923u << 20) | 0xFFFFFu)
++
++void hf_reset()
++{
++    g_hfBad = false;
++    g_hfMin = 0x3F800000u;
++    g_hfMax = 0u;
++    g_hfMin64 = 0x3FF00000u;
++    g_hfMax64 = 0u;
++}
++
++bool hf_bad()
++{
++    return g_hfBad || g_hfMin < HF32_LO || g_hfMax > HF32_HI || g_hfMin64 < HF64_LO || g_hfMax64 > HF64_HI;
++}
++
++// a binary32 result; zeroOk: an exact zero is right (add, sub: a non-zero exact sum is never below 2^-123); for mul a
++// zero is right only when an operand is zero
++void hf_note32(uint r, bool zeroOk)
++{
++    uint m = r & 0x7FFFFFFFu;
++    g_hfMax = max(g_hfMax, m);
++    g_hfMin = min(g_hfMin, (m == 0u && zeroOk) ? 0x3F800000u : m);
++}
++
++void hf_note64(uint64_t r, bool zeroOk)
++{
++    uint hi = uint(r >> 32) & 0x7FFFFFFFu;
++    bool zero = (r & GSK_U64(0x7FFFFFFFFFFFFFFFul)) == GSK_U64(0ul);
++    g_hfMax64 = max(g_hfMax64, hi);
++    g_hfMin64 = min(g_hfMin64, (zero && zeroOk) ? 0x3FF00000u : (zero ? 0u : hi));
++}
++
++uint hf32_add(uint a, uint b, uint mx)
++{
++    precise float r = uintBitsToFloat(a) + uintBitsToFloat(b);
++    uint rb = floatBitsToUint(r);
++    hf_note32(rb, true);
++    return rb;
++}
++
++uint hf32_sub(uint a, uint b, uint mx)
++{
++    precise float r = uintBitsToFloat(a) - uintBitsToFloat(b);
++    uint rb = floatBitsToUint(r);
++    hf_note32(rb, true);
++    return rb;
++}
++
++uint hf32_mul(uint a, uint b, uint mx)
++{
++    precise float r = uintBitsToFloat(a) * uintBitsToFloat(b);
++    uint rb = floatBitsToUint(r);
++    hf_note32(rb, (a & 0x7FFFFFFFu) == 0u || (b & 0x7FFFFFFFu) == 0u);
++    return rb;
++}
++
++// sign(q x B - A) for positive normal binary32 magnitudes q, A, B (bit patterns), exactly, in integers: q x B <= A
++// with q = mq 2^(eq-150), B = mb 2^(eb-150), A = ma 2^(ea-150) is mq mb <= ma 2^k, k = ea - eq - eb + 150. mid: the
++// same for q + ulp(q) / 2 (the midpoint above q, `mid`): (2 mq + 1) mb against ma 2^(k+1). k outside 18..30 (a candidate far
++// from the quotient) marks the pixel bad.
++int hf_cmpQB(uint q, uint A, uint B, bool mid)
++{
++    uint mq = (q & 0x7FFFFFu) | 0x800000u;
++    uint ma = (A & 0x7FFFFFu) | 0x800000u;
++    uint mb = (B & 0x7FFFFFu) | 0x800000u;
++    int k = int(A >> 23) - int(q >> 23) - int(B >> 23) + 150;
++    if (k < 18 || k > 30)
++    {
++        g_hfBad = true;
++        return 0;
++    }
++    uint64_t lhs = mid ? (uint64_t(2u * mq + 1u) * uint64_t(mb)) : (uint64_t(mq) * uint64_t(mb));
++    uint64_t rhs = uint64_t(ma) << uint(mid ? k + 1 : k);
++    return (lhs < rhs) ? -1 : ((lhs > rhs) ? 1 : 0);
++}
++
++// divss: the correctly rounded quotient in the pipeline's mode (ER281_RTZ: toward zero; else to nearest, ties to even)
++uint hf32_div(uint a, uint b, uint mx)
++{
++    uint A = a & 0x7FFFFFFFu;
++    uint B = b & 0x7FFFFFFFu;
++    uint sgn = (a ^ b) & 0x80000000u;
++    if (B == 0u)
++    {
++        g_hfBad = true; // SSE: an infinity or the default NaN (SF draws it)
++        return sgn | 0x7F800000u;
++    }
++    if (A == 0u)
++        return sgn; // exactly zero on both
++    precise float c = uintBitsToFloat(A) / uintBitsToFloat(B);
++    uint q = floatBitsToUint(c) & 0x7FFFFFFFu;
++    uint eq = q >> 23;
++    if (eq < 26u || eq > 228u)
++    {
++        g_hfBad = true;
++        return sgn | q;
++    }
++    bool settled = false;
++#ifdef ER281_RTZ
++    // the largest q with q x B <= A
++    for (int i = 0; i < 4; ++i)
++    {
++        if (hf_cmpQB(q, A, B, false) > 0)
++            --q;
++        else
++            break;
++    }
++    for (int i = 0; i < 4; ++i)
++    {
++        if (hf_cmpQB(q + 1u, A, B, false) <= 0)
++            ++q;
++        else
++            break;
++    }
++    settled = hf_cmpQB(q, A, B, false) <= 0 && hf_cmpQB(q + 1u, A, B, false) > 0;
++#else
++    // the nearest q: A / B at most the midpoint above q (equal only when q is even) and at least the midpoint below
++    // (the midpoint above q - 1; equal only when q is even)
++    for (int i = 0; i < 4; ++i)
++    {
++        int c = hf_cmpQB(q, A, B, true);
++        if (c < 0 || (c == 0 && (q & 1u) != 0u))
++            ++q;
++        else
++            break;
++    }
++    for (int i = 0; i < 4; ++i)
++    {
++        int c = hf_cmpQB(q - 1u, A, B, true);
++        if (c > 0 || (c == 0 && (q & 1u) != 0u))
++            --q;
++        else
++            break;
++    }
++    int up = hf_cmpQB(q, A, B, true);
++    int dn = hf_cmpQB(q - 1u, A, B, true);
++    settled = (up > 0 || (up == 0 && (q & 1u) == 0u)) && (dn < 0 || (dn == 0 && (q & 1u) == 0u));
++#endif
++    if (!settled)
++        g_hfBad = true;
++    uint r = sgn | q;
++    hf_note32(r, false);
++    return r;
++}
++
++// comiss: exact for values in range (a NaN is never in range)
++bool hf32_gt(uint a, uint b, uint mx) { return uintBitsToFloat(a) > uintBitsToFloat(b); }
++bool hf32_ge(uint a, uint b, uint mx) { return uintBitsToFloat(a) >= uintBitsToFloat(b); }
++
++// cvttss2si r32: truncation; NaN or |x| >= 2^31 gives INT_MIN (any input: a denormal truncates to 0 either way)
++int hf32_toI32(uint a, uint mx)
++{
++    float f = uintBitsToFloat(a);
++    return (abs(f) < 2147483648.0) ? int(f) : int(0x80000000u);
++}
++
++// cvtsi2ss: exact for |i| <= 2^24 and INT_MIN; other values would round (marked bad, SF draws the pixel)
++uint hf32_fromI32(int i, uint mx)
++{
++    if (i != int(0x80000000u) && (i > 16777216 || i < -16777216))
++        g_hfBad = true;
++    return floatBitsToUint(float(i));
++}
++
++// floorf (roundss imm 9): exact for values in range
++uint hf32_floor(uint a, uint mx) { return floatBitsToUint(floor(uintBitsToFloat(a))); }
++
++// cvtss2sd: exact for values in range
++uint64_t hf32_toF64(uint a, uint mx) { return doubleBitsToUint64(double(uintBitsToFloat(a))); }
++
++uint64_t hf64_add(uint64_t a, uint64_t b, uint mx)
++{
++    precise double r = uint64BitsToDouble(a) + uint64BitsToDouble(b);
++    uint64_t rb = doubleBitsToUint64(r);
++    hf_note64(rb, true);
++    return rb;
++}
++
++uint64_t hf64_mul(uint64_t a, uint64_t b, uint mx)
++{
++    precise double r = uint64BitsToDouble(a) * uint64BitsToDouble(b);
++    uint64_t rb = doubleBitsToUint64(r);
++    uint64_t abs64 = GSK_U64(0x7FFFFFFFFFFFFFFFul);
++    hf_note64(rb, (a & abs64) == GSK_U64(0ul) || (b & abs64) == GSK_U64(0ul));
++    return rb;
++}
++
++// cvttsd2si r64: truncation; NaN or |x| >= 2^63 gives 1 << 63 (any input)
++uint64_t hf64_toI64(uint64_t a, uint mx)
++{
++    double d = uint64BitsToDouble(a);
++    if (!(abs(d) < 9223372036854775808.0LF))
++        return GSK_U64(0x8000000000000000ul);
++    return uint64_t(int64_t(d));
++}
++
++// the kernel's per-pixel operations, by name (gs_exact_kernel.h is included after this file)
++#define sf32_add hf32_add
++#define sf32_sub hf32_sub
++#define sf32_mul hf32_mul
++#define sf32_div hf32_div
++#define sf32_gt hf32_gt
++#define sf32_ge hf32_ge
++#define sf32_toI32 hf32_toI32
++#define sf32_fromI32 hf32_fromI32
++#define sf32_floor hf32_floor
++#define sf32_toF64 hf32_toF64
++#define sf64_add hf64_add
++#define sf64_mul hf64_mul
++#define sf64_toI64 hf64_toI64
++#define GSK_HF_GUARD
++
++#endif // GS_HARDFLOAT_GLSL
+diff -ruN a/ps2xRuntime/shaders/gs/gs_hftest.glsl b/ps2xRuntime/shaders/gs/gs_hftest.glsl
+--- a/ps2xRuntime/shaders/gs/gs_hftest.glsl	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_hftest.glsl	2026-12-02 13:34:37.565258600 -0500
+@@ -0,0 +1,269 @@
++// ER-281 local (Ringsmith): per-operation proof of the hardware-float operations (gs_hardfloat.glsl) against the soft
++// float they replace (gs_softfloat.h, itself proven equal to the CPU's SSE instructions by ER-276 in every MXCSR mode).
++// Included by gs_hftest_rte.comp / gs_hftest_rtz.comp (the pipeline's rounding mode; the SF side gets the matching
++// MXCSR, pc.mx). Each invocation tests pc.per cases: case index -> operands (pc.gen), both results, and when HF did
++// not mark the case (hf_bad()) the bits must be equal. Counters and the first mismatches go to the scratch buffer (pc.outWord).
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_basic : require
++
++layout(std430, set = 0, binding = 5) buffer GsScratch { uint scratch[]; }; // results (the host copies them out)
++
++layout(local_size_x = 64) in;
++layout(push_constant) uniform Pc
++{
++    uint op;      // 0 add, 1 sub, 2 mul, 3 div, 4 gt, 5 ge, 6 toI32, 7 fromI32, 8 floor, 9 toF64, 10 add64, 11 mul64, 12 toI64
++    uint gen;     // operand generator (see operands())
++    uint baseLo;  // first case index (64-bit)
++    uint baseHi;
++    uint per;     // cases per invocation
++    uint seed;
++    uint mx;      // the SF side's MXCSR (RC = the pipeline's mode, FTZ = DAZ = 0)
++    uint outWord; // scratch: [0] cases, [1] marked by HF, [2] mismatches, [3] outside the precondition, [4] records
++                  // written, [5] marked cases whose HF bits differ, [6] division candidates not SSE's, [8..] records
++} pc;
++
++#define GSKK_FN
++#include "gs_softfloat.h"
++
++// the SF functions under their own names (gs_hardfloat.glsl maps the sf names to the HF ones)
++uint sft32_add(uint a, uint b, uint mx) { return sf32_add(a, b, mx); }
++uint sft32_sub(uint a, uint b, uint mx) { return sf32_sub(a, b, mx); }
++uint sft32_mul(uint a, uint b, uint mx) { return sf32_mul(a, b, mx); }
++uint sft32_div(uint a, uint b, uint mx) { return sf32_div(a, b, mx); }
++bool sft32_gt(uint a, uint b, uint mx) { return sf32_gt(a, b, mx); }
++bool sft32_ge(uint a, uint b, uint mx) { return sf32_ge(a, b, mx); }
++int sft32_toI32(uint a, uint mx) { return sf32_toI32(a, mx); }
++uint sft32_fromI32(int a, uint mx) { return sf32_fromI32(a, mx); }
++uint sft32_floor(uint a, uint mx) { return sf32_floor(a, mx); }
++uint64_t sft32_toF64(uint a, uint mx) { return sf32_toF64(a, mx); }
++uint64_t sft64_add(uint64_t a, uint64_t b, uint mx) { return sf64_add(a, b, mx); }
++uint64_t sft64_mul(uint64_t a, uint64_t b, uint mx) { return sf64_mul(a, b, mx); }
++uint64_t sft64_toI64(uint64_t a, uint mx) { return sf64_toI64(a, mx); }
++
++#include "gs_hardfloat.glsl"
++
++uint hash32(uint x)
++{
++    x ^= x >> 16;
++    x *= 0x7FEB352Du;
++    x ^= x >> 15;
++    x *= 0x846CA68Bu;
++    x ^= x >> 16;
++    return x;
++}
++uint rnd(inout uint s)
++{
++    s = s * 747796405u + 2891336453u;
++    return hash32(s);
++}
++
++// a binary32 value with exponent field in [emin, emax]: zeros (1 in 64), mantissa shapes (few bits, all ones,
++// near-halfway) besides uniform bits
++uint randF32(inout uint s, uint emin, uint emax)
++{
++    uint r = rnd(s);
++    uint sgn = r & 0x80000000u;
++    if ((r & 63u) == 0u)
++        return sgn;
++    uint e = emin + rnd(s) % (emax - emin + 1u);
++    uint m = rnd(s) & 0x7FFFFFu;
++    uint kind = (r >> 6) & 7u;
++    if (kind == 0u)
++        m &= 0x7F0000u; // short mantissa
++    else if (kind == 1u)
++        m |= 0x7FFF00u; // many ones
++    else if (kind == 2u)
++        m = (m & 0x7FF000u) | 0x800u; // a halfway pattern
++    else if (kind == 3u)
++        m = 0u;
++    return sgn | (e << 23) | m;
++}
++
++// a binary64 value with exponent field in [emin, emax] (and its shapes: float-derived, integer-valued z)
++uint64_t randF64(inout uint s, uint emin, uint emax)
++{
++    uint r = rnd(s);
++    uint kind = (r >> 6) & 7u;
++    if ((r & 63u) == 0u)
++        return uint64_t(r & 0x80000000u) << 32;
++    if (kind == 0u) // a float widened (w, as the z sums use)
++        return doubleBitsToUint64(double(uintBitsToFloat(randF32(s, 27u, 227u))));
++    if (kind == 1u) // an integer-valued z of up to 32 bits (Z24 / Z32), or that plus 0.5
++    {
++        uint z = rnd(s) >> (rnd(s) & 31u);
++        return doubleBitsToUint64(double(z) + (((r >> 9) & 1u) != 0u ? 0.5LF : 0.0LF));
++    }
++    uint e = emin + rnd(s) % (emax - emin + 1u);
++    uint64_t m = (uint64_t(rnd(s) & 0xFFFFFu) << 32) | uint64_t(rnd(s));
++    if (kind == 2u)
++        m &= GSK_U64(0xFFFFFFFF00000000ul);
++    return (uint64_t(r & 0x80000000u) << 32) | (uint64_t(e) << 52) | m;
++}
++
++bool inSet32(uint a)
++{
++    uint e = (a >> 23) & 0xFFu;
++    return (a & 0x7FFFFFFFu) == 0u || (e >= 27u && e <= 227u);
++}
++bool inSet64(uint64_t a)
++{
++    uint e = uint(a >> 52) & 0x7FFu;
++    return (a & GSK_U64(0x7FFFFFFFFFFFFFFFul)) == GSK_U64(0ul) || (e >= 123u && e <= 1923u);
++}
++
++// operands of case `idx` (gen): 0 every bit pattern (a = idx, unary ops); 1 random over the range and a little
++// beyond; 2 exponent pairs (all of 25..229 x 25..229, random mantissas); 3 near cancellation (b close to -a for add, a
++// for sub; or b a power-of-two multiple for mul / div); 4 division mantissa sweep (a = idx's 23 mantissa bits, a's and
++// b's exponents and b's mantissa from the higher bits); 5 binary64 random (z-like shapes)
++void operands(uint64_t idx, out uint64_t A, out uint64_t B)
++{
++    uint lo = uint(idx);
++    uint hi = uint(idx >> 32);
++    uint s = hash32(lo ^ hash32(hi + pc.seed * 0x9E3779B9u + pc.op * 0x85EBCA6Bu));
++    uint a = 0u, b = 0u;
++    if (pc.gen == 0u)
++    {
++        A = uint64_t(lo);
++        B = uint64_t(rnd(s));
++        return;
++    }
++    if (pc.gen == 5u)
++    {
++        A = randF64(s, 110u, 1936u);
++        B = randF64(s, 110u, 1936u);
++        return;
++    }
++    if (pc.gen == 1u)
++    {
++        a = randF32(s, 24u, 230u);
++        b = randF32(s, 24u, 230u);
++    }
++    else if (pc.gen == 2u)
++    {
++        uint pair = uint(idx % uint64_t(205u * 205u));
++        uint ea = 25u + pair % 205u;
++        uint eb = 25u + pair / 205u;
++        a = randF32(s, ea, ea);
++        b = randF32(s, eb, eb);
++    }
++    else if (pc.gen == 3u)
++    {
++        a = randF32(s, 27u, 227u);
++        uint d = rnd(s);
++        uint k = d & 255u;
++        if (pc.op == 2u || pc.op == 3u)
++            b = (a & 0x807FFFFFu) | (((27u + ((d >> 8) % 201u))) << 23);
++        else
++        {
++            uint m = (a & 0x7FFFFFFFu) + (((d >> 8) & 1u) != 0u ? k : 0u - k);
++            if ((d & 0x80000000u) != 0u)
++                m = (a & 0x7FFFFFFFu) ^ (k << ((d >> 16) % 23u)); // differ in one bit range
++            b = (m & 0x7FFFFFFFu) | ((pc.op == 0u) ? ((a ^ 0x80000000u) & 0x80000000u) : (a & 0x80000000u));
++        }
++    }
++    else // 4
++    {
++        // a's 23 mantissa bits from the index; the higher index bits pick the exponents (b's within 20 of a's, so
++        // the quotient is mostly in range) and b's mantissa
++        uint t = hash32(hi * 0x9E3779B9u ^ (lo >> 23) ^ pc.seed);
++        uint ea = 27u + (t % 201u);
++        int ebi = int(ea) + int((t >> 16) % 41u) - 20;
++        uint eb = uint(clamp(ebi, 27, 227));
++        a = (t & 0x80000000u) | (ea << 23) | (lo & 0x7FFFFFu);
++        b = (hash32(t) & 0x807FFFFFu) | (eb << 23);
++        if (((t >> 8) & 3u) == 0u)
++            b = (b & 0xFF800000u) | (hash32(t) & 0x7F0000u); // short divisor mantissas (exact and tie quotients)
++    }
++    A = uint64_t(a);
++    B = uint64_t(b);
++}
++
++void main()
++{
++    uint64_t base = (uint64_t(pc.baseHi) << 32) | uint64_t(pc.baseLo);
++    uint cases = 0u, marked = 0u, mism = 0u, pre = 0u;
++    uint caught = 0u, candWrong = 0u; // evidence for the guard and the division correction (not part of the proof)
++    for (uint k = 0u; k < pc.per; ++k)
++    {
++        uint64_t idx = base + uint64_t(gl_GlobalInvocationID.x) * uint64_t(pc.per) + uint64_t(k);
++        uint64_t A, B;
++        operands(idx, A, B);
++        uint a = uint(A), b = uint(B);
++        uint mx = pc.mx;
++        bool ok = true; // the precondition (operands in range) holds
++        uint64_t rh = GSK_U64(0ul), rs = GSK_U64(0ul);
++        hf_reset();
++        if (pc.op <= 5u)
++        {
++            ok = inSet32(a) && inSet32(b);
++            if (pc.op == 0u) { rh = hf32_add(a, b, mx); rs = sft32_add(a, b, mx); }
++            else if (pc.op == 1u) { rh = hf32_sub(a, b, mx); rs = sft32_sub(a, b, mx); }
++            else if (pc.op == 2u) { rh = hf32_mul(a, b, mx); rs = sft32_mul(a, b, mx); }
++            else if (pc.op == 3u) { rh = hf32_div(a, b, mx); rs = sft32_div(a, b, mx); }
++            else if (pc.op == 4u) { rh = hf32_gt(a, b, mx) ? 1u : 0u; rs = sft32_gt(a, b, mx) ? 1u : 0u; }
++            else { rh = hf32_ge(a, b, mx) ? 1u : 0u; rs = sft32_ge(a, b, mx) ? 1u : 0u; }
++        }
++        else if (pc.op == 6u) { rh = uint(hf32_toI32(a, mx)); rs = uint(sft32_toI32(a, mx)); } // any input
++        else if (pc.op == 7u) { rh = hf32_fromI32(int(a), mx); rs = sft32_fromI32(int(a), mx); } // any input
++        else if (pc.op == 8u) { ok = inSet32(a); rh = hf32_floor(a, mx); rs = sft32_floor(a, mx); }
++        else if (pc.op == 9u) { ok = inSet32(a); rh = hf32_toF64(a, mx); rs = sft32_toF64(a, mx); }
++        else if (pc.op == 10u) { ok = inSet64(A) && inSet64(B); rh = hf64_add(A, B, mx); rs = sft64_add(A, B, mx); }
++        else if (pc.op == 11u) { ok = inSet64(A) && inSet64(B); rh = hf64_mul(A, B, mx); rs = sft64_mul(A, B, mx); }
++        else { rh = hf64_toI64(A, mx); rs = sft64_toI64(A, mx); } // any input
++        ++cases;
++        if (!ok)
++        {
++            ++pre;
++            continue;
++        }
++        if (hf_bad())
++        {
++            ++marked;
++            if (rh != rs)
++                ++caught; // a marked case whose HF bits really differ: the guard was needed
++            continue;
++        }
++        if (pc.op == 3u && (b & 0x7FFFFFFFu) != 0u && (a & 0x7FFFFFFFu) != 0u)
++        {
++            precise float c = uintBitsToFloat(a) / uintBitsToFloat(b);
++            if (uint64_t(floatBitsToUint(c)) != rs)
++                ++candWrong; // the GPU's own quotient was not SSE's: the correction was needed
++        }
++        if (rh != rs)
++        {
++            ++mism;
++            uint r = atomicAdd(scratch[pc.outWord + 4u], 1u);
++            if (r < 16u)
++            {
++                uint o = pc.outWord + 8u + r * 10u;
++                scratch[o] = pc.op;
++                scratch[o + 1u] = uint(A);
++                scratch[o + 2u] = uint(A >> 32);
++                scratch[o + 3u] = uint(B);
++                scratch[o + 4u] = uint(B >> 32);
++                scratch[o + 5u] = uint(rh);
++                scratch[o + 6u] = uint(rh >> 32);
++                scratch[o + 7u] = uint(rs);
++                scratch[o + 8u] = uint(rs >> 32);
++                scratch[o + 9u] = pc.mx;
++            }
++        }
++    }
++    cases = subgroupAdd(cases);
++    marked = subgroupAdd(marked);
++    mism = subgroupAdd(mism);
++    pre = subgroupAdd(pre);
++    caught = subgroupAdd(caught);
++    candWrong = subgroupAdd(candWrong);
++    if (subgroupElect())
++    {
++        atomicAdd(scratch[pc.outWord + 5u], caught);
++        atomicAdd(scratch[pc.outWord + 6u], candWrong);
++        atomicAdd(scratch[pc.outWord], cases);
++        atomicAdd(scratch[pc.outWord + 1u], marked);
++        atomicAdd(scratch[pc.outWord + 2u], mism);
++        atomicAdd(scratch[pc.outWord + 3u], pre);
++    }
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_hftest_rte.comp b/ps2xRuntime/shaders/gs/gs_hftest_rte.comp
+--- a/ps2xRuntime/shaders/gs/gs_hftest_rte.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_hftest_rte.comp	2026-12-02 13:34:37.659055400 -0500
+@@ -0,0 +1,11 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_spirv_intrinsics : require
++// ER-281 local (Ringsmith): the per-operation hardware-float proof (gs_hftest.glsl) in round-to-nearest: SPIR-V float
++// controls RoundingModeRTE (capability 4467, mode 4462) and SignedZeroInfNanPreserve (capability 4466, mode 4461)
++// for 64-bit floats here; glslang keeps one width per execution mode, so the host adds the same modes for 32-bit
++// floats to the module before creating it (er277_vk.cpp er281AddFloatControls32).
++spirv_execution_mode(capabilities = [4467], 4462, 64);
++spirv_execution_mode(capabilities = [4466], 4461, 64);
++
++#include "gs_hftest.glsl"
+diff -ruN a/ps2xRuntime/shaders/gs/gs_hftest_rtz.comp b/ps2xRuntime/shaders/gs/gs_hftest_rtz.comp
+--- a/ps2xRuntime/shaders/gs/gs_hftest_rtz.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_hftest_rtz.comp	2026-12-02 13:34:37.752751700 -0500
+@@ -0,0 +1,11 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_spirv_intrinsics : require
++// ER-281 local (Ringsmith): the per-operation hardware-float proof (gs_hftest.glsl) in round-toward-zero: SPIR-V float
++// controls RoundingModeRTZ (capability 4468, mode 4463) and SignedZeroInfNanPreserve (capability 4466, mode 4461)
++// for 64-bit floats here; glslang keeps one width per execution mode, so the host adds the same modes for 32-bit
++// floats to the module before creating it (er277_vk.cpp er281AddFloatControls32).
++spirv_execution_mode(capabilities = [4468], 4463, 64);
++spirv_execution_mode(capabilities = [4466], 4461, 64);
++#define ER281_RTZ
++#include "gs_hftest.glsl"
+diff -ruN a/ps2xRuntime/shaders/gs/gs_tile_defer.comp b/ps2xRuntime/shaders/gs/gs_tile_defer.comp
+--- a/ps2xRuntime/shaders/gs/gs_tile_defer.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_tile_defer.comp	2026-12-02 13:34:37.472898100 -0500
+@@ -0,0 +1,101 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// ER-281 local (Ringsmith): the pixels a hardware-float tile dispatch (gs_tile_hf.glsl) left, in soft float (SF, the
++// reference path): one invocation per deferred pixel, the same tile list as gs_tile.comp from the deferred primitive's
++// position on, the same per-pixel functions; the per-primitive last-read key by one atomicMax per invocation (the
++// invocations of a workgroup come from different tiles, so no subgroup operation). Dispatched indirectly right after
++// the HF dispatch with the same push constants (the group count is the HF dispatch's, scratch[deferWord + 1]).
++#define ER277_ATOMIC
++#define ER279_TILE
++#include "gs_common.glsl"
++
++layout(local_size_x = 64) in;
++layout(push_constant) uniform Pc
++{
++    uint tileWord;
++    uint primWord;
++    uint lastWord;
++    uint leadWord;
++    uint leadKeyWord;
++    uint statWord;
++    uint lowerBound;
++    uint deferWord;
++    uint listWord;
++    uint hfStatWord; // [3] pixel-primitive pairs drawn here
++} pc;
++
++void main()
++{
++    uint e = gl_GlobalInvocationID.x;
++    if (e >= scratch[pc.deferWord])
++        return;
++    uint wg = scratch[pc.listWord + 2u * e];
++    uint pk = scratch[pc.listWord + 2u * e + 1u];
++    uint t = wg >> 2;
++    uint q = wg & 3u;
++    uint h = pc.tileWord + t * 4u;
++    uint xy = passBuf[h];
++    uint start = passBuf[h + 1u];
++    uint count = passBuf[h + 2u];
++    int32_t x = int32_t((xy & 0xFFFFu) + (q & 1u) * 16u + (pk & 15u));
++    int32_t y = int32_t((xy >> 16) + (q >> 1) * 16u + ((pk >> 4) & 15u));
++    bool lead = pc.leadWord != 0xFFFFFFFFu && scratch[pc.leadWord] != 0u;
++    uint leadPrim = lead ? scratch[pc.leadWord + 1u] : 0u;
++    uint drawn = 0u;
++    for (uint j = pk >> 8; j < count; ++j)
++    {
++        uint p = passBuf[start + j];
++        uint w = pc.primWord + p * 128u;
++        int32_t bx0 = int32_t(passBuf[w + 117u]);
++        int32_t bx1 = int32_t(passBuf[w + 118u]);
++        int32_t by0 = int32_t(passBuf[w + 119u]);
++        int32_t by1 = int32_t(passBuf[w + 120u]);
++        if (x >= bx0 && x <= bx1 && y >= by0 && y <= by1)
++        {
++            GskState S = er279_state(w);
++            g_clutSlot = passBuf[w + 116u];
++            uint i = uint(y - by0) * (uint(bx1 - bx0) + 1u) + uint(x - bx0);
++            g_pixKey = i << 2;
++            g_tap = 0u;
++            g_texRead = false;
++            g_leadLimit = 0u;
++            if (lead && p >= pc.lowerBound)
++            {
++                if (p < leadPrim)
++                    g_leadLimit = 0xFFFFFFFFu;
++                else if (p == leadPrim)
++                    g_leadLimit = passBuf[pc.leadKeyWord + p];
++            }
++            if (S.primType == GSK_PRIM_SPRITE)
++            {
++                GskSpr P = er279_spr(w + 96u);
++                GskVtx v1 = er279_vtx(w + 68u);
++                uint32_t sampleV = 0u;
++                uint32_t rowT = 0u;
++                gsk_sprRow(S, P, y, sampleV, rowT);
++                gsk_sprPixel(S, P, v1, x, y, sampleV, rowT);
++            }
++            else
++            {
++                GskTri T = er279_tri(w + 96u);
++                GskVtx v0 = er279_vtx(w + 54u);
++                GskVtx v1 = er279_vtx(w + 68u);
++                GskVtx v2 = er279_vtx(w + 82u);
++                uint32_t row0 = 0u;
++                uint32_t row1 = 0u;
++                gsk_triRow(S, T, y, row0, row1);
++                gsk_triPixel(S, T, v0, v1, v2, x, y, row0, row1);
++            }
++            ++drawn;
++            if (g_texRead)
++                atomicMax(passBuf[pc.lastWord + p], ((i + 1u) << 9) | g_texPage);
++        }
++    }
++    if (g_leadReads != 0u)
++    {
++        atomicAdd(scratch[pc.statWord], g_leadReads);
++        atomicAdd(scratch[pc.statWord + 1u], g_staleReads);
++    }
++    if (drawn != 0u)
++        atomicAdd(scratch[pc.hfStatWord + 3u], drawn);
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_tile_hf.glsl b/ps2xRuntime/shaders/gs/gs_tile_hf.glsl
+--- a/ps2xRuntime/shaders/gs/gs_tile_hf.glsl	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_tile_hf.glsl	2026-12-02 13:34:37.191337500 -0500
+@@ -0,0 +1,150 @@
++// ER-281 local (Ringsmith): the tile raster of one pass in hardware float (HF, gs_hardfloat.glsl), included by
++// gs_tile_hf_rte.comp and gs_tile_hf_rtz.comp, which declare the rounding mode (ER281_RTZ, ER281_CLASS). The same
++// work as ER-279's gs_tile.comp (one workgroup per 16 x 16 quarter of a 32 x 32 tile, one invocation per pixel, the
++// tile's primitives in GS order, the shared kernel's per-pixel function for each whose box holds the pixel), with the
++// kernel's per-pixel float and double operations on the GPU's own units. A pixel leaves this shader at the first
++// primitive it cannot draw here: a primitive the host did not clear for this pipeline (record word 121: its MXCSR is
++// not this rounding mode with FTZ = DAZ = 0, or a float input is outside the proven range), or a result outside the
++// proven range (hf_bad()). That pixel writes nothing for that primitive and the later ones; it goes on the deferred
++// list (scratch: pixel and primitive position), and gs_tile_defer.comp draws it in soft float from that primitive on,
++// right after this dispatch. Exact because inside a pass no pixel affects another (ER-279's page tracker): a pixel's
++// primitives only need to run in GS order on that pixel, and the per-primitive last-read keys (atomicMax) and the
++// stale-lead counters (sums) do not depend on which dispatch adds them.
++#define ER277_ATOMIC
++#define ER279_TILE
++#define ER281_HF
++#include "gs_common.glsl"
++
++layout(local_size_x = 16, local_size_y = 16) in;
++layout(push_constant) uniform Pc
++{
++    uint tileWord;    // as gs_tile.comp
++    uint primWord;
++    uint lastWord;
++    uint leadWord;
++    uint leadKeyWord;
++    uint statWord;
++    uint lowerBound;
++    uint deferWord;   // scratch: [0] deferred pixels of this dispatch, [1..3] gs_tile_defer.comp's indirect group counts
++    uint listWord;    // scratch: the deferred list, two words per pixel (workgroup, x | y << 4 | list position << 8)
++    uint hfStatWord;  // scratch: [0] pixel-primitive pairs drawn here, [1] deferred by the host's flag, [2] by hf_bad()
++} pc;
++
++void hf_defer(uint j, uint lx, uint ly)
++{
++    uint e = atomicAdd(scratch[pc.deferWord], 1u);
++    if ((e & 63u) == 0u)
++        atomicAdd(scratch[pc.deferWord + 1u], 1u); // gs_tile_defer.comp runs 64 pixels per workgroup
++    scratch[pc.listWord + 2u * e] = gl_WorkGroupID.x;
++    scratch[pc.listWord + 2u * e + 1u] = lx | (ly << 4) | (j << 8);
++}
++
++void main()
++{
++    uint t = gl_WorkGroupID.x >> 2;
++    uint q = gl_WorkGroupID.x & 3u;
++    uint h = pc.tileWord + t * 4u;
++    uint xy = passBuf[h];
++    uint start = passBuf[h + 1u];
++    uint count = passBuf[h + 2u];
++    int32_t x = int32_t((xy & 0xFFFFu) + (q & 1u) * 16u + gl_LocalInvocationID.x);
++    int32_t y = int32_t((xy >> 16) + (q >> 1) * 16u + gl_LocalInvocationID.y);
++    bool lead = pc.leadWord != 0xFFFFFFFFu && scratch[pc.leadWord] != 0u;
++    uint leadPrim = lead ? scratch[pc.leadWord + 1u] : 0u;
++    bool deferred = false;
++    uint drawn = 0u, byFlag = 0u, byRange = 0u;
++    for (uint j = 0u; j < count; ++j)
++    {
++        uint p = passBuf[start + j];
++        uint w = pc.primWord + p * 128u;
++        int32_t bx0 = int32_t(passBuf[w + 117u]);
++        int32_t bx1 = int32_t(passBuf[w + 118u]);
++        int32_t by0 = int32_t(passBuf[w + 119u]);
++        int32_t by1 = int32_t(passBuf[w + 120u]);
++        uint key = 0u;
++        if (!deferred && x >= bx0 && x <= bx1 && y >= by0 && y <= by1)
++        {
++            if ((passBuf[w + 121u] & ER281_CLASS) == 0u)
++            {
++                deferred = true;
++                ++byFlag;
++                hf_defer(j, gl_LocalInvocationID.x, gl_LocalInvocationID.y);
++            }
++            else
++            {
++                GskState S = er279_state(w);
++                g_clutSlot = passBuf[w + 116u];
++                uint i = uint(y - by0) * (uint(bx1 - bx0) + 1u) + uint(x - bx0);
++                g_pixKey = i << 2;
++                g_tap = 0u;
++                g_texRead = false;
++                g_leadLimit = 0u;
++                if (lead && p >= pc.lowerBound)
++                {
++                    if (p < leadPrim)
++                        g_leadLimit = 0xFFFFFFFFu;
++                    else if (p == leadPrim)
++                        g_leadLimit = passBuf[pc.leadKeyWord + p];
++                }
++                uint leadReads0 = g_leadReads;
++                uint staleReads0 = g_staleReads;
++                hf_reset();
++                if (S.primType == GSK_PRIM_SPRITE)
++                {
++                    GskSpr P = er279_spr(w + 96u);
++                    GskVtx v1 = er279_vtx(w + 68u);
++                    uint32_t sampleV = 0u;
++                    uint32_t rowT = 0u;
++                    gsk_sprRow(S, P, y, sampleV, rowT);
++                    gsk_sprPixel(S, P, v1, x, y, sampleV, rowT);
++                }
++                else
++                {
++                    GskTri T = er279_tri(w + 96u);
++                    GskVtx v0 = er279_vtx(w + 54u);
++                    GskVtx v1 = er279_vtx(w + 68u);
++                    GskVtx v2 = er279_vtx(w + 82u);
++                    uint32_t row0 = 0u;
++                    uint32_t row1 = 0u;
++                    gsk_triRow(S, T, y, row0, row1);
++                    gsk_triPixel(S, T, v0, v1, v2, x, y, row0, row1);
++                }
++                if (hf_bad())
++                {
++                    // nothing was written (gsk_pixel's guard); the counters of this primitive's reads go back, SF counts them
++                    g_leadReads = leadReads0;
++                    g_staleReads = staleReads0;
++                    deferred = true;
++                    ++byRange;
++                    hf_defer(j, gl_LocalInvocationID.x, gl_LocalInvocationID.y);
++                }
++                else
++                {
++                    ++drawn;
++                    if (g_texRead)
++                        key = ((i + 1u) << 9) | g_texPage;
++                }
++            }
++        }
++        key = subgroupMax(key);
++        if (subgroupElect() && key != 0u)
++            atomicMax(passBuf[pc.lastWord + p], key);
++    }
++    if (g_leadReads != 0u)
++    {
++        atomicAdd(scratch[pc.statWord], g_leadReads);
++        atomicAdd(scratch[pc.statWord + 1u], g_staleReads);
++    }
++    drawn = subgroupAdd(drawn);
++    byFlag = subgroupAdd(byFlag);
++    byRange = subgroupAdd(byRange);
++    if (subgroupElect())
++    {
++        if (drawn != 0u)
++            atomicAdd(scratch[pc.hfStatWord], drawn);
++        if (byFlag != 0u)
++            atomicAdd(scratch[pc.hfStatWord + 1u], byFlag);
++        if (byRange != 0u)
++            atomicAdd(scratch[pc.hfStatWord + 2u], byRange);
++    }
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_tile_hf_rte.comp b/ps2xRuntime/shaders/gs/gs_tile_hf_rte.comp
+--- a/ps2xRuntime/shaders/gs/gs_tile_hf_rte.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_tile_hf_rte.comp	2026-12-02 13:34:37.285736200 -0500
+@@ -0,0 +1,14 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_EXT_spirv_intrinsics : require
++// ER-281 local (Ringsmith): the hardware-float tile raster for primitives drawn under MXCSR round-to-nearest
++// (gs_tile_hf.glsl). SPIR-V float controls: RoundingModeRTE (capability 4467, mode 4462) and SignedZeroInfNanPreserve
++// (capability 4466, mode 4461)
++// for 64-bit floats here; glslang keeps one width per execution mode, so the host adds the same modes for 32-bit
++// floats to the module before creating it (er277_vk.cpp er281AddFloatControls32).
++spirv_execution_mode(capabilities = [4467], 4462, 64);
++spirv_execution_mode(capabilities = [4466], 4461, 64);
++#define ER281_CLASS 1u
++#include "gs_tile_hf.glsl"
+diff -ruN a/ps2xRuntime/shaders/gs/gs_tile_hf_rtz.comp b/ps2xRuntime/shaders/gs/gs_tile_hf_rtz.comp
+--- a/ps2xRuntime/shaders/gs/gs_tile_hf_rtz.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_tile_hf_rtz.comp	2026-12-02 13:34:37.377674700 -0500
+@@ -0,0 +1,15 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_EXT_spirv_intrinsics : require
++// ER-281 local (Ringsmith): the hardware-float tile raster for primitives drawn under MXCSR round-toward-zero
++// (gs_tile_hf.glsl). SPIR-V float controls: RoundingModeRTZ (capability 4468, mode 4463) and SignedZeroInfNanPreserve
++// (capability 4466, mode 4461)
++// for 64-bit floats here; glslang keeps one width per execution mode, so the host adds the same modes for 32-bit
++// floats to the module before creating it (er277_vk.cpp er281AddFloatControls32).
++spirv_execution_mode(capabilities = [4468], 4463, 64);
++spirv_execution_mode(capabilities = [4466], 4461, 64);
++#define ER281_RTZ
++#define ER281_CLASS 2u
++#include "gs_tile_hf.glsl"
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-02 13:34:36.667772900 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-02 13:34:36.697874000 -0500
+@@ -14,6 +14,11 @@
+ #include "er277_spv_gs_tile.h"     // ER-279
+ #include "er277_spv_gs_lead.h"     // ER-279
+ #include "er277_spv_gs_pass_aux.h" // ER-279
++#include "er277_spv_gs_tile_hf_rte.h" // ER-281
++#include "er277_spv_gs_tile_hf_rtz.h" // ER-281
++#include "er277_spv_gs_tile_defer.h"  // ER-281
++#include "er277_spv_gs_hftest_rte.h"  // ER-281
++#include "er277_spv_gs_hftest_rtz.h"  // ER-281
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -48,22 +53,53 @@
+             const char *name;
+             const uint32_t *code;
+             size_t bytes;
++            bool hf; // ER-281: needs the float controls and shaderFloat64 (hardware float)
+         };
+         const Module kModules[kPipeCount] = {
+-            {"gs_sftest", er277_spv_gs_sftest, sizeof(er277_spv_gs_sftest)},
+-            {"gs_upload", er277_spv_gs_upload, sizeof(er277_spv_gs_upload)},
+-            {"gs_copy", er277_spv_gs_copy, sizeof(er277_spv_gs_copy)},
+-            {"gs_readback", er277_spv_gs_readback, sizeof(er277_spv_gs_readback)},
+-            {"gs_clear", er277_spv_gs_clear, sizeof(er277_spv_gs_clear)},
+-            {"gs_clut", er277_spv_gs_clut, sizeof(er277_spv_gs_clut)},
+-            {"gs_draw", er277_spv_gs_draw, sizeof(er277_spv_gs_draw)},
+-            {"gs_draw_par", er277_spv_gs_draw_par, sizeof(er277_spv_gs_draw_par)}, // ER-278
+-            {"gs_draw_aux", er277_spv_gs_draw_aux, sizeof(er277_spv_gs_draw_aux)}, // ER-278
+-            {"gs_tile", er277_spv_gs_tile, sizeof(er277_spv_gs_tile)},             // ER-279
+-            {"gs_lead", er277_spv_gs_lead, sizeof(er277_spv_gs_lead)},             // ER-279
+-            {"gs_pass_aux", er277_spv_gs_pass_aux, sizeof(er277_spv_gs_pass_aux)}, // ER-279
++            {"gs_sftest", er277_spv_gs_sftest, sizeof(er277_spv_gs_sftest), false},
++            {"gs_upload", er277_spv_gs_upload, sizeof(er277_spv_gs_upload), false},
++            {"gs_copy", er277_spv_gs_copy, sizeof(er277_spv_gs_copy), false},
++            {"gs_readback", er277_spv_gs_readback, sizeof(er277_spv_gs_readback), false},
++            {"gs_clear", er277_spv_gs_clear, sizeof(er277_spv_gs_clear), false},
++            {"gs_clut", er277_spv_gs_clut, sizeof(er277_spv_gs_clut), false},
++            {"gs_draw", er277_spv_gs_draw, sizeof(er277_spv_gs_draw), false},
++            {"gs_draw_par", er277_spv_gs_draw_par, sizeof(er277_spv_gs_draw_par), false}, // ER-278
++            {"gs_draw_aux", er277_spv_gs_draw_aux, sizeof(er277_spv_gs_draw_aux), false}, // ER-278
++            {"gs_tile", er277_spv_gs_tile, sizeof(er277_spv_gs_tile), false},             // ER-279
++            {"gs_lead", er277_spv_gs_lead, sizeof(er277_spv_gs_lead), false},             // ER-279
++            {"gs_pass_aux", er277_spv_gs_pass_aux, sizeof(er277_spv_gs_pass_aux), false}, // ER-279
++            {"gs_tile_hf_rte", er277_spv_gs_tile_hf_rte, sizeof(er277_spv_gs_tile_hf_rte), true}, // ER-281
++            {"gs_tile_hf_rtz", er277_spv_gs_tile_hf_rtz, sizeof(er277_spv_gs_tile_hf_rtz), true}, // ER-281
++            {"gs_tile_defer", er277_spv_gs_tile_defer, sizeof(er277_spv_gs_tile_defer), false},   // ER-281
++            {"gs_hftest_rte", er277_spv_gs_hftest_rte, sizeof(er277_spv_gs_hftest_rte), true},    // ER-281
++            {"gs_hftest_rtz", er277_spv_gs_hftest_rtz, sizeof(er277_spv_gs_hftest_rtz), true},    // ER-281
+         };
+ 
++        // ER-281 local: glslang (GL_EXT_spirv_intrinsics) keeps one width per execution mode, so the hardware-float
++        // shaders declare RoundingModeRTE / RoundingModeRTZ / SignedZeroInfNanPreserve for 64-bit floats only; this adds
++        // the same OpExecutionMode for 32-bit floats right after each (SPIR-V: opcode 16, words entry, mode, width).
++        // The capabilities are already declared. Returns the number of instructions added.
++        uint32_t er281AddFloatControls32(std::vector<uint32_t> &w)
++        {
++            uint32_t added = 0;
++            for (size_t i = 5; i < w.size();)
++            {
++                const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFFu;
++                if (n == 0u)
++                    break;
++                if (op == 16u && n == 4u && (w[i + 2] == 4461u || w[i + 2] == 4462u || w[i + 2] == 4463u) && w[i + 3] == 64u)
++                {
++                    const uint32_t ins[4] = {(4u << 16) | 16u, w[i + 1], w[i + 2], 32u};
++                    w.insert(w.begin() + static_cast<std::ptrdiff_t>(i + 4), ins, ins + 4);
++                    ++added;
++                    i += 8;
++                    continue;
++                }
++                i += n;
++            }
++            return added;
++        }
++
+         std::string driverVersionText(const VkPhysicalDeviceProperties &p)
+         {
+             std::ostringstream s;
+@@ -285,6 +321,51 @@
+         dci.pNext = &f2;
+         dci.queueCreateInfoCount = 1;
+         dci.pQueueCreateInfos = &qci;
++        // ER-281 local: the hardware-float pipelines (gs_tile_hf_rte / _rtz, gs_hftest) need these float controls
++        // (Vulkan 1.2 core properties, nothing to enable) and shaderFloat64; without them they are not created and the
++        // HF switch stays on SF (hfSupported())
++        {
++            VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
++            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
++            p2.pNext = &p12;
++            vkGetPhysicalDeviceProperties2(m_phys, &p2);
++            VkPhysicalDeviceFeatures pf{};
++            vkGetPhysicalDeviceFeatures(m_phys, &pf);
++            m_hfSupported = pf.shaderFloat64 && p12.shaderRoundingModeRTEFloat32 && p12.shaderRoundingModeRTZFloat32 &&
++                            p12.shaderRoundingModeRTEFloat64 && p12.shaderRoundingModeRTZFloat64 &&
++                            p12.shaderSignedZeroInfNanPreserveFloat32 && p12.shaderSignedZeroInfNanPreserveFloat64;
++            L << "[er281] float controls: RTE f32 " << p12.shaderRoundingModeRTEFloat32 << " f64 " << p12.shaderRoundingModeRTEFloat64
++              << ", RTZ f32 " << p12.shaderRoundingModeRTZFloat32 << " f64 " << p12.shaderRoundingModeRTZFloat64
++              << ", SignedZeroInfNanPreserve f32 " << p12.shaderSignedZeroInfNanPreserveFloat32 << " f64 "
++              << p12.shaderSignedZeroInfNanPreserveFloat64 << ", denorm preserve f32 " << p12.shaderDenormPreserveFloat32 << " f64 "
++              << p12.shaderDenormPreserveFloat64 << ", shaderFloat64 " << pf.shaderFloat64 << ": hardware float "
++              << (m_hfSupported ? "available" : "not available") << "\n";
++        }
++        if (m_hfSupported)
++            f2.features.shaderFloat64 = VK_TRUE;
++        // ER-281 local (diagnostic, off by default): PS2X_GS_HW_PIPESTATS=1 prints the driver's statistics of every
++        // pipeline (registers, spills, shared / local memory: VK_KHR_pipeline_executable_properties)
++        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pef{
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
++        const char *kPipeStatsExt = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
++        if (const char *ps = std::getenv("PS2X_GS_HW_PIPESTATS"); ps && ps[0] == '1')
++        {
++            uint32_t ne = 0;
++            vkEnumerateDeviceExtensionProperties(m_phys, nullptr, &ne, nullptr);
++            std::vector<VkExtensionProperties> exts(ne);
++            vkEnumerateDeviceExtensionProperties(m_phys, nullptr, &ne, exts.data());
++            for (const auto &e : exts)
++                if (std::strcmp(e.extensionName, kPipeStatsExt) == 0)
++                    m_pipeStats = true;
++            if (m_pipeStats)
++            {
++                pef.pipelineExecutableInfo = VK_TRUE;
++                f12.pNext = &pef;
++                dci.enabledExtensionCount = 1;
++                dci.ppEnabledExtensionNames = &kPipeStatsExt;
++            }
++            L << "[er281] pipeline statistics: " << (m_pipeStats ? "on" : "not supported by the device") << "\n";
++        }
+         r = vkCreateDevice(m_phys, &dci, nullptr, &m_device);
+         if (r != VK_SUCCESS)
+         {
+@@ -341,7 +422,7 @@
+         if (!createBuffer(vram, kVramBytes, 0, false, why) || !createBuffer(tables, kTableWords * 4u, 0, false, why) ||
+             !createBuffer(staging, kStagingBytes, 0, true, why) || !createBuffer(cache, kCacheBytes, 0, false, why) ||
+             !createBuffer(clut, static_cast<VkDeviceSize>(kClutSlots) * 512u * 4u, 0, false, why) ||
+-            !createBuffer(scratch, kScratchBytes, 0, false, why) || !createBuffer(readback, kReadbackBytes, 0, true, why) ||
++            !createBuffer(scratch, kScratchBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false, why) /* ER-281: indirect */ || !createBuffer(readback, kReadbackBytes, 0, true, why) ||
+             !createBuffer(pass, kPassBytes, 0, false, why)) // ER-279
+             return false;
+ 
+@@ -450,15 +531,43 @@
+         }
+         const auto tPipes = std::chrono::steady_clock::now();
+ 
++        // ER-281 (diagnostic): PS2X_GS_HW_PIPESTATS_ONLY=<name,name,...> creates only the named pipelines (with
++        // PS2X_GS_HW_PIPESTATS=1 or 2: their statistics, quickly); PS2X_GS_HW_PIPESTATS=2 then stops the host (the
++        // caller falls back to Software: no GPU work at all)
++        const char *only = std::getenv("PS2X_GS_HW_PIPESTATS_ONLY");
++        const char *psEnv = std::getenv("PS2X_GS_HW_PIPESTATS");
++        const bool statsOnly = psEnv && psEnv[0] == '2';
+         for (uint32_t i = 0; i < kPipeCount; ++i)
+         {
+             const Module &m = kModules[i];
++            if (m.hf && !m_hfSupported) // ER-281: no hardware-float pipelines without the float controls
++            {
++                L << "[er281] module " << m.name << ": not created (no hardware float on this device)\n";
++                continue;
++            }
++            if (only && *only)
++            {
++                const std::string list = std::string(",") + only + ",";
++                if (list.find(std::string(",") + m.name + ",") == std::string::npos)
++                    continue;
++            }
+             uint8_t sha[32];
+             er142::sha256(reinterpret_cast<const uint8_t *>(m.code), m.bytes, sha);
+             L << "[er277] module " << m.name << ": " << m.bytes << " bytes, SHA-256 " << er142::hex(sha, 8) << "\n";
+             VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+             smi.codeSize = m.bytes;
+             smi.pCode = m.code;
++            std::vector<uint32_t> patched; // ER-281: the hardware-float modules with their 32-bit float controls
++            if (m.hf)
++            {
++                patched.assign(m.code, m.code + m.bytes / 4u);
++                const uint32_t added = er281AddFloatControls32(patched);
++                er142::sha256(reinterpret_cast<const uint8_t *>(patched.data()), patched.size() * 4u, sha);
++                L << "[er281] module " << m.name << ": " << added << " 32-bit float-control modes added, SHA-256 "
++                  << er142::hex(sha, 8) << "\n";
++                smi.codeSize = patched.size() * 4u;
++                smi.pCode = patched.data();
++            }
+             VkShaderModule sm = VK_NULL_HANDLE;
+             VkResult r = vkCreateShaderModule(m_device, &smi, nullptr, &sm);
+             if (r != VK_SUCCESS)
+@@ -473,8 +582,12 @@
+             cpi.stage.module = sm;
+             cpi.stage.pName = "main";
+             cpi.layout = m_pipeLayout;
++            if (m_pipeStats) // ER-281 (diagnostic)
++                cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+             r = vkCreateComputePipelines(m_device, pcache, 1, &cpi, nullptr, &m_pipes[i]);
+             vkDestroyShaderModule(m_device, sm, nullptr);
++            if (r == VK_SUCCESS && m_pipeStats)
++                printPipeStats(m_pipes[i], m.name, L);
+             if (r != VK_SUCCESS)
+             {
+                 why = std::string("vkCreateComputePipelines ") + m.name + ": " + vkr(r);
+@@ -504,9 +617,51 @@
+         }
+         L << "\n";
+         log = L.str();
++        if (statsOnly || (only && *only)) // ER-281 (diagnostic)
++        {
++            why = "pipeline statistics only (PS2X_GS_HW_PIPESTATS=2 / PS2X_GS_HW_PIPESTATS_ONLY)";
++            return false;
++        }
+         return true;
+     }
+ 
++    // ER-281 local (diagnostic): the driver's statistics of one pipeline (VK_KHR_pipeline_executable_properties)
++    void VkHost::printPipeStats(VkPipeline p, const char *name, std::ostringstream &L)
++    {
++        VkPipelineInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
++        pi.pipeline = p;
++        uint32_t ne = 0;
++        if (vkGetPipelineExecutablePropertiesKHR(m_device, &pi, &ne, nullptr) != VK_SUCCESS)
++            return;
++        std::vector<VkPipelineExecutablePropertiesKHR> props(ne, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
++        vkGetPipelineExecutablePropertiesKHR(m_device, &pi, &ne, props.data());
++        for (uint32_t e = 0; e < ne; ++e)
++        {
++            L << "[er281 stats] " << name << " executable " << e << " (" << props[e].name << ", subgroup " << props[e].subgroupSize << "):";
++            VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
++            ei.pipeline = p;
++            ei.executableIndex = e;
++            uint32_t ns = 0;
++            vkGetPipelineExecutableStatisticsKHR(m_device, &ei, &ns, nullptr);
++            std::vector<VkPipelineExecutableStatisticKHR> st(ns, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
++            vkGetPipelineExecutableStatisticsKHR(m_device, &ei, &ns, st.data());
++            for (const auto &s : st)
++            {
++                L << " " << s.name << "=";
++                switch (s.format)
++                {
++                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: L << (s.value.b32 ? "true" : "false"); break;
++                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: L << s.value.i64; break;
++                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: L << s.value.u64; break;
++                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR: L << s.value.f64; break;
++                default: L << "?"; break;
++                }
++                L << ";";
++            }
++            L << "\n";
++        }
++    }
++
+     void VkHost::shutdown()
+     {
+         printTiming(); // ER-278
+@@ -631,7 +786,8 @@
+             return f;
+         }
+         const char *kPipeNames[kPipeCount] = {"gs_sftest", "gs_upload", "gs_copy", "gs_readback", "gs_clear", "gs_clut",
+-                                              "gs_draw", "gs_draw_par", "gs_draw_aux", "gs_tile", "gs_lead", "gs_pass_aux"};
++                                              "gs_draw", "gs_draw_par", "gs_draw_aux", "gs_tile", "gs_lead", "gs_pass_aux",
++                                              "gs_tile_hf_rte", "gs_tile_hf_rtz", "gs_tile_defer", "gs_hftest_rte", "gs_hftest_rtz"};
+     }
+ 
+     bool VkHost::dryRun() { return dryFile() != nullptr; }
+@@ -715,6 +871,53 @@
+         }
+     }
+ 
++    // ER-281 local: a dispatch whose group counts (x, y, z) the GPU reads from `args` (written by an earlier dispatch:
++    // gs_tile_hf's deferred-pixel count for gs_tile_defer). The caller's estimate counts for the submission budget.
++    void VkHost::dispatchIndirect(Pipe p, const void *push, uint32_t pushBytes, const Buf &args, VkDeviceSize argsOff, double estMs)
++    {
++        if (FILE *df = dryFile())
++        {
++            std::fprintf(df, "I %s est %.2f\n", kPipeNames[p], estMs);
++            m_pendingMs += estMs;
++            if (m_pendingMs > kSubmitBudgetMs)
++                submit();
++            return;
++        }
++        DispatchTiming &dt = dispatchTiming();
++        double g0 = 0.0;
++        if (dt.on)
++        {
++            submitAndWait();
++            g0 = gpuMs();
++        }
++        VkCommandBuffer c = cmd();
++        barrier();
++        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; // the counts the earlier dispatch wrote, as indirect arguments
++        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++        mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
++        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
++        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipes[p]);
++        if (pushBytes)
++            vkCmdPushConstants(c, m_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes, push);
++        vkCmdDispatchIndirect(c, args.buf, argsOff);
++        ++m_commands;
++        m_pendingMs += estMs;
++        if (m_pendingMs > kSubmitBudgetMs && !dt.on)
++            submit();
++        if (dt.on)
++        {
++            submitAndWait();
++            const double ms = m_queries ? gpuMs() - g0 : 0.0;
++            ++dt.count[p];
++            dt.total[p] += ms;
++            if (ms > dt.worst[p])
++                dt.worst[p] = ms;
++            if (ms > dt.slowMs)
++                std::fprintf(stderr, "[er278] slow dispatch: %s %.1f ms (estimate %.1f), indirect\n", kPipeNames[p], ms, estMs);
++        }
++    }
++
+     void VkHost::printTiming()
+     {
+         DispatchTiming &dt = dispatchTiming();
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-02 13:34:36.512061800 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-02 13:34:36.542457600 -0500
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <sstream>
+ #include <string>
+ #include <vector>
+ 
+@@ -37,6 +38,11 @@
+         kPipeTile,    // ER-279: the tile raster of a pass
+         kPipeLead,    // ER-279: the stale-lead finder of a pass
+         kPipePassAux, // ER-279: the page cache record around a pass
++        kPipeTileHfRte, // ER-281: the tile raster in hardware float, MXCSR round-to-nearest
++        kPipeTileHfRtz, // ER-281: the same, round-toward-zero
++        kPipeTileDefer, // ER-281: the pixels an HF tile dispatch left, in soft float (indirect)
++        kPipeHfTestRte, // ER-281: per-operation HF = SF proof (er281_hf_optest), round-to-nearest
++        kPipeHfTestRtz, // ER-281: the same, round-toward-zero
+         kPipeCount
+     };
+ 
+@@ -64,6 +70,9 @@
+         void dispatch(Pipe p, const void *push, uint32_t pushBytes, uint32_t groups);
+         // ER-279: with the caller's estimate of the dispatch's GPU time (ms), for the submission budget
+         void dispatchEst(Pipe p, const void *push, uint32_t pushBytes, uint32_t groups, double estMs);
++        // ER-281: the group count read by the GPU from `args` at byte `argsOff` (x, y, z), written by an earlier dispatch
++        void dispatchIndirect(Pipe p, const void *push, uint32_t pushBytes, const Buf &args, VkDeviceSize argsOff, double estMs);
++        bool hfSupported() const { return m_hfSupported; } // ER-281: the hardware-float pipelines exist
+         double gpuMs();                // ER-279: GPU busy time of every finished submission so far (timestamps)
+         double worstSubmitEstMs() const { return m_worstEst; } // ER-279: the largest estimate a submission carried
+         void resetStats() // ER-279: GPU time and the worst estimate count from here (after the start-up self-test)
+@@ -92,6 +101,9 @@
+     private:
+         bool createBuffer(Buf &b, VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, std::string &why);
+         bool createPipelines(std::string &log, std::string &why);
++        void printPipeStats(VkPipeline p, const char *name, std::ostringstream &L); // ER-281 (diagnostic)
++        bool m_hfSupported = false; // ER-281
++        bool m_pipeStats = false;   // ER-281: PS2X_GS_HW_PIPESTATS
+         VkCommandBuffer cmd();
+ 
+         bool m_volk = false;
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h b/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h	2026-12-02 13:34:36.822938000 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_exact_kernel.h	2026-12-02 13:34:36.847535900 -0500
+@@ -426,6 +426,10 @@
+ #ifdef GSK_DRY_NO_PIXEL
+     return; // ER-279 local: gs_lead.comp follows texel read addresses only; the per-pixel tests and writes read no texel
+ #endif
++#ifdef GSK_HF_GUARD
++    if (hf_bad())
++        return; // ER-281 local: a hardware-float result left the proven range: nothing written, SF draws the pixel
++#endif
+     if (x < S.scX0 || x > S.scX1 || y < S.scY0 || y > S.scY1)
+         return;
+     if (S.fge != 0u)
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-02 13:34:36.353550400 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-02 13:34:36.379247200 -0500
+@@ -102,6 +102,15 @@
+         // scratch words below ER-278's flag / key: the lead state (3) and the GPU counters (2)
+         constexpr uint32_t kLeadWord = kFlagWord - 16u;
+         constexpr uint32_t kStatWord = kFlagWord - 12u;
++        // ER-281: the hardware-float raster (gs_tile_hf.glsl / gs_tile_defer.comp). kHfDeferWord: the deferred pixels of the
++        // current HF dispatch [0] and gs_tile_defer's indirect group counts [1..3] (y = z = 1, set at start); kHfStatWord:
++        // pixel-primitive pairs drawn in HF [0], deferred by the host's flag [1] or by a result out of range [2], drawn by
++        // gs_tile_defer [3]; the deferred list (two words per pixel) at kDeferListWord, room for 4,096 tiles of 1,024
++        // pixels (a raster dispatch has at most 4,096 tiles), clear of ER-277's local-to-local values (below 4 MiB)
++        constexpr uint32_t kHfDeferWord = kFlagWord - 32u;
++        constexpr uint32_t kHfStatWord = kFlagWord - 8u;
++        constexpr uint32_t kDeferListWord = 4u << 20;
++        static_assert(kDeferListWord + 2u * 4096u * 1024u <= kHfDeferWord, "ER-281 deferred list inside scratch");
+         // The Windows GPU timeout (spike 37.7): estimates for the submission budget and the bounds of one pass.
+         // kPixMs: one invocation's time for one primitive at one pixel (the full soft-float pixel), an upper estimate
+         // from ER-278's 0.2 ms on one GPU thread alone; kLaneMs: the same per lane when the GPU is full (throughput).
+@@ -499,6 +508,7 @@
+         void localToHost();
+         void finishL2h() const;
+         bool selfTest(std::string &log);
++        bool hfSelfTest(std::string &log); // ER-281: every HF operation against SF on this device, both modes
+         // ER-278: one primitive record (Er278Record's 96 words) into GPU commands; returns the pages it may write
+         std::array<uint64_t, 8> recordDraw(const uint32_t *rec96, bool forceOrdered);
+         void orderedRange(uint32_t inWord, uint64_t pixels, uint32_t condWord);
+@@ -517,6 +527,7 @@
+             kBrCache,      // a CLUT load or TEXFLUSH after a primitive that may read the stale record
+             kBrAlias,      // the pass's frame / Z pages would meet or span more than 4 MiB
+             kBrBudget,     // the pass's size or per-pixel work bound
++            kBrArith,      // ER-281: hardware float on and the primitive's rounding mode is not the pass's
+             kBrCount
+         };
+         struct PassState
+@@ -527,6 +538,7 @@
+             int64_t fMin = 0, fMax = 0, zMin = 0, zMax = 0;
+             bool hasF = false, hasZ = false, lead = false;
+             uint32_t n = 0, lowerBound = 0, clutLoads = 0, maxBlock = 0;
++            uint32_t hfMode = 0; // ER-281: 0 soft float (no primitive cleared for HF), 1 HF round-to-nearest, 2 HF toward zero
+             uint64_t entries = 0, boxPixels = 0, candTotal = 0;
+             std::vector<uint32_t> recs;               // n x kPrimWords
+             std::vector<uint32_t> cands;              // textured primitives from lowerBound on (lead candidates)
+@@ -545,6 +557,7 @@
+         void passEventDone(bool clut, const std::array<uint64_t, 8> &pages);
+         uint64_t m_breaks[kBrCount]{};
+         uint32_t m_blockCap = kBlockCap; // ER-279
++        bool m_arithHf = false;           // ER-281: PS2X_GS_HW_ARITH=hf (the tile raster in hardware float)
+ 
+         enum class DrawMode
+         {
+@@ -616,6 +629,7 @@
+             uint64_t passes = 0, tilePrims = 0, bins = 0, tiles = 0, tileDispatches = 0, leadPasses = 0, leadPrims = 0,
+                      passCluts = 0, passFlushes = 0, passXfers = 0, sprNarrowed = 0, sprWhole = 0, maxPassPrims = 0,
+                      maxBlock = 0; // ER-279
++            uint64_t hfPasses = 0, sfPasses = 0, hfPrims = 0, hfNot = 0; // ER-281
+             double worstTileEst = 0.0; // ER-279
+             uint64_t draws = 0, uploads = 0, uploadsOrdered = 0, copies = 0, copiesOrdered = 0, l2h = 0, clears = 0,
+                      clearsOrdered = 0, cluts = 0, clutSkips = 0, texflush = 0, pushedPages = 0, pulledPages = 0,
+@@ -654,6 +668,22 @@
+                       << " / whole " << m_st.sprWhole << "; worst submission estimate " << m_vk.worstSubmitEstMs()
+                       << " ms; GPU busy " << gpu << " ms" << std::endl;
+         }
++        if (m_arithHf && (m_st.draws || m_st.uploads || m_st.clears))
++        {
++            // ER-281: the hardware-float raster's counters
++            uint32_t g[4] = {0u, 0u, 0u, 0u};
++            if (!VkHost::dryRun())
++            {
++                m_vk.copy(m_vk.scratch, static_cast<VkDeviceSize>(kHfStatWord) * 4u, m_vk.readback, kRbFlag + 80u, 16u);
++                m_vk.submitAndWait();
++                std::memcpy(g, m_vk.readback.map + kRbFlag + 80u, 16u);
++            }
++            std::cerr << "[er281] hardware float: passes HF " << m_st.hfPasses << " / SF " << m_st.sfPasses
++                      << ", rounding-mode breaks " << m_breaks[kBrArith] << ", tile primitives cleared for HF "
++                      << m_st.hfPrims << " / not " << m_st.hfNot << "; pixel-primitive pairs drawn in HF " << g[0]
++                      << ", deferred by the host's flag " << g[1] << ", by a result out of range " << g[2]
++                      << ", drawn in SF after a deferral " << g[3] << std::endl;
++        }
+         if (m_st.draws || m_st.uploads || m_st.clears)
+             std::cerr << "[er277] stats: draws " << m_st.draws << " (GPU parallel " << m_st.drawsPar << ", GPU ordered "
+                       << m_st.drawsOrd << " [type " << m_st.ordType << ", format " << m_st.ordFormat << ", alias "
+@@ -857,6 +887,50 @@
+ 
+     // ---- start-up -----------------------------------------------------------------------------------------------------
+ 
++    // ER-281 local: the hardware-float operations against soft float on this device, at start (design 6.1 step 8's rule:
++    // nothing is trusted that this GPU and driver have not shown): gs_hftest_rte / _rtz (er281_hf_optest's shaders) on
++    // 1,048,576 cases of every operation and operand generator, both rounding modes, about 50 dispatches of a fraction of
++    // a millisecond each. Any unmarked case whose bits differ keeps the raster on soft float.
++    bool GSGpuBackend::hfSelfTest(std::string &log)
++    {
++        struct T
++        {
++            uint32_t op, gen, baseLo;
++        };
++        // every op; binary32 ones on random and near-cancellation operands (division also on its mantissa sweep); the
++        // unary ones on the 2^20 bit patterns from 1.0 up (gen 0: a = index) and from -1.0 up; binary64 ones random
++        const T tests[] = {{0, 1, 0}, {0, 3, 0}, {1, 1, 0}, {1, 3, 0}, {2, 1, 0}, {2, 3, 0}, {3, 1, 0}, {3, 3, 0}, {3, 4, 0},
++                           {4, 1, 0}, {5, 1, 0}, {6, 0, 0x3F800000u}, {6, 0, 0xBF800000u}, {7, 0, 0u}, {7, 0, 0xFFF00000u},
++                           {8, 0, 0x3F800000u}, {8, 0, 0xBF800000u}, {9, 0, 0x3F800000u}, {10, 5, 0}, {11, 5, 0}, {12, 5, 0}};
++        constexpr uint32_t kCases = 1u << 20, kPer = 64u, kGroups = kCases / (64u * kPer);
++        uint64_t cases = 0, mism = 0;
++        for (int md = 0; md < 2; ++md)
++        {
++            const Pipe pipe = md == 0 ? kPipeHfTestRte : kPipeHfTestRtz;
++            const uint32_t mx = md == 0 ? 0x1F80u : 0x7F80u;
++            for (const T &t : tests)
++            {
++                m_vk.fill(m_vk.scratch, 0u, 8u * 4u, 0u);
++                const uint32_t pc[8] = {t.op, t.gen, t.baseLo, 0u, kPer, 281u, mx, 0u};
++                m_vk.dispatchEst(pipe, pc, sizeof(pc), kGroups, 5.0);
++                m_vk.copy(m_vk.scratch, 0u, m_vk.readback, kRbFlag + 128u, 8u * 4u);
++                m_vk.submitAndWait();
++                uint32_t w[8];
++                std::memcpy(w, m_vk.readback.map + kRbFlag + 128u, sizeof(w));
++                cases += w[0];
++                mism += w[2];
++                if (w[2] != 0u)
++                    log += "[er281] self-test: hardware float op " + std::to_string(t.op) + " generator " + std::to_string(t.gen) +
++                           (md == 0 ? " (nearest)" : " (toward zero)") + ": " + std::to_string(w[2]) + " mismatches\n";
++            }
++        }
++        m_vk.fill(m_vk.scratch, 0u, 8u * 4u, 0u);
++        m_vk.submitAndWait();
++        log += "[er281] self-test: hardware float against soft float, " + std::to_string(cases) + " cases in both rounding modes, " +
++               std::to_string(mism) + " mismatches\n";
++        return mism == 0u;
++    }
++
+     bool GSGpuBackend::start(std::string &log, std::string &why)
+     {
+         std::string vlog;
+@@ -905,6 +979,22 @@
+         if (const char *bc = std::getenv("PS2X_GS_HW_BLOCKCAP")) // ER-279 (diagnostic): a lower per-pixel work bound
+             m_blockCap = static_cast<uint32_t>(std::max(1, std::min(static_cast<int>(kBlockCap), std::atoi(bc))));
+         log += "[er279] most primitive boxes on one 8 x 8 block of a pass: " + std::to_string(m_blockCap) + "\n";
++        // ER-281: the tile raster's arithmetic (Unofficial switch name): sf (default: ER-279's soft float, the reference)
++        // or hf (hardware float where proven, soft float for the rest, docs/gs_compute_design.md 4.2)
++        if (const char *ar = std::getenv("PS2X_GS_HW_ARITH"); ar && std::strcmp(ar, "hf") == 0)
++        {
++            m_arithHf = m_vk.hfSupported() || VkHost::dryRun();
++            if (!m_arithHf)
++                log += "[er281] PS2X_GS_HW_ARITH=hf: this device lacks the float controls; soft float\n";
++            if (m_arithHf && !VkHost::dryRun() && !hfSelfTest(log))
++            {
++                m_arithHf = false;
++                log += "[er281] PS2X_GS_HW_ARITH=hf: the hardware-float self-test found a difference; soft float\n";
++            }
++        }
++        log += std::string("[er281] tile raster arithmetic: ") +
++               (m_arithHf ? "hf (hardware float where proven, soft float for the rest)" : "sf (soft float)") + "\n";
++        m_vk.fill(m_vk.scratch, static_cast<VkDeviceSize>(kHfDeferWord + 2u) * 4u, 8u, 1u); // ER-281: indirect y = z = 1
+         m_engine = std::make_unique<GSCpuBackend>();
+         m_engine->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
+         m_engine->Er277SetDirtyPages(&m_engineDirty);
+@@ -1336,6 +1426,46 @@
+             return;
+         }
+ 
++        // ER-281: may the hardware-float raster draw it (record word 121: 1 round-to-nearest, 2 toward zero, 0 soft
++        // float)? Its MXCSR must have that RC with FTZ = DAZ = 0, and every float input of its pixel path must be in
++        // gs_hardfloat.glsl's range (binary32 zero or 2^-100..2^101, binary64 zero or 2^-900..2^901).
++        uint32_t hfCls = 0u, hfModeCls = 0u;
++        if (m_arithHf)
++        {
++            const uint32_t rc = (S.mx >> 13) & 3u;
++            if ((S.mx & 0x8040u) == 0u && (rc == 0u || rc == 3u))
++                hfModeCls = rc == 0u ? 1u : 2u;
++            auto in32 = [](uint32_t b) {
++                const uint32_t e = (b >> 23) & 0xFFu;
++                return (b & 0x7FFFFFFFu) == 0u || (e >= 27u && e <= 227u);
++            };
++            auto in64 = [](uint64_t b) {
++                const uint32_t e = static_cast<uint32_t>(b >> 52) & 0x7FFu;
++                return (b & 0x7FFFFFFFFFFFFFFFull) == 0u || (e >= 123u && e <= 1923u);
++            };
++            bool in = hfModeCls != 0u;
++            if (sprite)
++            {
++                if (S.tme != 0u)
++                    for (uint32_t k = 7u; k <= 12u; ++k) // u0f, v0f, spriteW, spriteH, du, dv
++                        in = in && in32(setup[k]);
++            }
++            else
++            {
++                for (uint32_t k = 0u; k <= 7u; ++k) // fx2, fy2, e0x, e0y, e1x, e1y, winding, inv
++                    in = in && in32(setup[k]);
++                if (S.tme != 0u && S.fst == 0u)
++                    for (uint32_t i = 0; i < 3u; ++i)
++                        in = in && in32(V[i].s) && in32(V[i].t) && in32(V[i].q);
++                if (setup[13] != 0u) // ER-270's equal z: v0.z is used as it is (then + 0.5)
++                    in = in && in64(V[0].z);
++                else
++                    for (uint32_t i = 0; i < 3u; ++i)
++                        in = in && in64(V[i].z);
++            }
++            hfCls = in ? hfModeCls : 0u;
++        }
++
+         PassState &Q = m_pass;
+         const uint64_t k0 = static_cast<uint64_t>(S.fbp) | (static_cast<uint64_t>(S.fbw) << 24) | (static_cast<uint64_t>(S.fpsm) << 40);
+         const uint64_t k1 = zUsed ? (static_cast<uint64_t>(S.zbp) | (static_cast<uint64_t>(S.zpsm) << 24)) : ~0ull;
+@@ -1350,6 +1480,8 @@
+             uint32_t why = kBrCount;
+             if (k0 != Q.k0 || k1 != Q.k1)
+                 why = kBrTarget;
++            else if (hfModeCls != 0u && Q.hfMode != 0u && hfModeCls != Q.hfMode)
++                why = kBrArith; // ER-281: one rounding mode per HF pass
+             else if (texReads && anyBit(tp, Q.W))
+                 why = kBrRaw;
+             else if (anyBit(written, Q.R))
+@@ -1392,6 +1524,7 @@
+             Q.leadSet.fill(0ull);
+             Q.hasF = Q.hasZ = Q.lead = false;
+             Q.n = Q.lowerBound = Q.clutLoads = Q.maxBlock = 0u;
++            Q.hfMode = 0u; // ER-281
+             Q.entries = Q.boxPixels = Q.candTotal = 0u;
+             Q.recs.clear();
+             Q.cands.clear();
+@@ -1446,6 +1579,13 @@
+         w[118] = static_cast<uint32_t>(x1);
+         w[119] = static_cast<uint32_t>(y0);
+         w[120] = static_cast<uint32_t>(y1);
++        w[121] = hfCls; // ER-281
++        if (m_arithHf)
++        {
++            if (Q.hfMode == 0u)
++                Q.hfMode = hfModeCls;
++            ++(hfCls != 0u ? m_st.hfPrims : m_st.hfNot);
++        }
+         for (uint32_t ty = ty0; ty <= ty1; ++ty)
+             for (uint32_t tx = tx0; tx <= tx1; ++tx)
+             {
+@@ -1545,6 +1685,8 @@
+         // the raster, in dispatches of tiles whose estimated total work (the throughput term) stays under
+         // kTileDispatchMs; the per-workgroup bound (serial) holds for every tile at once (they run side by side)
+         const double serial = kPixMs * Q.maxBlock;
++        if (m_arithHf)
++            ++(Q.hfMode != 0u ? m_st.hfPasses : m_st.sfPasses); // ER-281
+         m_st.maxBlock = std::max<uint64_t>(m_st.maxBlock, Q.maxBlock);
+         m_st.maxPassPrims = std::max<uint64_t>(m_st.maxPassPrims, n);
+         uint32_t k = 0;
+@@ -1562,9 +1704,24 @@
+             }
+             const double est = serial + kLaneMs * area / kLanes;
+             m_st.worstTileEst = std::max(m_st.worstTileEst, est);
+-            const uint32_t pc[7] = {hdrWord + 4u * k, 0u, kPassLastWord, lead ? kLeadWord : 0xFFFFFFFFu, kPassLeadKeyWord,
+-                                    kStatWord, Q.lowerBound};
+-            m_vk.dispatchEst(kPipeTile, pc, sizeof(pc), 4u * (e - k), est);
++            if (Q.hfMode != 0u)
++            {
++                // ER-281: the raster in hardware float (the pass's rounding mode), then in soft float the pixels it left
++                // (from their deferred primitive on), as many as the HF dispatch put on the list (indirect). The soft-float
++                // estimate is kept for both: neither can take longer than ER-279's soft-float raster of these tiles.
++                m_vk.fill(m_vk.scratch, static_cast<VkDeviceSize>(kHfDeferWord) * 4u, 8u, 0u);
++                const uint32_t pc[10] = {hdrWord + 4u * k, 0u, kPassLastWord, lead ? kLeadWord : 0xFFFFFFFFu, kPassLeadKeyWord,
++                                         kStatWord, Q.lowerBound, kHfDeferWord, kDeferListWord, kHfStatWord};
++                m_vk.dispatchEst(Q.hfMode == 1u ? kPipeTileHfRte : kPipeTileHfRtz, pc, sizeof(pc), 4u * (e - k), est);
++                m_vk.dispatchIndirect(kPipeTileDefer, pc, sizeof(pc), m_vk.scratch, static_cast<VkDeviceSize>(kHfDeferWord + 1u) * 4u,
++                                      est);
++            }
++            else
++            {
++                const uint32_t pc[7] = {hdrWord + 4u * k, 0u, kPassLastWord, lead ? kLeadWord : 0xFFFFFFFFu, kPassLeadKeyWord,
++                                        kStatWord, Q.lowerBound};
++                m_vk.dispatchEst(kPipeTile, pc, sizeof(pc), 4u * (e - k), est);
++            }
+             ++m_st.tileDispatches;
+             m_st.tiles += e - k;
+             k = e;
+diff -ruN a/ps2xRuntime/tools/er281_hf_optest.cpp b/ps2xRuntime/tools/er281_hf_optest.cpp
+--- a/ps2xRuntime/tools/er281_hf_optest.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/tools/er281_hf_optest.cpp	2026-12-02 13:34:37.850910100 -0500
+@@ -0,0 +1,183 @@
++// ER-281 local (Ringsmith): per-operation proof of the Hardware renderer's hardware-float operations
++// (shaders/gs/gs_hardfloat.glsl) against the soft float they replace (gs_softfloat.h, which ER-276 proved equal to the
++// CPU's SSE in every MXCSR mode), on the GPU, in both rounding-mode pipelines (gs_hftest_rte / gs_hftest_rtz). For each
++// operation and operand generator it counts the cases, those HF marks for soft float (out of the proven range), those
++// outside the precondition (operands out of range), and mismatches (an unmarked case whose bits differ); it prints the
++// first mismatches. Exit code 0 only if there is no mismatch.
++//
++// Usage: er281_hf_optest [--quick] [--scale F] [--seed N] [--mode rte|rtz|both] [--ops a,b,...] [--target-ms M]
++//        [--swap-mx] (negative control: the SF side in the other rounding mode, so rounding results must differ)
++// GPU safety (the Windows GPU timeout, docs/recomp_spike.md 37.7): every dispatch is alone in its submission and
++// waited for; the case count per dispatch is calibrated from the measured GPU time (target 40 ms, at most 100 ms).
++#include "er277_vk.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++using er277::VkHost;
++
++namespace
++{
++    const char *kOpNames[13] = {"add32", "sub32", "mul32", "div32", "gt32", "ge32", "toI32", "fromI32", "floor32",
++                                "toF64", "add64", "mul64", "toI64"};
++    const char *kGenNames[6] = {"every pattern", "random", "exponent pairs", "near cancellation / scaled", "div mantissa sweep",
++                                "binary64 random"};
++
++    struct Job
++    {
++        uint32_t op, gen;
++        uint64_t cases;
++    };
++
++    struct Result
++    {
++        uint64_t cases = 0, marked = 0, mism = 0, pre = 0, caught = 0, candWrong = 0;
++        double gpuMs = 0.0;
++    };
++
++    constexpr uint32_t kOutWord = 0u; // scratch words 0.. (counters, records)
++    constexpr uint32_t kLocal = 64u;
++    constexpr uint32_t kPer = 64u;
++}
++
++int main(int argc, char **argv)
++{
++    double scale = 1.0, targetMs = 40.0;
++    uint32_t seed = 1u;
++    bool quick = false, swapMx = false;
++    std::string mode = "both", ops;
++    for (int i = 1; i < argc; ++i)
++    {
++        const std::string a = argv[i];
++        if (a == "--quick")
++            quick = true;
++        else if (a == "--scale" && i + 1 < argc)
++            scale = std::atof(argv[++i]);
++        else if (a == "--seed" && i + 1 < argc)
++            seed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
++        else if (a == "--mode" && i + 1 < argc)
++            mode = argv[++i];
++        else if (a == "--ops" && i + 1 < argc)
++            ops = std::string(",") + argv[++i] + ",";
++        else if (a == "--swap-mx") // negative control: the SF side runs in the other rounding mode
++            swapMx = true;
++        else if (a == "--target-ms" && i + 1 < argc)
++            targetMs = std::min(80.0, std::atof(argv[++i]));
++        else
++        {
++            std::fprintf(stderr, "usage: er281_hf_optest [--quick] [--scale F] [--seed N] [--mode rte|rtz|both] [--ops a,b] [--target-ms M]\n");
++            return 2;
++        }
++    }
++
++    VkHost vk;
++    std::string log, why;
++    if (!vk.init(log, why))
++    {
++        std::fprintf(stderr, "%s[er281] Vulkan host: %s\n", log.c_str(), why.c_str());
++        return 3;
++    }
++    std::fprintf(stderr, "%s", log.c_str());
++    if (!vk.hfSupported())
++    {
++        std::fprintf(stderr, "[er281] no hardware float on this device\n");
++        return 3;
++    }
++
++    const double q = quick ? 1.0 / 256.0 : scale;
++    auto n = [&](double c) { return static_cast<uint64_t>(std::max(1.0, c * q)); };
++    const uint64_t all32 = 1ull << 32;
++    std::vector<Job> jobs;
++    for (uint32_t op = 0; op <= 5u; ++op)
++    {
++        jobs.push_back({op, 1u, n(1073741824.0)});              // random, 2^30
++        jobs.push_back({op, 2u, n(205.0 * 205.0 * 16384.0)});   // every exponent pair x 16,384
++        jobs.push_back({op, 3u, n(268435456.0)});               // near cancellation / power-of-two scaled, 2^28
++    }
++    jobs.push_back({3u, 4u, n(2147483648.0)}); // div: every a mantissa x 256 divisors / exponent pairs, 2^31
++    jobs.push_back({6u, 0u, quick ? n(static_cast<double>(all32)) : all32}); // every bit pattern
++    jobs.push_back({7u, 0u, quick ? n(static_cast<double>(all32)) : all32});
++    jobs.push_back({8u, 0u, quick ? n(static_cast<double>(all32)) : all32});
++    jobs.push_back({9u, 0u, quick ? n(static_cast<double>(all32)) : all32});
++    jobs.push_back({10u, 5u, n(536870912.0)}); // binary64, 2^29
++    jobs.push_back({11u, 5u, n(536870912.0)});
++    jobs.push_back({12u, 5u, n(268435456.0)});
++    jobs.push_back({12u, 1u, n(268435456.0)}); // toI64 also on binary32-shaped low words (any input)
++
++    const std::vector<int> modes = mode == "rte" ? std::vector<int>{0} : mode == "rtz" ? std::vector<int>{1} : std::vector<int>{0, 1};
++    uint64_t totalMism = 0, totalCases = 0;
++    const auto t0 = std::chrono::steady_clock::now();
++    for (int md : modes)
++    {
++        const er277::Pipe pipe = md == 0 ? er277::kPipeHfTestRte : er277::kPipeHfTestRtz;
++        // RC nearest / toward zero, exceptions masked, FTZ = DAZ = 0 (--swap-mx: the other one, a negative control)
++        const uint32_t mx = (md == 0) != swapMx ? 0x1F80u : 0x7F80u;
++        for (const Job &j : jobs)
++        {
++            if (!ops.empty() && ops.find(std::string(",") + kOpNames[j.op] + ",") == std::string::npos)
++                continue;
++            Result R;
++            uint64_t done = 0;
++            uint64_t chunk = 1ull << 18; // calibrated after the first dispatch
++            std::vector<uint32_t> recs;
++            while (done < j.cases)
++            {
++                const uint64_t cnt = std::min<uint64_t>(chunk, j.cases - done);
++                const uint64_t inv = (cnt + kPer - 1u) / kPer;
++                const uint32_t groups = static_cast<uint32_t>((inv + kLocal - 1u) / kLocal);
++                const uint64_t covered = static_cast<uint64_t>(groups) * kLocal * kPer; // the last group may pass j.cases
++                vk.fill(vk.scratch, kOutWord * 4u, (8u + 160u) * 4u, 0u);
++                const uint32_t pc[8] = {j.op, j.gen, static_cast<uint32_t>(done), static_cast<uint32_t>(done >> 32), kPer,
++                                        seed, mx, kOutWord};
++                const double g0 = vk.gpuMs();
++                vk.dispatchEst(pipe, pc, sizeof(pc), groups, targetMs);
++                vk.copy(vk.scratch, kOutWord * 4u, vk.readback, 0u, (8u + 160u) * 4u);
++                vk.submitAndWait();
++                const double ms = vk.gpuMs() - g0;
++                uint32_t w[8 + 160];
++                std::memcpy(w, vk.readback.map, sizeof(w));
++                R.cases += w[0];
++                R.marked += w[1];
++                R.mism += w[2];
++                R.pre += w[3];
++                R.caught += w[5];
++                R.candWrong += w[6];
++                R.gpuMs += ms;
++                for (uint32_t r = 0; r < std::min<uint32_t>(w[4], 16u) && recs.size() < 160u; ++r)
++                    recs.insert(recs.end(), w + 8 + r * 10, w + 8 + r * 10 + 10);
++                done += covered;
++                if (ms > 100.0)
++                    std::fprintf(stderr, "[er281] warning: one dispatch took %.1f ms\n", ms);
++                // next chunk: aim at targetMs per dispatch, grow at most 4x per step
++                const double perCase = ms / static_cast<double>(covered);
++                if (perCase > 0.0)
++                    chunk = static_cast<uint64_t>(std::min(4.0 * static_cast<double>(chunk), targetMs / perCase));
++                chunk = std::max<uint64_t>(chunk, kLocal * kPer);
++                chunk = std::min<uint64_t>(chunk, 1ull << 30);
++            }
++            totalMism += R.mism;
++            totalCases += R.cases;
++            std::printf("%s|%s|%s|cases %llu|marked %llu|outside precondition %llu|mismatches %llu|GPU %.1f ms|marked and "
++                        "different %llu|division candidate wrong %llu\n",
++                        md == 0 ? "rte" : "rtz", kOpNames[j.op], kGenNames[j.gen], static_cast<unsigned long long>(R.cases),
++                        static_cast<unsigned long long>(R.marked), static_cast<unsigned long long>(R.pre),
++                        static_cast<unsigned long long>(R.mism), R.gpuMs, static_cast<unsigned long long>(R.caught),
++                        static_cast<unsigned long long>(R.candWrong));
++            for (size_t r = 0; r + 10 <= recs.size(); r += 10)
++                std::printf("  MISMATCH op %s a %08x%08x b %08x%08x hf %08x%08x sf %08x%08x mx %04x\n", kOpNames[recs[r]],
++                            recs[r + 2], recs[r + 1], recs[r + 4], recs[r + 3], recs[r + 6], recs[r + 5], recs[r + 8],
++                            recs[r + 7], recs[r + 9]);
++            std::fflush(stdout);
++        }
++    }
++    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++    std::printf("TOTAL cases %llu mismatches %llu (%.1f s)\n", static_cast<unsigned long long>(totalCases),
++                static_cast<unsigned long long>(totalMism), secs);
++    vk.shutdown();
++    return totalMism == 0u ? 0 : 1;
++}
