@@ -4716,7 +4716,7 @@ run will show it.
 
 ## 43. ER-305: the Hardware renderer's per-pass costs and gameplay's extra passes (ER-279 follow-up 3) (Thu 3 Dec 2026)
 
-Written by ER-305 (Opus 5.5, high), Thu 3 Dec 2026, 04:12-08:4x Eastern (reading and design 04:12-06:18 while ER-304
+Written by ER-305 (Opus 5.5, high), Thu 3 Dec 2026, 04:12-08:26 Eastern (reading and design 04:12-06:18 while ER-304
 held the build slot; build and GPU work from 06:18; no live run). Question (handoff ER-305, spikes 39.8 and 40.8): with
 the hardware-float raster and parallel CLUT loads, what does each pass of the tile raster cost on the GPU (barriers,
 blob copy, record kernels, raster), and can the per-pass fixed costs and the number of passes on gameplay come down,
@@ -4875,7 +4875,7 @@ Without `--stack`, every seed's stream is unchanged. A CPU-only dry run sized it
 | Campaign | Runs | Steps | Primitives | CLUT loads (entry reads from the record's copy, stale) | TEXFLUSH | Transfers / clears / writes | Differences |
 |---|---|---|---|---|---|---|---|
 | ER-313's shape (seeds 701-714: hf and sf, `--clut`, `--runs 40 / 200`, `--akernel`, `--big --spread`, one with `PS2X_GS_HW_RECSET=old`), 06:40-07:51 | 13 | 420,000 | 244,104 | 116,723 (828,016, 181,594) | 8,495 | 62,922 | **0** |
-| `--stack` (seeds 720 timed, 721-725: hf, one sf, one with `--clut`, one with `--runs 40`), 08:1x-08:20 | 6 | 106,000 | 104,367 | 837 | 105 | 740 | **0** |
+| `--stack` (seeds 720 timed, 721-725: hf, one sf, one with `--clut`, one with `--runs 40`), 08:16-08:20 | 6 | 106,000 | 104,367 | 837 | 105 | 740 | **0** |
 | **total** | 19 | **526,000** | **348,471** | | | | **0** |
 
 In the `--stack` runs, blocks reached 140-201 boxes in HF passes (the SF run broke at 128, as it should). 9,446,422
