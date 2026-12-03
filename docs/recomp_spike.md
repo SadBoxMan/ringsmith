@@ -4162,3 +4162,227 @@ one-thread path, ER-304). Hardware replay time (host and GPU) is still above Sof
 - The register count of the HF tile shader (128) limits occupancy; not tuned (the raster is no longer the bound).
 - Unofficial labels: SF, HF, range rule, deferred list, rounding-mode break, `PS2X_GS_HW_ARITH`,
   `PS2X_GS_HW_PIPESTATS`, `PS2X_GS_HW_PIPESTATS_ONLY`, `er281_hf_optest`, `hfSelfTest`.
+
+## 40. ER-313: CLUT loads in parallel in the Hardware renderer, equal to Software (ER-281 follow-up 1) (Wed 2 Dec 2026)
+
+Written by ER-313 (Opus 5.5, high), Wed 2 Dec 2026, from 14:43 to about 20:00 Eastern. Question (ER-281's finding,
+39.8): with the hardware-float raster, the Hardware renderer's GPU time is bounded by CLUT loads. Patch 27's
+`gs_clut.comp` does each load on one GPU thread (a 512-entry slot copy and an 8 KiB page copy on a cache miss, about
+0.17 ms per load, 64-179 loads per gameplay capture). Can one load be one workgroup, with the same bits as the
+reference? **Short answer: yes.**
+- One load now takes 0.007 ms instead of 0.17 ms (GPU timestamps).
+- The ER-142 corridor's GPU time drops from 43 to 14 ms (54 ms in ER-281's run). The card expected about 25 ms
+  (Unconfirmed); this is better.
+- With the GPU otherwise idle, every gameplay and cutscene capture's GPU time is now below Software's replay time,
+  at 0.10x to 0.68x. Only the three menu captures are still above (ER-304).
+- Proofs: the replay matrix (812 replays) has 377 of 377 Hardware / Software pairs equal. The fuzzer ran 350,000
+  steps with 0 differences, including 161,348 stale CLUT entry reads. The start-up self-test has new stale-lead steps,
+  and all eight planted errors were caught.
+
+The thirty-first local patch `er313_gs_clut_parallel.patch` is an EX option inside the Hardware renderer, which stays
+off by default. Inside it the parallel load is the default and `PS2X_GS_HW_CLUT=serial` keeps patch 27's load.
+Software is unchanged and stays the default. Change: `tools/recomp/ER-313_gs_clut_parallel.md`.
+
+### 40.1 The rule, and how one workgroup follows it
+
+A CLUT load reads its entries in entry order through the texture page cache (design 3.6 and 4.5), and writes no local
+memory. With P0 the cached page and k the first entry whose read is on another page:
+- entries before k return the cache's copy;
+- entry k misses;
+- every later read returns local memory as it is now, a return to P0 included;
+- afterwards the cache holds the last entry's page with a copy of memory, or keeps P0 if no read missed.
+
+`gs_clut_par.comp` (256 invocations, one entry each; a load has at most 256 entries) follows this in five steps:
+1. Each invocation computes its entry's read address with the kernel's `gsk_bits` / `gsk_maskAddr`.
+2. k is found with an `atomicMin` in shared memory. Entries below k read the record's copy and the others read local
+   memory.
+3. The new CLUT version is built in shared memory from the old slot. No two entries of one load store the same
+   index, so the order of the stores does not matter.
+4. After a barrier with a buffer memory barrier, the version goes to the new slot.
+5. If any read missed, the workgroup copies the last entry's page into the record.
+
+Patch 27's `gs_clut.comp` is unchanged. All 17 earlier shaders' SPIR-V is byte-identical, and the `out\neg` tree's
+build of the new shader is byte-identical to the main tree's.
+
+### 40.2 GPU safety
+
+- **Dry run first.** A CPU-only dry run (`PS2X_GS_HW_DRYRUN`) of all 29 captures came before the first GPU run.
+  Every CLUT load is one dispatch of one workgroup (2,572 over the captures). Every other dispatch line and the
+  submission estimates are identical to ER-281's dry run, because the 5 ms estimate per CLUT dispatch is kept (an
+  upper bound: 0.007 ms measured).
+- **Bounded by the old path.** No invocation does more than one entry plus 8 page words, so a dispatch cannot take
+  longer than patch 27's one-thread one.
+- **One job, watchdog armed.** Every GPU run was one job at a time, with ER-281's watchdog armed
+  (`work_er313\scripts\watchdog.ps1`). There was no `nvlddmkm` event during the card.
+
+### 40.3 Counters and the named test
+
+New GPU counters (`[er313] CLUT loads (parallel)` line) count the loads, the entry reads served from the record's
+copy, how many of those differ from local memory (stale), and the loads with no miss.
+- **Title capture (`er276\gs_20261128_203143_0`).** 4 loads, 512 reads from the copy, **0 stale**. That is ER-276's
+  count-mode prediction, which ER-279 could not compare (38.5). End VRAM is still equal to the live run (479747a7...),
+  and the presented frames are e36944ec... as before.
+- **All captures (HF, default settings).** 2,572 loads, 370,688 entry reads from the record's copy, **0 stale in every
+  capture**, 1,448 loads with no miss. As with texel reads (design 4.5), the game never pays for the stale lead; it
+  is a correctness mechanism.
+
+### 40.4 Start-up self-test
+
+Part (c) (non-draw commands against Software) gains five steps, now 61:
+- a T4 load that sets the record to page 100;
+- an upload onto it (the record goes stale);
+- a T8 CSM2 load whose 256-entry row crosses pages 100-103: 64 entries come from the stale copy, the rest from memory;
+- an upload onto page 103;
+- a load that starts on page 102 and comes back to the stale page 103, which must read memory.
+
+The self-test runs whichever CLUT path is chosen and passes on both.
+
+### 40.5 Fuzzer
+
+`er276_gs_fuzz --hw --xfer`, with the new `--clut` on 8 of the 11 runs. `--clut` makes about 40 % of the steps CLUT
+loads, most on eight CLUT pages, half of those CSM2 rows over several pages. Uploads go onto those pages, and loads
+often repeat the last one's place as T4 or T8, half of those after a T4 load there and an upload onto it, in the same
+step. Without the switch every seed's stream is unchanged.
+
+All runs were Hardware against Software, except 503 (against the CPU kernel, `--akernel`). One GPU job, watchdog
+armed, Wed 15:27 - 16:44:
+
+| Seed | Arith | Switches (exact / flip / ER-143) | Mode | Steps (compared every) | Primitives | CLUT loads (dispatched) | Entry reads from the record's copy (stale) | Loads with no miss | Transfers / clears / writes | Differences |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 501 | hf | 1 / 1 / 1 | `--clut --runs 40 --mx game` | 50,000 (25) | 23,006 | 20,031 (13,567) | 155,656 (33,101) | 2,564 | 8,335 | 0 |
+| 502 | hf | 0 / 0 / 0 | `--clut --mx game` | 20,000 (1) | 9,123 | 8,002 (5,326) | 56,104 (13,803) | 929 | 3,353 | 0 |
+| 503 | hf | 1 / 1 / 1 | `--clut --akernel --runs 40` | 30,000 (25) | 13,848 | 11,897 (7,886) | 86,984 (18,955) | 1,413 | 4,987 | 0 |
+| 504 | hf | 0 / 1 / 0 | `--clut` | 50,000 (25) | 23,023 | 20,031 (13,236) | 148,224 (32,553) | 2,352 | 8,162 | 0 |
+| 506 | hf | 1 / 1 / 1 | `--runs 40 --mx game` | 50,000 (25) | 39,088 | 3,982 (1,742) | 2,640 (0) | 25 | 5,946 | 0 |
+| 507 | hf | 0 / 0 / 0 | `(plain)` | 30,000 (25) | 23,472 | 2,344 (1,042) | 1,904 (0) | 18 | 3,560 | 0 |
+| 511 | sf | 1 / 1 / 1 | `--clut --runs 40 --mx game` | 30,000 (25) | 13,811 | 11,974 (7,972) | 96,304 (20,761) | 1,553 | 5,023 | 0 |
+| 512 | sf | 0 / 0 / 0 | `--clut` | 20,000 (1) | 9,196 | 7,984 (5,318) | 63,000 (13,565) | 974 | 3,360 | 0 |
+| 513 | sf | 1 / 1 / 1 | `--runs 40` | 30,000 (25) | 23,432 | 2,397 (1,044) | 1,152 (0) | 13 | 3,562 | 0 |
+| 505 | hf | 1 / 0 / 1 | `--clut --big --spread` | 20,000 (10) | 9,138 | 8,041 (5,447) | 65,008 (14,382) | 1,067 | 3,423 | 0 |
+| 514 | sf | 1 / 0 / 1 | `--clut --big` | 20,000 (10) | 9,208 | 7,960 (5,329) | 62,824 (14,228) | 1,027 | 3,320 | 0 |
+| **total** | | | | **350,000** | **196,345** | **104,643 (67,909)** | **739,800 (161,348)** | **11,935** | **53,031** | **0** |
+
+The CLUT-heavy runs give about 11 entry reads from the record's copy per dispatched load, a fifth of them stale.
+That covers stale leads that leave the page and misses that come back to it. The three runs without `--clut` exercise
+the rest of the renderer with the parallel loads.
+
+### 40.6 Negative controls
+
+Eight plants, built only into `out\neg`. Each planted shader was compiled into that tree's shader header, so the
+source tree was never edited; the clean variant's header is byte-identical to the main tree's. Each plant ran the
+CLUT-heavy fuzz (seed 600, `--clut --runs 40 --mx game`, 3,000 steps, compared every 5). Each also has a gated variant
+that goes wrong only from CLUT slot 64 on, so it gets past the start-up self-test and shows whether the fuzzer alone
+catches it.
+
+| Plant | Plain: start-up self-test | Gated (from slot 64): fuzzer |
+|---|---|---|
+| none (the real shader) | 61 steps equal | PASS, 0 differences |
+| N1 the lead ignored: entries before k read local memory | caught (step 45, CLUT load: state blob); the Hardware renderer refuses to start | caught at step 269 (state blob: CLUT) |
+| N2 off by one: entry k read from the copy too | caught (step 39) | caught at step 269 |
+| N3 page rule: every read of the record's page from the copy, also after a miss | caught (step 52) | caught at step 1,284 |
+| N4 the record set from the first entry's page instead of the last | caught (step 50) | caught at step 314 (record page base 0xD0000 against 0xD6000) |
+
+Every difference shows first in the state blob (CLUT or record), with 0 bytes of local memory different. A CLUT error
+reaches pixels only when a later primitive samples it.
+
+### 40.7 Replay matrix
+
+`er142_gs_replay` over all 29 readable captures, in one GPU job, Wed 2 Dec 16:45 - 17:07, with no driver event
+(`scripts/matrix.sh`). Software and Hardware with the HF raster and parallel CLUT loads (`hwhf`) ran in every setting:
+`PS2X_GS_THREAD` 0 / 1 / check x `PS2X_SPRITE_FLIP` 1 / 0 x `PS2X_GS_EXACT_CONSTANT` 1 / 0, plus
+`PS2X_GS_RASTER=0`. Two more replays per capture ran with default settings: the SF raster with parallel loads
+(`hwsf`) and HF with patch 27's serial loads (`hwser`). 812 replays in all.
+
+| Result | Count |
+|---|---|
+| Hardware (HF, parallel CLUT) / Software pairs with the same end-VRAM SHA-256 and presented-frames digest | **377 of 377** |
+| Hardware (SF, parallel CLUT) / Software pairs | **29 of 29** |
+| Hardware (HF, serial CLUT, patch 27's path kept) / Software pairs | **29 of 29** |
+| Hardware (HF, parallel) against ER-281's matrix (HF, serial), same settings | **377 of 377** equal |
+| Software against ER-281's matrix | **377 of 377** equal (Software unchanged) |
+| Check-mode replays with a mismatch | 0 of 232 |
+| Settings where thread modes 0 / 1 / check disagree | 0 |
+| Hardware replays that fell back to Software | 0 |
+| Latch mismatches against the live run | the same on both renderers, as in spikes 35-39: ER-274's latch in `gs_20261128_145024_2` (every setting), `gs_20261129_173512_0` with patch 24 off |
+
+### 40.8 Speed
+
+`scripts/timing.sh`, default settings (GS thread on), one replay at a time, Wed 2 Dec 19:19 - 19:21. Noita was closed
+and Wallpaper Engine paused at LuciDin's word; the GPU was at 0 % before the start. Replay time excludes start-up;
+GPU busy is from timestamps. The serial column is patch 27's load in the same session, so the two columns compare
+directly. ER-281's column comes from another session and varies (the movies run 100-150 ms of GPU without any CLUT
+load).
+
+| Capture | Software ms | HF, serial CLUT: ms (GPU busy) | HF, parallel CLUT: ms (GPU busy) | GPU busy saved | parallel GPU / Software | ER-281 HF GPU busy | hashes |
+|---|---|---|---|---|---|---|---|
+| ER-141 corridor | 37 | 62 (32.2) | 37 (7.5) | 24.6 | 0.20x | 34 | equal |
+| ER-141 beach | 39 | 51 (24.2) | 43 (14.8) | 9.5 | 0.37x | 26 | equal |
+| Agetec movie | 351 | 308 (103.3) | 303 (103.3) | -0.1 | 0.29x | 147 | equal |
+| FMV | 412 | 366 (103.8) | 369 (103.4) | 0.4 | 0.25x | 119 | equal |
+| FromSoftware logo | 408 | 248 (34.3) | 247 (34.3) | -0.0 | 0.08x | 44 | equal |
+| ER-270 beach 1 | 48 | 53 (19.2) | 44 (10.3) | 8.9 | 0.21x | 22 | equal |
+| ER-270 beach 2 | 47 | 57 (23.3) | 48 (13.7) | 9.6 | 0.29x | 24 | equal |
+| ER-270 beach (far cliff) | 42 | 33 (11.3) | 27 (5.4) | 5.8 | 0.13x | 12 | equal |
+| ER-270 beach 4 | 36 | 27 (12.4) | 23 (5.9) | 6.5 | 0.16x | 13 | equal |
+| ER-270 beach 5 | 38 | 38 (19.6) | 33 (11.1) | 8.6 | 0.29x | 23 | equal |
+| ER-270 beach 6 | 22 | 40 (23.3) | 31 (15.3) | 8.0 | 0.68x | 26 | equal |
+| title | 10 | 7 (2.5) | 6 (1.9) | 0.6 | 0.20x | 3 | equal |
+| story text | 9 | 5 (0.9) | 5 (0.9) | 0.0 | 0.11x | 1 | equal |
+| story picture to cutscene | 46 | 59 (33.8) | 48 (17.9) | 15.9 | 0.39x | 38 | equal |
+| cutscene (ship) | 42 | 57 (36.1) | 46 (19.8) | 16.3 | 0.48x | 45 | equal |
+| story picture (boat) | 9 | 10 (5.5) | 10 (5.5) | 0.0 | 0.62x | 6 | equal |
+| cutscene (Cain in the boat) | 67 | 62 (36.0) | 48 (21.1) | 14.9 | 0.32x | 41 | equal |
+| cutscene start | 53 | 67 (34.5) | 54 (17.9) | 16.6 | 0.34x | 40 | equal |
+| cutscene (ship) 2 | 45 | 62 (36.0) | 49 (20.3) | 15.6 | 0.46x | 40 | equal |
+| cutscene (boat) | 63 | 56 (34.3) | 44 (21.8) | 12.5 | 0.34x | 42 | equal |
+| memory-card load | 11 | 3673 (3667.8) | 3660 (3655.1) | 12.7 | 327.11x | 4135 | equal |
+| save room | 16 | 18 (9.7) | 11 (2.3) | 7.4 | 0.14x | 12 | equal |
+| beach (ER-276) | 33 | 31 (18.2) | 28 (9.5) | 8.7 | 0.29x | 23 | equal |
+| pause Options | 15 | 4781 (4776.6) | 4729 (4724.4) | 52.2 | 324.56x | 5281 | equal |
+| ER-142 menu 0 | 32 | 34 (10.7) | 27 (3.1) | 7.6 | 0.10x | 11 | equal |
+| ER-142 menu 1 | 37 | 37 (11.6) | 32 (4.0) | 7.6 | 0.11x | 17 | equal |
+| ER-142 menu 2 | 22 | 4975 (4961.6) | 4913 (4899.2) | 62.4 | 223.89x | 5705 | equal |
+| ER-142 menu 3 | 32 | 33 (11.5) | 25 (3.8) | 7.7 | 0.12x | 14 | equal |
+| ER-142 corridor | 50 | 85 (43.1) | 57 (14.1) | 29.0 | 0.28x | 54 | equal |
+
+Per-dispatch GPU time (`PS2X_GS_HW_TIMING`, ER-141 corridor and ER-142 corridor; each count includes the start-up
+self-test's 10 loads):
+
+| Capture | Serial: dispatches, total, mean | Parallel: dispatches, total, mean |
+|---|---|---|
+| ER-141 corridor | 167, 28.4 ms, 0.170 ms (worst 0.7) | 167, 1.1 ms, 0.007 ms (worst under 0.05) |
+| ER-142 corridor | 189, 31.3 ms, 0.166 ms (worst 0.6) | 189, 1.2 ms, 0.007 ms (worst under 0.05) |
+
+**What it means.**
+- **GPU time.** CLUT loads are no longer a bound. Gameplay and cutscene GPU time is now 2-22 ms (serial in the same
+  session: 6-43 ms). It is below Software's replay time on every gameplay and cutscene capture (0.10x to 0.68x;
+  ER-281 had 20 of 23, with three at 1.03-1.07x).
+- **What bounds it next.** The per-pass fixed costs (ER-305) and the raster. The movies and the logo are unchanged:
+  they have no CLUT loads.
+- **The three menu captures.** Memory-card load, pause Options and ER-142 menu 2 stay at 3.7-4.9 s (ER-304: one
+  full-screen primitive on the one-thread path).
+- **Replay time, host and GPU.** It is now below or equal to Software on 12 of the 21 gameplay and cutscene captures
+  outside those menus, and up to 1.4x above on the rest (ER-270 beach 6: 31 against 22 ms). The host side is
+  ER-280's.
+
+### 40.9 Files
+
+- Recomp: `patches/er313_gs_clut_parallel.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 31,
+  `tools/recomp/ER-313_gs_clut_parallel.md`, this section.
+- Patch 31's files (in `game_build\ps2xRuntime`): new `shaders/gs/gs_clut_par.comp`; changed `CMakeLists.txt`,
+  `src/lib/gs/gpu/gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`, `tools/er276_gs_fuzz.cpp`.
+- Outside git: `C:\rs\recomp\work_er313\`:
+  - `a\`, the files before the change (`a_sha1.txt`), and `pre\`, the tools before it;
+  - `scripts\`, `logs\`, `fuzz_logs\`, `neg\` (the plants) and `neg_results.txt`;
+  - results: `dry_all.txt`, `fuzz_campaign.txt`, `fuzz_table.txt`, `matrix.txt`, `matrix_agg.txt`, `timing.txt`,
+    `speed_table.txt`;
+  - `spv_pre\`, `pipecache.bin`, `NOTES.md`.
+
+### 40.10 Not verified / Unconfirmed / Unofficial
+
+- The live game in Hardware mode (ER-280); other GPUs and drivers (the start-up self-test is the guard).
+- No capture has a stale CLUT entry read (0 of 370,688 reads from the record's copy). The stale-lead path is proven
+  only by the self-test, the fuzzer's synthetic loads and the plants.
+- Speed figures come from one machine (RTX 3050, driver 610.47) with the GPU otherwise idle; replay times vary by
+  session (the serial and parallel columns are from the same session).
+- Unofficial labels: `PS2X_GS_HW_CLUT`, `gs_clut_par`, `--clut`, `kClutStatWord`.

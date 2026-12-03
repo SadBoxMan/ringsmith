@@ -1,0 +1,443 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-02 16:45:29.281893600 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-02 16:45:29.310180900 -0500
+@@ -655,7 +655,7 @@
+         "${ER277_SHADER_SRC}/gs_tile_hf.glsl"   # ER-281
+         "${ER277_SHADER_SRC}/gs_hftest.glsl")   # ER-281
+     set(ER277_SHADER_HEADERS "")
+-    foreach(ER277_NAME gs_sftest gs_upload gs_copy gs_readback gs_clear gs_clut gs_draw gs_draw_par gs_draw_aux gs_tile gs_lead gs_pass_aux gs_tile_hf_rte gs_tile_hf_rtz gs_tile_defer gs_hftest_rte gs_hftest_rtz) # ER-278: gs_draw_par, gs_draw_aux; ER-279: gs_tile, gs_lead, gs_pass_aux; ER-281: the last five
++    foreach(ER277_NAME gs_sftest gs_upload gs_copy gs_readback gs_clear gs_clut gs_draw gs_draw_par gs_draw_aux gs_tile gs_lead gs_pass_aux gs_tile_hf_rte gs_tile_hf_rtz gs_tile_defer gs_hftest_rte gs_hftest_rtz gs_clut_par) # ER-278: gs_draw_par, gs_draw_aux; ER-279: gs_tile, gs_lead, gs_pass_aux; ER-281: gs_tile_hf_rte .. gs_hftest_rtz; ER-313: gs_clut_par
+         set(ER277_OUT "${ER277_SHADER_OUT}/er277_spv_${ER277_NAME}.h")
+         add_custom_command(OUTPUT "${ER277_OUT}"
+             COMMAND glslang-standalone -V --target-env vulkan1.3
+diff -ruN a/ps2xRuntime/shaders/gs/gs_clut_par.comp b/ps2xRuntime/shaders/gs/gs_clut_par.comp
+--- a/ps2xRuntime/shaders/gs/gs_clut_par.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_clut_par.comp	2026-12-02 16:45:30.026358200 -0500
+@@ -0,0 +1,144 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// ER-313 local (Ringsmith): one CLUT load (GSCpuBackend::LoadClutUnlocked; design 3.6) as ONE workgroup of 256
++// invocations, the same result as ER-277's one-invocation gs_clut.comp (kept: PS2X_GS_HW_CLUT=serial).
++//
++// The reference reads the entries in entry order through the texture page cache (design 4.5): with P0 the cached page
++// and k the first entry whose read is on another page, entries before k return the cache's copy C0, the read of k
++// misses and copies its page, and every later read returns local memory as it is now (a CLUT load writes no local
++// memory, so a later miss, a return to P0 included, copies the same bytes). After the load the cache holds the page
++// of the last entry's read with a copy of local memory, unless no read missed (then P0 / C0 stay). So:
++//   1. each invocation takes one entry, computes its read address (gsk_clutLoad's mapping, below) and k is the
++//      smallest entry whose page is not the record's page (an atomicMin in shared memory; "no page" never matches);
++//   2. the new CLUT version starts as a copy of slot src in shared memory; entries below k read the record's copy,
++//      the others local memory, and store into it (no two entries of one load store the same index);
++//   3. the version goes to slot dst; if any read missed, the workgroup copies the last entry's page into the record.
++// The host made the CLD decision (gsk_clutDecide) and keeps CBP0 / CBP1. Counters (diagnostic, the host prints them):
++// scratch[statWord + 0] loads, + 1 entry reads served from the record's copy, + 2 of those whose word differs from
++// local memory (stale), + 3 loads with no miss (the record kept).
++#include "gs_common.glsl"
++
++layout(local_size_x = 256) in;
++layout(push_constant) uniform Pc
++{
++    uint tpsm, cpsm, csm, csa, cbp, cbw, cou, cov, srcSlot, dstSlot, statWord;
++} pc;
++
++shared uint s_clut[512];
++shared uint s_first;      // k: the first entry whose read leaves the record's page (0xFFFFFFFF: none)
++shared uint s_lastBase;   // the page base of the last entry's read
++shared uint s_leadReads;
++shared uint s_staleReads;
++
++void main()
++{
++    uint t = gl_LocalInvocationID.x;
++    if (t == 0u)
++    {
++        s_first = 0xFFFFFFFFu;
++        s_leadReads = 0u;
++        s_staleReads = 0u;
++    }
++    s_clut[t] = clutSlots[pc.srcSlot * 512u + t];
++    s_clut[t + 256u] = clutSlots[pc.srcSlot * 512u + t + 256u];
++
++    // gsk_clutLoad (gs_exact_kernel.h), its entry e = first + t
++    bool fourBit = gsk_is4bit(pc.tpsm);
++    bool sixteen = pc.cpsm == GSK_PSM_CT16 || pc.cpsm == GSK_PSM_CT16S;
++    bool thirtyTwo = pc.cpsm == GSK_PSM_CT32 || pc.cpsm == GSK_PSM_CT24;
++    bool loads = sixteen || thirtyTwo; // else LoadClutUnlocked returns before reading anything
++    uint count = fourBit ? 16u : 256u;
++    uint csaMask = sixteen ? 0x1Fu : 0x0Fu;
++    uint dbase = (pc.csa & csaMask) << 4;
++    bool suffix = pc.csm == 0u && thirtyTwo && !fourBit;
++    uint first = suffix ? dbase : 0u;
++    uint e = first + t;
++    bool mine = loads && e < count;
++    uint p0 = cacheRec[0]; // the record's page base (0xFFFFFFFF: none)
++    uint addr = 0u;
++    uint shift = 0u;
++    if (mine)
++    {
++        uint sx;
++        uint sy;
++        uint sw = 1u;
++        if (pc.csm == 0u)
++        {
++            uint si = (e & ~0x18u) | ((e & 0x08u) << 1) | ((e & 0x10u) >> 1);
++            sx = si & 0x0Fu;
++            sy = si >> 4;
++        }
++        else
++        {
++            sw = (pc.cbw != 0u) ? pc.cbw : 1u;
++            sx = (pc.cou << 4) + e;
++            sy = pc.cov;
++        }
++        // gsk_texRead(cpsm, cbp, sw, sx, sy): cpsm is CT32 / CT24 / CT16 / CT16S here (valid)
++        uint bits = gsk_bits(pc.cpsm, pc.cbp, sw, sx, sy);
++        addr = gsk_maskAddr(pc.cpsm, bits);
++        shift = bits % 8u;
++        if ((addr & ~8191u) != p0)
++            atomicMin(s_first, e);
++        if (e == count - 1u)
++            s_lastBase = addr & ~8191u;
++    }
++    barrier(); // s_first, s_lastBase and the slot copy are complete
++
++    if (mine)
++    {
++        // gsk_texLoad: before the first miss the record's copy, after it local memory (no invocation writes either)
++        uint n = gsk_packedBytes(pc.cpsm);
++        uint sh = (addr & 3u) * 8u;
++        uint w = vram[addr >> 2];
++        if (e < s_first)
++        {
++            uint c = cacheRec[1u + ((addr & 8191u) >> 2)];
++            uint m = (n >= 4u) ? 0xFFFFFFFFu : (((n == 2u) ? 0xFFFFu : 0xFFu) << sh);
++            atomicAdd(s_leadReads, 1u);
++            if (((c ^ w) & m) != 0u)
++                atomicAdd(s_staleReads, 1u);
++            w = c;
++        }
++        uint v = w;
++        if (n == 2u)
++            v = (w >> sh) & 0xFFFFu;
++        else if (n < 2u)
++            v = (w >> sh) & 0xFFu;
++        uint raw = gsk_extract(pc.cpsm, v, shift);
++        uint d = (suffix ? e : (dbase + e)) & (sixteen ? 0x1FFu : 0x0FFu);
++        // gsk_clutStore (index & 511, value & 0xFFFF)
++        if (sixteen)
++            s_clut[d & 511u] = raw & 0xFFFFu;
++        else
++        {
++            s_clut[d & 511u] = raw & 0xFFFFu;
++            s_clut[(d + 256u) & 511u] = (raw >> 16) & 0xFFFFu;
++        }
++    }
++    memoryBarrierBuffer(); // every read of the record is done before any invocation rewrites it
++    barrier();
++
++    clutSlots[pc.dstSlot * 512u + t] = s_clut[t];
++    clutSlots[pc.dstSlot * 512u + t + 256u] = s_clut[t + 256u];
++    bool missed = loads && s_first != 0xFFFFFFFFu;
++    if (missed)
++    {
++        // the record becomes the last read's page, a copy of local memory as it is now
++        uint w0 = s_lastBase >> 2;
++        for (uint i = t; i < 2048u; i += 256u)
++            cacheRec[1u + i] = vram[w0 + i];
++        if (t == 0u)
++            cacheRec[0] = s_lastBase;
++    }
++    if (t == 0u && pc.statWord != 0xFFFFFFFFu && loads)
++    {
++        atomicAdd(scratch[pc.statWord], 1u);
++        if (s_leadReads != 0u)
++            atomicAdd(scratch[pc.statWord + 1u], s_leadReads);
++        if (s_staleReads != 0u)
++            atomicAdd(scratch[pc.statWord + 2u], s_staleReads);
++        if (!missed)
++            atomicAdd(scratch[pc.statWord + 3u], 1u);
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-02 16:45:29.749000100 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-02 16:45:29.778246100 -0500
+@@ -19,6 +19,7 @@
+ #include "er277_spv_gs_tile_defer.h"  // ER-281
+ #include "er277_spv_gs_hftest_rte.h"  // ER-281
+ #include "er277_spv_gs_hftest_rtz.h"  // ER-281
++#include "er277_spv_gs_clut_par.h"    // ER-313
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -73,6 +74,7 @@
+             {"gs_tile_defer", er277_spv_gs_tile_defer, sizeof(er277_spv_gs_tile_defer), false},   // ER-281
+             {"gs_hftest_rte", er277_spv_gs_hftest_rte, sizeof(er277_spv_gs_hftest_rte), true},    // ER-281
+             {"gs_hftest_rtz", er277_spv_gs_hftest_rtz, sizeof(er277_spv_gs_hftest_rtz), true},    // ER-281
++            {"gs_clut_par", er277_spv_gs_clut_par, sizeof(er277_spv_gs_clut_par), false},         // ER-313
+         };
+ 
+         // ER-281 local: glslang (GL_EXT_spirv_intrinsics) keeps one width per execution mode, so the hardware-float
+@@ -787,7 +789,8 @@
+         }
+         const char *kPipeNames[kPipeCount] = {"gs_sftest", "gs_upload", "gs_copy", "gs_readback", "gs_clear", "gs_clut",
+                                               "gs_draw", "gs_draw_par", "gs_draw_aux", "gs_tile", "gs_lead", "gs_pass_aux",
+-                                              "gs_tile_hf_rte", "gs_tile_hf_rtz", "gs_tile_defer", "gs_hftest_rte", "gs_hftest_rtz"};
++                                              "gs_tile_hf_rte", "gs_tile_hf_rtz", "gs_tile_defer", "gs_hftest_rte", "gs_hftest_rtz",
++                                              "gs_clut_par"}; // ER-313
+     }
+ 
+     bool VkHost::dryRun() { return dryFile() != nullptr; }
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-02 16:45:29.589946500 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-02 16:45:29.625253000 -0500
+@@ -43,6 +43,7 @@
+         kPipeTileDefer, // ER-281: the pixels an HF tile dispatch left, in soft float (indirect)
+         kPipeHfTestRte, // ER-281: per-operation HF = SF proof (er281_hf_optest), round-to-nearest
+         kPipeHfTestRtz, // ER-281: the same, round-toward-zero
++        kPipeClutPar,   // ER-313: one CLUT load as one workgroup
+         kPipeCount
+     };
+ 
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-02 16:45:29.434022800 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-02 16:45:29.466076600 -0500
+@@ -110,6 +110,11 @@
+         constexpr uint32_t kHfDeferWord = kFlagWord - 32u;
+         constexpr uint32_t kHfStatWord = kFlagWord - 8u;
+         constexpr uint32_t kDeferListWord = 4u << 20;
++        // ER-313: the parallel CLUT load's counters (gs_clut_par.comp): loads [0], entry reads served from the record's
++        // copy [1], of those stale [2], loads with no miss [3]; inside the range the kLeadWord fill zeroes
++        constexpr uint32_t kClutStatWord = kFlagWord - 4u;
++        static_assert(kClutStatWord >= kHfStatWord + 4u && kClutStatWord + 4u <= kFlagWord && kClutStatWord >= kLeadWord,
++                      "ER-313 CLUT counters");
+         static_assert(kDeferListWord + 2u * 4096u * 1024u <= kHfDeferWord, "ER-281 deferred list inside scratch");
+         // The Windows GPU timeout (spike 37.7): estimates for the submission budget and the bounds of one pass.
+         // kPixMs: one invocation's time for one primitive at one pixel (the full soft-float pixel), an upper estimate
+@@ -558,6 +563,7 @@
+         uint64_t m_breaks[kBrCount]{};
+         uint32_t m_blockCap = kBlockCap; // ER-279
+         bool m_arithHf = false;           // ER-281: PS2X_GS_HW_ARITH=hf (the tile raster in hardware float)
++        bool m_clutPar = true;            // ER-313: CLUT loads as one workgroup (PS2X_GS_HW_CLUT=serial: ER-277's one invocation)
+ 
+         enum class DrawMode
+         {
+@@ -668,6 +674,19 @@
+                       << " / whole " << m_st.sprWhole << "; worst submission estimate " << m_vk.worstSubmitEstMs()
+                       << " ms; GPU busy " << gpu << " ms" << std::endl;
+         }
++        if (m_clutPar && m_st.cluts)
++        {
++            // ER-313: the parallel CLUT load's counters
++            uint32_t g[4] = {0u, 0u, 0u, 0u};
++            if (!VkHost::dryRun())
++            {
++                m_vk.copy(m_vk.scratch, static_cast<VkDeviceSize>(kClutStatWord) * 4u, m_vk.readback, kRbFlag + 96u, 16u);
++                m_vk.submitAndWait();
++                std::memcpy(g, m_vk.readback.map + kRbFlag + 96u, 16u);
++            }
++            std::cerr << "[er313] CLUT loads (parallel): " << g[0] << ", entry reads from the record's copy " << g[1]
++                      << " (stale " << g[2] << "), loads with no miss " << g[3] << std::endl;
++        }
+         if (m_arithHf && (m_st.draws || m_st.uploads || m_st.clears))
+         {
+             // ER-281: the hardware-float raster's counters
+@@ -995,6 +1014,12 @@
+         log += std::string("[er281] tile raster arithmetic: ") +
+                (m_arithHf ? "hf (hardware float where proven, soft float for the rest)" : "sf (soft float)") + "\n";
+         m_vk.fill(m_vk.scratch, static_cast<VkDeviceSize>(kHfDeferWord + 2u) * 4u, 8u, 1u); // ER-281: indirect y = z = 1
++        // ER-313: CLUT loads (Unofficial switch name): parallel (default: gs_clut_par.comp, one workgroup) or serial
++        // (ER-277's gs_clut.comp, one invocation); the same result, the start-up self-test runs the one chosen
++        if (const char *cm = std::getenv("PS2X_GS_HW_CLUT"); cm && std::strcmp(cm, "serial") == 0)
++            m_clutPar = false;
++        log += std::string("[er313] CLUT loads: ") +
++               (m_clutPar ? "parallel (one workgroup of 256)" : "serial (ER-277's one invocation)") + "\n";
+         m_engine = std::make_unique<GSCpuBackend>();
+         m_engine->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
+         m_engine->Er277SetDirtyPages(&m_engineDirty);
+@@ -1831,9 +1856,13 @@
+         pushHostPages();
+         ensureGpuCache();
+         const uint32_t dst = (m_clutSlot + 1u) % VkHost::kClutSlots;
+-        const uint32_t pc[10] = {tex0.psm, tex0.cpsm, tex0.csm, tex0.csa, tex0.cbp, texclut.cbw, texclut.cou,
+-                                 texclut.cov, m_clutSlot, dst};
+-        m_vk.dispatch(kPipeClut, pc, sizeof(pc), 1u);
++        const uint32_t pc[11] = {tex0.psm, tex0.cpsm, tex0.csm, tex0.csa, tex0.cbp, texclut.cbw, texclut.cou,
++                                 texclut.cov, m_clutSlot, dst, kClutStatWord};
++        // ER-313: one workgroup (gs_clut_par.comp), or ER-277's one invocation (its push constants are the first 10)
++        if (m_clutPar)
++            m_vk.dispatch(kPipeClutPar, pc, sizeof(pc), 1u);
++        else
++            m_vk.dispatch(kPipeClut, pc, 10u * sizeof(uint32_t), 1u);
+         recAddPages(clutPages);
+         passEventDone(true, clutPages);
+         m_clutSlot = dst;
+@@ -3214,6 +3243,14 @@
+             both([&](GSRasterBackend &be) { be.TextureFlush(); });
+             compare("TEXFLUSH");
+             clutLoad(GS_PSM_T8, GS_PSM_CT32, 0u, 0u, 3000u, 1u, 0u, 0u, 0u);
++            // ER-313: the stale lead of a CLUT load (CSM2, CT16, one 256-entry row of a 64-pixel-wide buffer: pages
++            // 100-103): entries 0-63 from the record's stale copy, the rest from local memory; then a load whose first
++            // read misses (page 102) and which comes back to the record's stale page 103: memory, not the copy
++            clutLoad(GS_PSM_T4, GS_PSM_CT16, 1u, 0u, 3200u, 1u, 1u, 0u, 0u);                    // the record: page 100
++            upload(3200u, 1u, GS_PSM_CT16, 0u, 0u, 64u, 8u, {1024u});                           // page 100 changes
++            clutLoad(GS_PSM_T8, GS_PSM_CT16, 1u, 0u, 3200u, 1u, 1u, 0u, 0u);                    // 64 stale, then a miss
++            upload(3296u, 1u, GS_PSM_CT16, 0u, 0u, 64u, 8u, {1024u});                           // page 103 changes
++            clutLoad(GS_PSM_T8, GS_PSM_CT16, 1u, 0u, 3264u, 1u, 1u, 0u, 0u);                    // misses at once
+             // one textured draw through the engine (an indexed sprite), then a GPU command on its pages
+             {
+                 GSPrimitiveBatch b{};
+diff -ruN a/ps2xRuntime/tools/er276_gs_fuzz.cpp b/ps2xRuntime/tools/er276_gs_fuzz.cpp
+--- a/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-12-02 16:45:29.902021800 -0500
++++ b/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-12-02 16:45:29.933779500 -0500
+@@ -25,6 +25,12 @@
+ //        30 / 60, Z 160 / 220), textures from eight shared slots (pages 330 + 20 k) most of the time, and half of the
+ //        uploads, copies and CLUT sources aimed at those slots, so the Hardware renderer's passes hold many overlapping
+ //        primitives, every kind of pass break happens and the texture page cache record goes stale (its stale lead).
++//   --clut (ER-313 local): CLUT-heavy: about 40 % of the steps are CLUT loads (32 % taken from the primitives), most
++//        of them with their CBP on eight CLUT pages (100-107), half of those CSM2 rows over several pages (CBW 1-2,
++//        COU 0-15), and half of the uploads into those pages too (with --xfer), so a load often starts on the record's
++//        page while it is stale and leaves it (a CLUT load's stale lead), or misses and comes back to it; 40 % of
++//        those loads repeat the last one's place as T4 or T8 (CLD 1) and half of those uploads land on it. Without
++//        it the random stream is unchanged.
+ //   PS2X_SPRITE_FLIP / PS2X_GS_EXACT_CONSTANT apply to both backends as in the game.
+ // Exit code 0 = no difference; 1 = a difference (the first is printed, with the primitive).
+ 
+@@ -86,10 +92,15 @@
+         bool big = false;
+         bool spread = false; // ER-278 local
+         uint32_t runs = 0u;   // ER-279 local
++        bool clut = false;    // ER-313 local
++        bool haveLastClut = false; // ER-313 local: the last --clut load on the CLUT pages
++        GSTex0Reg lastClut{};
++        GSTexClutReg lastClutReg{};
+         uint32_t runLeft = 0u;
+         GSContext held{};
+         explicit Fuzz(uint64_t seed) : r(seed) {}
+         uint32_t slotBlock() { return (330u + 20u * r.below(8)) * 32u + (r.chance(20) ? r.below(32) : 0u); } // ER-279
++        uint32_t clutBlock() { return (100u + r.below(8)) * 32u + (r.chance(20) ? r.below(32) : 0u); }      // ER-313
+ 
+         uint32_t mxcsr()
+         {
+@@ -296,6 +307,7 @@
+     bool akernel = false; // ER-278 local
+     bool spread = false;  // ER-278 local
+     uint32_t runs = 0u;   // ER-279 local
++    bool clutHeavy = false; // ER-313 local
+     uint64_t traceFrom = ~0ull; // ER-279 local (diagnostic)
+     bool hw = false;   // ER-277 local
+     bool xfer = false; // ER-277 local
+@@ -317,7 +329,8 @@
+         else if (a == "--hw") hw = true;
+         else if (a == "--xfer") xfer = true;
+         else if (a == "--every" && i + 1 < argc) every = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
+-        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N] [--akernel] [--spread] [--runs N]\n"); return 2; }
++        else if (a == "--clut") clutHeavy = true; // ER-313 local
++        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N] [--akernel] [--spread] [--runs N] [--clut]\n"); return 2; }
+     }
+ 
+     const size_t kMem = GSMem::MEMORY_SIZE;
+@@ -327,6 +340,7 @@
+     fz.big = big;
+     fz.spread = spread;
+     fz.runs = runs;
++    fz.clut = clutHeavy;
+     for (size_t i = 0; i < kMem; i += 8)
+     {
+         const uint64_t v = fz.r.next();
+@@ -404,6 +418,18 @@
+                 if (fz.r.chance(50))
+                     c.bitbltbuf.sbp = fz.slotBlock();
+             }
++            else if (fz.clut && fz.r.chance(50)) // ER-313 local: into the CLUT pages, often onto the last CLUT read
++            {
++                c.bitbltbuf.dbp = fz.clutBlock();
++                if (fz.haveLastClut && fz.r.chance(50))
++                {
++                    c.bitbltbuf.dbp = fz.lastClut.cbp;
++                    if (fz.r.chance(50))
++                        c.bitbltbuf.dpsm = fz.lastClut.cpsm;
++                    c.trxpos.dsax = static_cast<uint16_t>(fz.r.below(16));
++                    c.trxpos.dsay = static_cast<uint16_t>(fz.r.below(16));
++                }
++            }
+             const uint32_t x = fz.r.below(100);
+             ++xfers;
+             if (x < 40)
+@@ -468,10 +494,10 @@
+                      ta.copiedPixels == tb.copiedPixels && ta.direction == tb.direction &&
+                      ta.localToHostPendingBytes == tb.localToHostPendingBytes;
+         }
+-        else if (kind < 8)
++        else if (kind < 8 || (clutHeavy && kind >= 22 && kind < 54)) // ER-313 local: --clut
+         {
+             what = "clut";
+-            const GSDrawState s = fz.state();
++            GSDrawState s = fz.state();
+             GSTex0Reg tex0 = s.context.tex0;
+             tex0.psm = fz.r.chance(80) ? (fz.r.chance(50) ? GS_PSM_T8 : GS_PSM_T4) : kTexPsms[fz.r.below(sizeof(kTexPsms))];
+             tex0.cld = static_cast<uint8_t>(fz.r.below(8));
+@@ -479,6 +505,64 @@
+                 tex0.cbp = 0; // repeats so CLD 4 / 5 skip sometimes
+             else if (fz.runs && fz.r.chance(50))
+                 tex0.cbp = fz.slotBlock(); // ER-279 local
++            if (clutHeavy && fz.r.chance(70)) // ER-313 local: the CLUT pages, and CSM2 rows over several pages
++            {
++                tex0.cbp = fz.clutBlock();
++                if (fz.r.chance(50))
++                {
++                    tex0.csm = 1u;
++                    s.texclut.cbw = static_cast<uint8_t>(1u + fz.r.below(2));
++                    s.texclut.cou = static_cast<uint8_t>(fz.r.below(16));
++                    s.texclut.cov = static_cast<uint16_t>(fz.r.below(64));
++                }
++                // the last load's place again, as T4 or T8 (a T4 load sets the record to its first page, a T8 load
++                // there then starts on it and may leave it: the stale lead after an upload onto it)
++                if (fz.haveLastClut && fz.r.chance(40))
++                {
++                    tex0.cbp = fz.lastClut.cbp;
++                    tex0.cpsm = fz.lastClut.cpsm;
++                    tex0.csm = fz.lastClut.csm;
++                    tex0.csa = fz.lastClut.csa;
++                    tex0.psm = fz.r.chance(50) ? GS_PSM_T4 : GS_PSM_T8;
++                    tex0.cld = 1u;
++                    s.texclut = fz.lastClutReg;
++                    const uint32_t bpp = (tex0.cpsm == GS_PSM_CT32) ? 4u : (tex0.cpsm == GS_PSM_CT24) ? 3u
++                                       : (tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S) ? 2u : 0u;
++                    if (bpp != 0u && fz.r.chance(50))
++                    {
++                        // in this step first a T4 load there (the record: its page), then an upload onto the place
++                        // the load reads (the record goes stale), then the load: its leading entries from the copy
++                        GSTex0Reg t4 = tex0;
++                        t4.psm = GS_PSM_T4;
++                        A->LoadClut(t4, s.texclut);
++                        B->LoadClut(t4, s.texclut);
++                        GSTransferCommand u{};
++                        u.bitbltbuf.dbp = tex0.cbp;
++                        u.bitbltbuf.dbw = static_cast<uint8_t>(tex0.csm == 0u ? 1u : std::max<uint32_t>(s.texclut.cbw, 1u));
++                        u.bitbltbuf.dpsm = tex0.cpsm;
++                        u.trxpos.dsax = static_cast<uint16_t>(tex0.csm == 0u ? fz.r.below(16) : (s.texclut.cou << 4) + fz.r.below(32));
++                        u.trxpos.dsay = static_cast<uint16_t>(tex0.csm == 0u ? fz.r.below(16) : s.texclut.cov);
++                        u.trxreg.rrw = static_cast<uint16_t>(1u + fz.r.below(64));
++                        u.trxreg.rrh = static_cast<uint16_t>(1u + fz.r.below(tex0.csm == 0u ? 16u : 4u));
++                        u.direction = 0u;
++                        const uint32_t n = static_cast<uint32_t>(u.trxreg.rrw) * u.trxreg.rrh * bpp;
++                        for (uint32_t i = 0; i < n; ++i)
++                            bytes[i] = static_cast<uint8_t>(fz.r.u32());
++                        A->BeginTransfer(u);
++                        B->BeginTransfer(u);
++                        A->UploadImage(bytes.data(), n);
++                        B->UploadImage(bytes.data(), n);
++                        ++xfers;
++                        if (step >= traceFrom)
++                            std::printf("T %llu clut T4 first, then upload dbp %u dbw %u dpsm %02X at %u, %u size %u x %u\n",
++                                        static_cast<unsigned long long>(step), u.bitbltbuf.dbp, u.bitbltbuf.dbw, u.bitbltbuf.dpsm,
++                                        u.trxpos.dsax, u.trxpos.dsay, u.trxreg.rrw, u.trxreg.rrh);
++                    }
++                }
++                fz.lastClut = tex0;
++                fz.lastClutReg = s.texclut;
++                fz.haveLastClut = true;
++            }
+             if (step >= traceFrom)
+                 std::printf("T %llu clut psm %02X cpsm %02X csm %u csa %u cbp %u cld %u cbw %u cou %u cov %u\n",
+                             static_cast<unsigned long long>(step), tex0.psm, tex0.cpsm, tex0.csm, tex0.csa, tex0.cbp, tex0.cld,

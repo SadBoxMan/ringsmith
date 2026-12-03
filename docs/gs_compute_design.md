@@ -301,6 +301,10 @@ GPU kernel performs each load in stream order, in entry order, and writes a new 
 version it sees. Sampling then does `LookupCLUT` (CSA, CSM, the 8-bit block clamp at 240, TEXA through
 `applyTexa`) in the shader, in integer arithmetic. ER-143's decoded CLUT is a speed cache of exactly those values,
 not new semantics. In `SaveCaptureState` the host reads back the current version so the CPU1 blob holds `m_clut`.
+**As built (ER-313, Wed 2 Dec 2026):** one load is one workgroup of 256 invocations (`gs_clut_par.comp`): the
+entries' read addresses in parallel, the first entry that leaves the record's page found with an atomicMin, the
+entries before it read from the record's copy (4.5's stale lead) and the rest from local memory, the last entry's page
+copied into the record by the workgroup; 0.007 ms per load against 0.17 ms on one thread (spike 40).
 
 ### 3.7 Clears
 
