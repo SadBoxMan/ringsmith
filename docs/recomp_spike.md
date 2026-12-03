@@ -5005,3 +5005,139 @@ passes are per replay; every column ended with Software's end VRAM and frames di
   of the GPU busy figure of a separate timing run.
 - **Unofficial labels:** `PS2X_GS_HW_RECSET`, `PS2X_GS_HW_BLOCKCAP_HF`, `PS2X_GS_HW_CMDPROF`, stale set, `--stack`,
   `PS2X_ER305_PLANT` (negative-control tree only), `VkHost::reserve`, the `[er305]` lines.
+
+## 44. ER-315: the Hardware renderer live on the CONTINUE route, and the gameplay A/B (ER-280 follow-up 2) (Thu 3 Dec 2026)
+
+Written by ER-315 (Opus 5.5, medium), Thu 3 Dec 2026, 09:23-11:30 Eastern; LuciDin drove every live run (10:19-11:06).
+Question (handoff ER-315, spike 41.6): with patches 33 and 34 (the menus' full-screen sprite off the one-thread path,
+fewer passes), does the Hardware renderer stay exact live over CONTINUE (the memory-card slot list), the save room, the
+cave corridor, the beach and pause Options, which ER-280 could not reach, and how fast is it there against Software?
+This card is the last proof before LuciDin decides whether Hardware becomes the default. No renderer code changed.
+
+**Short answer: exact everywhere, much faster in 3D, but every 2D menu is slow live.**
+- **Replay matrix on patch 34, 0 differences:** 1,020 replays, 442 of 442 Hardware / Software pairs equal; old
+  tracking, sync, SF and serial CLUT 34 / 34 each; 0 of 272 check-mode mismatches; all equal to ER-305's matrix.
+- **Live check mode, 0 mismatches** over CONTINUE, the slot list, the save room, pause Options, the corridor with a
+  camera turn and the beach (7,200 compares). The two live captures (slot list, pause Options) replay to their live
+  results through Software and Hardware.
+- **Gameplay is much faster in Hardware** (Software -> Hardware FPS): corridor 39 -> 55, beach 33 -> 45, red room
+  54 -> 59, **combat 25 -> 51**; the NEWGAME cutscene 18.9 -> 25.7 over its first 230 s (parts hold 30).
+- **Every 2D menu is slow in Hardware live:** the memory-card slot list **60 -> 13 FPS**, the pause menus (status,
+  equipment, rings) 60 -> 24, pause Options 19. LuciDin: both the slot list and pause Options were "very slow" (about a
+  second or more per press). The game thread then waits about 0.6-0.8 s per second for the GS thread, which itself
+  uses only 30-70 ms of CPU per second: it waits on the GPU. Reading (**Unconfirmed**, not profiled live): spike
+  43.6's upload-bound menus (161 of pause Options' 224 uploads take ER-277's one-invocation ordered path).
+
+**Ready to be the default? Not yet,** on speed alone: exact everywhere tested, and it removes the GS as the bound in
+3D gameplay and combat, but the memory-card screen and every pause menu would drop from 60 to 11-30 FPS. A card that
+makes the menus' uploads fast (the ordered upload path) should come first; then a short live A/B of the menus.
+
+### 44.1 GPU safety
+
+One GPU job at a time: the matrix (09:28-09:55), the cross replays, then the live runs one by one. Watchdog
+(`work_er315\scripts\watchdog.ps1`, ER-305's with ER-315's paths) proven at 09:27:49 by a planted `DEVICE_LOST` line
+(it fired and stopped), re-armed 09:28:02 (PID 42900), checked alive before every GPU job and stopped at 11:07.
+0 `nvlddmkm` events today, 0 `DEVICE_LOST` in any log, no Software fallback in any live run.
+
+### 44.2 Replay matrix (09:28-09:55, patch 34 as built at 08:17-08:20)
+
+ER-305's `matrix.sh` / `agg.py` (paths changed) over all 34 readable captures (`matrix.txt`, `matrix_agg.txt`):
+
+| Result | Count |
+|---|---|
+| Hardware (HF, parallel CLUT, early submission) / Software pairs, same end-VRAM SHA-256 and presented-frames digest | **442 of 442** |
+| Old record tracking / sync submission / SF raster / serial CLUT against Software | **34 / 34** each |
+| Check-mode replays with a mismatch | 0 of 272 |
+| Settings where thread modes disagree | 0 |
+| Software and Hardware against ER-305's matrix | 442 / 442 each |
+| Latch mismatches against the live run | ER-274's known set only, on both renderers, the same lines as ER-305's |
+
+### 44.3 Live runs (Thu 3 Dec 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`; LuciDin's yes for each; `C:\rs\recomp\scripts\er315_run.ps1`, logs `work_er315\logs\live\`, shots `C:\rs\recomp\shots\er315_*`)
+
+| Run | Start | Setting | Route | Result |
+|---|---|---|---|---|
+| L1 | 10:19 | Hardware HF, check mode, F9 captures | boot, CONTINUE, slot list, save 2 (Lv 59, Waterfall Cavern), save room, status menu, pause Options (Walk effect toggled), corridor, beach | **7,200 compares, 0 mismatches** (3 padding-only state differences, not counted); 2 captures; closed by LuciDin at 250 s. LuciDin: the slot list and Options "very slow" (check mode adds a synchronous Software shadow; A1 / B1 below measure without it) |
+| A1 | 10:27 | Software, ER-272's temporary counters | CONTINUE, slot list, save 2, save room, corridor, beach, ring menu, second cave, red room, combat | 44.4 |
+| B1 | 10:35 | Hardware HF, counters | the same, but save 3 (Lv 73) and the beach at night; pause Options opened | 44.4 |
+| A2 | 10:41 | Software, counters | logos, FMV, attract loop | **ER-288 recurred**: LuciDin, "the game still freezes after playing the second FMV-Logo loop" (the table had not told him to press START on the first pass). Killed by PID at 10:45 at his word; log `er315_A2freeze_stderr.txt`. Not chased (ER-288) |
+| A2b | 10:45 | Software, counters | logos, FMV, title, NEWGAME, cutscene about 7 min | 44.5 |
+| B2 | 10:55 | Hardware HF, counters | | LuciDin got distracted and the attract loop ran on; killed at his word at 11:01 (log kept) |
+| B2b | 11:01 | Hardware HF, counters | logos, FMV skipped, NEWGAME, cutscene about 230 s | 44.5 |
+
+**Cross replays** (`cross_L1.txt`, `scripts\cross.sh`): `E:\Claude\Project Ringsmith\captures\gs\er315\`
+`gs_20261203_102141_0` (the slot list) and `gs_20261203_102214_1` (pause Options) replay to their live end VRAM
+(`= live`) and the same presented frames through Software with the GS thread off and on, and through Hardware; 0
+latch, result and local-to-host mismatches. Replay ms: slot list 22-26 Software, 92 Hardware; pause Options 32-34
+Software, 101 Hardware.
+
+### 44.4 Speed: CONTINUE route (A1 / B1)
+
+ER-272's temporary counters (`work_er315\scripts\er315_diag.py` apply / restore; one line per second; frames = DISPFB1
+changes at VBlank; thread figures = CPU ms per second). Scene windows from the screenshots every 2 s
+(`A1_sheet*.png`, `B1_sheet.png`); averages by `scripts\ab.py` (`ab_A1.txt`, `ab_B1.txt`):
+
+| Scene | Software FPS (A1) | Hardware FPS (B1) | Software game / GS thread ms/s | Hardware game / GS thread ms/s; game thread's wait for the GS thread (lag) |
+|---|---|---|---|---|
+| memory-card slot list | **60** | **13.3** (11-20) | 87 / 653 | 16 / 31; lag 791 ms/s |
+| pause menus (status, equipment, rings) | 60 (ring menu) | **23.5** (11-40) | 98 / 635 | 33 / 66; lag 626 |
+| pause Options | not opened | **19.1** (11-27) | | 26 / 53; lag 697 |
+| save room | 59.6 | 51.2 (4 s only) | 246 / 722 | 328 / 113 |
+| cave corridor | 38.9 | **55.2** | 497 / 769; StoreImage wait 205 | 635 / 338; StoreImage wait 6 |
+| beach | 33.1 | **45.1** | 486 / 730 | 652 / 326 |
+| second cave | 60 | 60 | 446 / 770 | 417 / 333 |
+| red room | 53.9 | **59.4** | 406 / 942 | 379 / 312 |
+| combat (red room) | **25.4** (8-60), GS-bound (GS thread 991 ms/s, lag 465) | **51.3** (32-60) | 354 / 991 | 667 / 688 |
+
+Reading it:
+- In 3D the Software GS thread is 73-99% busy and the game thread waits on it (StoreImage drains in the corridor and
+  beach, the ring's lag limit in combat). Hardware takes that away: the GS thread drops to 31-69% and the game thread
+  (EE + VU1) becomes the bound; combat doubles.
+- In the 2D menus Software runs at 60 with both threads mostly idle, while Hardware's GS thread uses almost no CPU and
+  the game thread spends most of each second waiting for it (the 8-VBlank lag limit). So the GS thread is waiting for
+  the GPU. ER-305 measured these screens in replay as upload-bound (spike 43.6); live, the menus redraw every frame, so
+  the upload cost recurs per frame. Why exactly is **Unconfirmed** here (no live profile was taken).
+- B1 loaded save 3 (Lv 73) where A1 loaded save 2 (Lv 59), and B1's beach was at night: the same areas, not identical
+  scenes. The menu gap (60 against 11-30) is far larger than that difference.
+
+### 44.5 Speed: the NEWGAME cutscene (A2b / B2b)
+
+Windows from the cutscene's first frame (A2b t = 149 s, B2b t = 39 s; B2b skipped the FMV); `ab_A2b.txt`, `ab_B2b.txt`:
+
+| Window | Software FPS (A2b) | Hardware FPS (B2b) | Software game / GS ms/s, StoreImage wait | Hardware game / GS ms/s, StoreImage wait |
+|---|---|---|---|---|
+| logos, FMV, title | 59.9 | 59.0 | 875 / 313 | 586 / 59 |
+| cutscene 0-60 s | 18.5 | **26.5** | 432 / 932, 401 | 697 / 801, 37 |
+| cutscene 60-180 s | 17.1 | **26.5** | 460 / 938, 383 | 682 / 603, 13 |
+| cutscene 180-230 s | 23.6 | 23.0 | 546 / 841, 239 | 504 / 527, 21 |
+| **cutscene 0-230 s** | **18.9** | **25.7** | 471 / 916, 357 | 647 / 638, 21 |
+| (A2b only) cutscene 0-417 s | 20.6 | | 506 / 907, 307 | |
+
+Hardware holds 30 FPS in parts (as ER-280's B run). Two stretches of B2b (about 170-190 s and 210-230 s into the
+cutscene) dip to 16-20 FPS with neither thread full (game about 45%, GS about 50%, little StoreImage wait): most likely
+the GPU is the bound there (**Unconfirmed**). ER-280's numbers (patch 32, a 60 s route) were 18-20 -> 30 FPS in the
+heavier part.
+
+### 44.6 Files
+
+- Recomp: this section; `tools/recomp/ER-315_live_ab.md` (the scripts and how to rerun the A/B).
+- Outside git, `C:\rs\recomp\work_er315\`: `scripts\` (watchdog, matrix, agg, cross, er315_diag, ab, sheet, build),
+  `logs\` (`live\` the runs' logs and the scripts' output, `cross\`, `matrix_runs.log`, the builds, the watchdog's
+  output), `matrix.txt`, `matrix_agg.txt`, `cross_L1.txt`, `ab_*.txt`, the contact sheets, `pre\` (the exes before,
+  `sha1.txt`), `pre_diag\` (the four sources before the counters, `pre_diag_sha1.txt`), `pipecache.bin`, `NOTES_run.txt`;
+  `C:\rs\recomp\scripts\er315_run.ps1`; captures `E:\Claude\Project Ringsmith\captures\gs\er315\`.
+- `game_build`: patch 34 as shipped. The counters were applied for A1-B2b and removed (sources SHA-1 equal to before);
+  all targets rebuilt at 11:06 with Software the default (the game exe differs from the 08:20 one in 9 bytes, the link
+  stamp; the replay tool and the fuzzer were not relinked, SHA-1 unchanged).
+
+### 44.7 Not verified / Unconfirmed / Unofficial
+
+- **Why the menus are slow live** in Hardware: the upload-bound reading (spike 43.6) is Unconfirmed live; no live GPU
+  profile was taken (no renderer code in this card).
+- **Pause Options on Software** was not timed in A1 (not opened); ER-304's replays have it at 14 ms (Software).
+- **A1 / B1 are not identical routes** (save 2 against save 3, beach by day against night); the cutscene windows are
+  aligned by the cutscene's first frame, by eye from the counters and screenshots.
+- **L1's last seconds**: closing the window skips the exit line; the last progress line (7,200 compares, 0 mismatches)
+  was about 10 s before the close, and no mismatch line was printed.
+- **B2b's dips** (GPU-bound reading) are Unconfirmed.
+- **ER-288** recurred once (A2); not chased.
+- **Unofficial labels:** the scene names, `[ER272D]` counter fields (ER-272's temporary counters), "lag wait".
