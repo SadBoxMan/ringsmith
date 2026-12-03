@@ -4713,3 +4713,295 @@ run will show it.
 - Other GPUs and drivers (the start-up self-test is the guard).
 - Unofficial labels: `PS2X_GS_HW_ZPAGES`, `--zread`, `PS2X_ER304_PLANT` (negative-control tree only), the
   `[er304]` lines.
+
+## 43. ER-305: the Hardware renderer's per-pass costs and gameplay's extra passes (ER-279 follow-up 3) (Thu 3 Dec 2026)
+
+Written by ER-305 (Opus 5.5, high), Thu 3 Dec 2026, 04:12-08:4x Eastern (reading and design 04:12-06:18 while ER-304
+held the build slot; build and GPU work from 06:18; no live run). Question (handoff ER-305, spikes 39.8 and 40.8): with
+the hardware-float raster and parallel CLUT loads, what does each pass of the tile raster cost on the GPU (barriers,
+blob copy, record kernels, raster), and can the per-pass fixed costs and the number of passes on gameplay come down,
+with Software's results bit for bit?
+
+**Short answer: yes. Gameplay and cutscene GPU time is down 26% in all, and passes are down 68%. The fixed per-pass
+commands were never the main cost: they were 15% of gameplay GPU time, and the raster is 70%.**
+- **Measured per command.** A new diagnostic (`PS2X_GS_HW_CMDPROF`) timestamps every command in the normal stream.
+  Over 25 gameplay, cutscene and in-game menu captures, the fixed per-pass commands came to 13 us per pass plus the
+  blob copy. The blob copy is bandwidth: 512 bytes per primitive record.
+- **Fewer passes, two causes, two exact changes.** (1) The host now keeps the page cache record's **stale set**: the
+  pages it could be stale on. Stale-record checks drop from 18-94 per gameplay or cutscene capture to 0, and
+  cache-order breaks drop from 17-74 to 1. (2) **Hardware-float passes may hold 256 primitive boxes on a block**
+  (soft-float passes keep 128). The estimate for that is measured, the soft-float defer keeps its bound, and no
+  submission carries much more than 300 ms.
+- **Results.** 25 captures: GPU busy **324.3 -> 239.7 ms** (-26%), passes **1,785 -> 570**, commands 16,087 -> 5,551.
+  The cutscenes go from 17-22 to 11.6-16.4 ms per capture. The worst submission estimate falls from 429.5 to 305.0 ms.
+- **Proofs.** Replay matrix 1,020 replays: **442 of 442** Hardware / Software pairs equal; patch 33's tracking, sync,
+  SF and serial CLUT 34 / 34 each. Fuzzer 526,000 steps, 0 differences (with a new `--stack` mode, blocks up to 201
+  boxes and 9.4 M pixel-primitive pairs redrawn in soft float after a deferral). Three negative controls caught.
+- **Settles spike 42.6's open reading.** The three menu captures and the movies are bound by uploads, not passes:
+  161 of pause Options' 224 uploads take ER-277's one-invocation ordered path (70 of its 77 ms).
+
+The thirty-fourth local patch `er305_gs_pass_costs.patch` is an EX option inside the Hardware renderer, which stays off
+by default. Inside it the changes are the default; `PS2X_GS_HW_RECSET=old` keeps the old record tracking. No shader
+changes. Software is unchanged and stays the default. Change: `tools/recomp/ER-305_gs_pass_costs.md`.
+
+### 43.1 Per-command profile (`PS2X_GS_HW_CMDPROF`)
+
+`PS2X_GS_HW_TIMING` (patch 28) runs each dispatch alone, so it cannot see barrier waits, copies or fills in the real
+stream. The new diagnostic writes a timestamp (bottom of pipe) after every command of the normal pipelined stream, in a
+query pool of its own. A command's time is the gap from the previous command's end to its own end, which includes its
+barrier wait. The gaps are summed per kind and printed at exit. Results cannot change: only timestamps are added, and
+a command buffer whose 2,048 timestamp slots run out is submitted at once. Before the change, these were the commands
+of one hardware-float pass: the blob copy, two fills (last-read and lead keys), `gs_pass_aux` mode 0 and `gs_lead` (on
+a stale-check pass), a fill of the defer counter, the HF tile dispatch, the `gs_tile_defer` indirect dispatch, and
+`gs_pass_aux` mode 1, each behind a full barrier.
+
+**The per-pass cost table** (`cost_table.txt`). GPU ms summed over the 25 gameplay / cutscene / in-game menu captures
+(every capture except the movies, the logo, the title and story screens, and the three upload-bound menus), one replay
+each, default settings, the GPU otherwise idle:
+
+| Kind | Before (patch 33) | Stale set and keys (S1 + F1) | After (patch 34) |
+|---|---|---|---|
+| passes / commands | 1,785 / 16,087 | 1,144 / 8,421 | **570 / 5,551** |
+| GPU busy (sum of the kinds) | 324.3 ms | 278.5 ms | **239.7 ms** |
+| raster (HF tile dispatches) | 228.2 ms | 199.3 | 166.6 |
+| `gs_tile_defer` (indirect; 0 deferred pixels in the captures) | 4.1 ms (2.3 us per pass) | 2.8 | 1.3 |
+| `gs_lead` | 3.3 ms (892 dispatches) | 0 | 0 |
+| `gs_pass_aux` (modes 0 and 1) | 10.0 ms (2,677) | 4.6 | 2.4 |
+| blob copy into the pass buffer | 25.9 ms (14.5 us per pass) | 24.5 | 22.9 (40.1 us per pass) |
+| fills (keys, defer counter) | 6.2 ms (4,462) | 1.9 | 1.1 |
+| CLUT loads | 9.2 ms | 8.6 | 8.6 |
+| uploads / other transfers / readbacks | 37.1 ms | 36.5 | 36.5 |
+| **fixed per pass** (copy, fills, aux, lead, defer) | 49.4 ms, 27.7 us per pass | 33.8 ms | **27.6 ms** |
+| the same without the copy | 23.6 ms, 13.2 us per pass | 9.3 ms | **4.8 ms**, 8.4 us per pass |
+
+**What it shows.**
+- The fixed commands cost about 13 us per pass, plus the blob copy at about 0.8 us per primitive.
+- The raster is 70% of gameplay GPU time. It shrank too (-27%): fewer, fuller dispatches.
+- The blob copy scales with primitives, not passes (22.9 ms after). It is the largest fixed item left.
+
+The movies and the logo spend their time in uploads (95 of 107 ms) and readbacks. The three menu captures do too (43.6).
+
+### 43.2 The record's stale set (S1)
+
+**Before.** The host tracked the page cache record (design 4.5) with a growing set of pages it may be on (every
+texture and CLUT page read since the last TEXFLUSH) and one "fresh" flag, cleared by any write to any of them. Gameplay
+seldom flushes, so after the first texture upload into a page read earlier, every textured primitive was a lead
+candidate: ER-280's dry run checked 94 of 121 passes in a cutscene capture. And every CLUT load inside such a pass
+closed it ("cache order", 17-74 per capture), because the load runs before the pass's raster.
+
+**Now.** `m_recStale` holds the pages the record can be on while stale:
+- a write adds the written pages that are in the possible set;
+- a CLUT load sets the possible set to its own pages and keeps in the stale set only those of them it already held;
+- TEXFLUSH and reset empty both; LoadCaptureState makes both "all", then one page (stale only if its copy differs);
+- a primitive or CLUT load may meet a stale record only if its pages meet the stale set.
+
+`PS2X_GS_HW_RECSET=old` keeps the old test (A / B; its dry runs give patch 33's passes exactly).
+
+**Why it is exact.**
+- In the reference, a read returns the cache's copy C0 only before the first miss, and only on the cached page P0.
+  C0 differs from memory only if P0 was written after the copy was taken. The stale set collects exactly those writes.
+- A CLUT load reads every one of its entries (16 or 256; the CLD skip and invalid CPSM return before the event).
+  Afterwards the record is on the last entry's page (if any read missed) or still on P0. In the second case P0 is the
+  page of every entry, so it is among the load's pages, and it is stale only if it was stale before.
+- So a primitive whose pages miss the stale set reads no stale byte, and its pass needs no stale lead.
+- **A CLUT load recorded inside a pass** (it runs on the GPU before the pass's raster, with the record the pass found)
+  gives the reference's entries and record whenever its pages miss the stale set. Proof by induction over the earlier
+  CLUT loads recorded inside the same pass: on the GPU the record is either the one the previous pass left, which is
+  the reference's at that point, or one left by an earlier load in this pass. A missing load leaves a fresh copy, whose
+  page the pass then neither writes (WAR, transfer rules) nor lets go stale; a load that does not miss keeps the record
+  only when all its entries are on its page, which keeps that page in the stale set. So whenever the GPU's record is
+  stale, its page is in the host's stale set at the load. Then a load whose pages miss the stale set reads memory
+  everywhere the reference does. The record it leaves equals the reference's: the last entry's page with a copy of
+  memory, or a fresh page kept.
+
+**Dry runs** (`dry_s1.txt`): gameplay and cutscene stale-check passes 18-94 -> 0, cache-order breaks 17-74 -> 1,
+cutscene passes 107-131 -> 50-85. The title capture keeps its 7 stale-check passes and its 64 real stale reads (the
+lead is still needed there). The logo keeps its 280. Pause Options and ER-142 menu 2 keep 31 and 140 cache-order breaks:
+TEXFLUSH after a textured primitive, which the stale set does not change.
+
+### 43.3 The block bound for hardware-float passes (P2)
+
+ER-279's bound of 128 primitive boxes on any 8 x 8 block of a pass was sized for the soft-float pixel: 1.0 ms per
+primitive-pixel per invocation, 128 ms. With the HF raster, `PS2X_GS_HW_TIMING` measured the worst HF tile dispatch at
+0.9 ms with 128 boxes, on five gameplay / cutscene captures (`logs/timing1`). That is about 0.007 ms per
+primitive-pixel. But `gs_tile_defer` redraws a deferred pixel in soft float from its deferred primitive to the end of
+its list, so the soft-float bound still holds there. Dry runs at higher caps (`dry_cap*.txt`, CPU only;
+`PS2X_GS_HW_BLOCKCAP` now goes up to 4,096 in a dry run) gave cutscene passes of 50-85 at 128, 20-43 at 256, 15-27 at
+512 and 12-18 at 1,024. But under the soft-float estimate the worst submission estimate rose to 561 / 804 / 1,267 ms.
+
+**Rule (patch 34).**
+- A pass whose primitives are drawn in hardware float may hold `kBlockCapHf` = 256 boxes on a block. Soft-float passes
+  keep 128.
+- The HF tile dispatch is estimated at `kPixMsHf` = 0.1 ms per primitive-pixel: over 10x the measured worst. Its
+  throughput term is 0.005 ms per lane.
+- The `gs_tile_defer` dispatch keeps the soft-float bound (1.0 ms x boxes). Its tiles' throughput share is held to
+  300 ms minus that bound (at least 20 ms), so one dispatch stays within the submission budget.
+- `VkHost::reserve` submits the recorded work first when a dispatch would carry the pending estimate past 300 ms. This
+  changes when work runs, never what or in which order.
+
+The cap is a work bound, not a correctness rule: a pass break only splits work (design 5.1).
+
+**Dry run** (`dry_p2.txt`):
+- cutscene passes 107-131 -> 20-43, gameplay beaches -46% to -65%;
+- worst submission estimate **429.5 -> 305.0 ms**, every capture;
+- worst single-dispatch estimate 280 ms (the soft-float defer bound), about 7x under the 2 s reset.
+
+**Measured on the GPU** (`logs/timing2`, captures at cap 256): worst HF tile dispatch 1.4 ms (estimate 25.6 ms or more),
+and `gs_tile_defer` empty (0 deferred pixels in every capture). The fuzzer's deep-list mode (43.5): worst `gs_tile_defer`
+**50.8 ms against 201.9 ms estimated**, with 201 boxes on a block and every fourth primitive deferred.
+
+### 43.4 Not built (measured, not worth it)
+
+- **CLUT loads inside stale-check passes** (the card's Unconfirmed idea). Inside a pass only the pre-pass copy C0 can
+  ever be served stale, and only before the pass's first miss, counting primitive reads and CLUT entry reads together.
+  So one stale lead per pass would do, with queued CLUT loads as members, the record kept in place until `gs_pass_aux`
+  mode 1, and a pending page. Designed in `C:\rs\recomp\work_er305\NOTES.md` (P1). After S1, gameplay has 1 cache-order
+  break per capture, so it was not built.
+- **The defer counter in the pass buffer** (one fill less per raster dispatch): all fills together are 1.1 ms over the
+  25 captures after S1 / F1.
+- **Fewer barriers** (dependency tracking in VkHost): not attempted.
+
+### 43.5 Fuzzer and negative controls
+
+New fuzzer mode `--stack N` (runs of 1..N triangles and sprites with one held target):
+- a tiny scissor (8-24 pixels a side), so blocks get deep lists;
+- one Z test and one MXCSR for the whole run, with a quarter of the primitives FTZ / DAZ, so they are drawn in soft
+  float after the HF pass;
+- tile-path formats, a frame width of at least 2, textures of at most 64 x 64 from the shared slots;
+- transfers, CLUT loads and TEXFLUSH rare inside a run; compare rarely (`--every` 500-1,000) so the passes stay long.
+
+Without `--stack`, every seed's stream is unchanged. A CPU-only dry run sized it before its first GPU run (`logs/dry`).
+
+| Campaign | Runs | Steps | Primitives | CLUT loads (entry reads from the record's copy, stale) | TEXFLUSH | Transfers / clears / writes | Differences |
+|---|---|---|---|---|---|---|---|
+| ER-313's shape (seeds 701-714: hf and sf, `--clut`, `--runs 40 / 200`, `--akernel`, `--big --spread`, one with `PS2X_GS_HW_RECSET=old`), 06:40-07:51 | 13 | 420,000 | 244,104 | 116,723 (828,016, 181,594) | 8,495 | 62,922 | **0** |
+| `--stack` (seeds 720 timed, 721-725: hf, one sf, one with `--clut`, one with `--runs 40`), 08:1x-08:20 | 6 | 106,000 | 104,367 | 837 | 105 | 740 | **0** |
+| **total** | 19 | **526,000** | **348,471** | | | | **0** |
+
+In the `--stack` runs, blocks reached 140-201 boxes in HF passes (the SF run broke at 128, as it should). 9,446,422
+pixel-primitive pairs were redrawn in soft float after a deferral (seeds 721-725). The ER-313-shape runs never built a
+block over 7 boxes, which is why `--stack` was added. All runs were `--hw --xfer`, Hardware against Software (seed 703: `--akernel`,
+against the CPU kernel), one GPU job, the watchdog armed.
+
+**Negative controls** (`game_build\out\neg`; plants switched by `PS2X_ER305_PLANT`, which existed only there; the
+source was restored afterwards and checked by SHA-1, efe42098; `neg_results.txt`). The gated variants switch on only
+after the start-up self-test, to show what else catches them. Title capture `er276\gs_20261128_203143_0` (64 real stale
+reads); fuzz seed 600 `--clut --runs 40 --mx game`, 3,000 steps, compared every 5:
+
+| Plant | Start-up self-test | Title capture (gated) | Fuzz (gated) |
+|---|---|---|---|
+| none | passes | = live (479747a7...), 64 reads from the copy, 64 stale | 0 differences |
+| N1 the stale set's write rule dropped | **refuses** (Hardware does not start) | **caught**: 76009622..., 0 reads from the copy | **caught**, step 2,509 (CLUT state) |
+| N2 a CLUT load empties the stale set | passes | not caught | **caught**, step 2,509 |
+| N3 the lead keys zeroed (F1) | **refuses** | **caught**: 76009622... | not caught in 3,000 steps |
+
+### 43.6 Replay matrix (07:51-08:15, the patch-34 build, one GPU job)
+
+`er142_gs_replay` over all 34 readable captures:
+- Software and Hardware (HF, parallel CLUT, early submission, the stale set, cap 256) in every setting
+  (`PS2X_GS_THREAD` 0 / 1 / check x sprite flip 1 / 0 x exact constant 1 / 0, plus `PS2X_GS_RASTER=0`);
+- per capture, one default-settings replay of each of: patch 33's record tracking (`hwold`), the sync submission, the
+  SF raster and the serial CLUT loads.
+
+1,020 replays (`matrix.txt`, `matrix_agg.txt`):
+
+| Result | Count |
+|---|---|
+| Hardware / Software pairs with the same end-VRAM SHA-256 and presented-frames digest | **442 of 442** |
+| Hardware with `PS2X_GS_HW_RECSET=old` / sync / SF / serial CLUT against Software | **34 / 34** each |
+| Check-mode replays with a mismatch | 0 of 272 |
+| Settings where thread modes disagree | 0 |
+| Software against ER-304's matrix | 442 of 442 equal (Software unchanged) |
+| Hardware against ER-304's Hardware | 442 of 442 equal |
+| Latch mismatches against the live run | only ER-274's known ones (`gs_20261128_145024_2`, `gs_20261129_173512_0` with patch 24 off), on both renderers |
+
+Besides the matrix: every profile replay in this card ended with the before build's end VRAM, and every timing replay
+with Software's (34 captures each run).
+
+### 43.7 Speed
+
+`scripts/timing.sh`: default settings (GS thread on), 3 replays each, 06:33-06:36, the GPU otherwise idle (0% before).
+Before = ER-304's shipped exe (`pre\`), after = patch 34 (with patch 33's tracking as a third column). GPU busy and
+passes are per replay; every column ended with Software's end VRAM and frames digest on all 34 captures
+(`speed_table.txt`).
+
+| Capture | Software ms | Before: Hardware ms (GPU busy), passes | After: Hardware ms (GPU busy), passes | GPU busy after / before |
+|---|---|---|---|---|
+| ER-141 corridor | 36.1 | 34.5 (7.5), 32 | 33.1 (6.5), 16 | 0.87 |
+| ER-141 beach | 38.9 | 39.7 (14.8), 91 | 38.0 (10.8), 34 | 0.73 |
+| ER-270 beach 1 | 45.1 | 38.8 (10.1), 51 | 37.1 (7.5), 19 | 0.74 |
+| ER-270 beach 2 | 45.7 | 43.4 (13.8), 83 | 42.7 (10.1), 30 | 0.73 |
+| ER-270 beach 5 | 35.9 | 27.3 (10.9), 62 | 26.6 (7.9), 23 | 0.73 |
+| ER-270 beach 6 | 20.5 | 27.8 (15.4), 103 | 26.4 (13.9), 47 | 0.90 |
+| story picture to cutscene | 45.2 | 42.3 (18.0), 111 | 39.6 (13.4), 28 | 0.74 |
+| cutscene (ship) | 39.5 | 37.7 (19.7), 121 | 37.2 (15.0), 32 | 0.76 |
+| cutscene (Cain in the boat) | 65.1 | 41.9 (20.6), 116 | 38.3 (11.6), 23 | 0.56 |
+| cutscene start | 49.9 | 46.1 (17.2), 107 | 46.3 (12.7), 25 | 0.74 |
+| cutscene (boat) | 61.6 | 38.8 (21.6), 131 | 36.6 (15.4), 41 | 0.71 |
+| ER-280 cutscene 1 | 70.8 | 48.0 (19.6), 115 | 46.4 (12.4), 28 | 0.63 |
+| ER-280 cutscene 2 | 51.6 | 41.4 (21.3), 113 | 38.3 (11.8), 20 | 0.56 |
+| beach (ER-276) | 31.5 | 21.9 (9.5), 49 | 21.3 (6.6), 17 | 0.70 |
+| ER-142 corridor | 48.5 | 51.7 (14.1), 41 | 53.0 (13.1), 26 | 0.93 |
+| pause Options | 12.9 | 81.3 (77.1), 173 | 81.1 (76.9), 173 | 1.00 |
+| Agetec movie | 341.1 | 303.7 (107.8), 40 | 306.7 (108.0), 40 | 1.00 |
+
+**What it means.**
+- **GPU time** is down 10-44% on every gameplay and cutscene capture. It is now 0.10-0.68x Software's replay time on
+  the 25 gameplay / cutscene / in-game menu captures (before 0.10-0.75x).
+- **Replay time** (host and GPU) barely moves (-5% to +2%). A replay is bound by the GS thread's host work, which is
+  ER-316's: ER-280 measured about 0.7 us per primitive of host time, and a replay does not overlap game work.
+- **Live**, the effect should show where the GPU was the bound (the cutscene's heavier part, spike 41.6), but the game
+  thread caps that at 30 FPS. Not run live (LuciDin holds live runs).
+- **Still unchanged:** the movies, the logo and the three menus. Their time is uploads (43.8).
+
+### 43.8 What bounds the Hardware renderer now
+
+| Where | Bound | Reading |
+|---|---|---|
+| gameplay / cutscene GPU | the HF raster (167 of 240 ms over the 25 captures) | the next GPU lever; ER-281 noted 128 registers and two workgroups per SM (not tuned) |
+| per-pass fixed | the blob copy, 22.9 ms over the 25 captures (512-byte records; draw states not deduplicated, design 5.2's proposal) | Unconfirmed: dedup would roughly halve it |
+| menus (memory-card load 15.7 ms, pause Options 77 ms, ER-142 menu 2 41 ms GPU) | uploads: 161 of pause Options' 224 uploads take ER-277's ordered path (one invocation per command: the rectangle is not pixel-disjoint) | settles spike 42.6's Unconfirmed per-pass reading |
+| movies (108-110 ms GPU for 40 frames) | uploads (22,520 upload dispatches, 95 ms) | the same path |
+| replay time | the GS thread's host work | ER-316 |
+
+### 43.9 GPU safety
+
+- **Dry runs first.** A CPU-only dry run of all 34 captures came before each new build's first GPU run (before, S1,
+  caps 256-1,024, P2), and one of `--stack` before its first. The estimates are in 43.3.
+- **One GPU job at a time.** No `nvlddmkm` event during the card; no `VK_ERROR_DEVICE_LOST` in any log.
+- **The watchdog was not running for the first GPU work (06:21-06:24).** The first launch exited at once (its `-Since`
+  argument). The smoke run and the two full profile runs, about 70 replays and one job at a time, ran without it. Found
+  at 06:24 and checked: 0 driver events since midnight, 0 lost devices in the logs. Relaunched with a plain date string,
+  proven to fire by a planted log line (06:25:56), re-armed 06:26:09, and checked alive before every GPU job after that.
+- **Measured against the estimates:** worst HF tile dispatch 1.4 ms (estimated at least 25.6); worst `gs_tile_defer`
+  50.8 ms (estimated 201.9).
+
+### 43.10 Files
+
+- Recomp: `patches/er305_gs_pass_costs.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 34,
+  `tools/recomp/ER-305_gs_pass_costs.md`, this section, a line in `docs/gs_compute_design.md` 4.5.
+- Patch 34's files (in `game_build\ps2xRuntime`): `src/lib/gs/gpu/gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`,
+  `tools/er276_gs_fuzz.cpp`.
+- Outside git, in `C:\rs\recomp\work_er305\`:
+  - `a\` the files before (`a_sha1.txt`), `pre\` the exes before, `ref\` and `draft\` (the design-time copies);
+  - `scripts\`: build, build_neg, watchdog, dry_all, prof, profsum, costtable, passes, timing, speed_table, matrix,
+    agg, fuzz_campaign, chain, plant, make_patch, edit_p2, edit_fuzz 1-4;
+  - `logs\` (`dry\`, `prof\`, `timing1\`, `timing2\`, `neg\`, the run logs, the watchdog's output), `fuzz_logs\`;
+  - results: `dry_*.txt`, `prof_*.txt`, `cost_table.txt`, `timing_*.txt`, `speed_table.txt`, `matrix.txt`,
+    `matrix_agg.txt`, `fuzz_campaign*.txt`, `fuzz_table_raw.txt`, `neg_results.txt`;
+  - `er305_gs_pass_costs.patch`, `NOTES.md`.
+- `game_build`: patch 34 applied; the replay tool, fuzzer and game exe rebuilt (08:20; Software the default).
+
+### 43.11 Not verified / Unconfirmed / Unofficial
+
+- **Live in Hardware** (LuciDin holds live runs; ER-315).
+- **Fuzz coverage at the exact cap.** No fuzz run reached exactly 256 boxes on a block (the most was 201); the captures
+  reach 256 and are equal in the matrix.
+- **The fuzzer misses one plant on its own.** N3 (zeroed lead keys) is caught only by the self-test and the title
+  capture, not by 3,000 fuzz steps.
+- **Estimates.** The HF estimate (0.1 ms per primitive-pixel) and the defer bound are measured on one GPU (RTX 3050,
+  driver 610.47) with the GPU otherwise idle.
+- **The per-command profile** attributes barrier waits to the command after them. Its kinds sum to within 3.2% (median 1.0%)
+  of the GPU busy figure of a separate timing run.
+- **Unofficial labels:** `PS2X_GS_HW_RECSET`, `PS2X_GS_HW_BLOCKCAP_HF`, `PS2X_GS_HW_CMDPROF`, stale set, `--stack`,
+  `PS2X_ER305_PLANT` (negative-control tree only), `VkHost::reserve`, the `[er305]` lines.

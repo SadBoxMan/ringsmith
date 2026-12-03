@@ -1,0 +1,750 @@
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-03 08:20:14.395464100 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-03 08:20:14.427035900 -0500
+@@ -449,6 +449,20 @@
+             }
+             L << "[er279] GPU timestamps: " << (m_queries ? "on" : "off (the queue has none)") << " (period "
+               << pp.limits.timestampPeriod << " ns, " << bits << " bits)\n";
++            // ER-305 (diagnostic): PS2X_GS_HW_CMDPROF=1, a timestamp after every command (its own pool)
++            const char *cp = std::getenv("PS2X_GS_HW_CMDPROF");
++            if (cp && cp[0] == '1' && m_queries && !dryRun())
++            {
++                VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
++                qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
++                qpi.queryCount = kProfPerSlot * kCmdRing;
++                if (vkCreateQueryPool(m_device, &qpi, nullptr, &m_prof) == VK_SUCCESS)
++                {
++                    m_profOn = true;
++                    m_profKind.assign(static_cast<size_t>(kProfPerSlot) * kCmdRing, 0u);
++                }
++                L << "[er305] command profile: " << (m_profOn ? "on" : "off (no query pool)") << "\n";
++            }
+         }
+ 
+         if (!createBuffer(vram, kVramBytes, 0, false, why) || !createBuffer(tables, kTableWords * 4u, 0, false, why) ||
+@@ -697,6 +711,7 @@
+     void VkHost::shutdown()
+     {
+         printTiming(); // ER-278
++        printProfile(); // ER-305
+         if (m_device)
+         {
+             vkDeviceWaitIdle(m_device);
+@@ -728,6 +743,10 @@
+             if (m_queries) // ER-279
+                 vkDestroyQueryPool(m_device, m_queries, nullptr);
+             m_queries = VK_NULL_HANDLE;
++            if (m_prof) // ER-305
++                vkDestroyQueryPool(m_device, m_prof, nullptr);
++            m_prof = VK_NULL_HANDLE;
++            m_profOn = false;
+             vkDestroyDevice(m_device, nullptr);
+             m_device = VK_NULL_HANDLE;
+             m_cmdPool = VK_NULL_HANDLE;
+@@ -758,6 +777,7 @@
+             }
+             wait(m_cmdValue[m_cmdIndex]); // that buffer's previous submission is finished
+             collectTs(m_cmdIndex);        // ER-279: its GPU time
++            profCollect(m_cmdIndex);      // ER-305 (diagnostic)
+             VkCommandBuffer c = m_cmds[m_cmdIndex];
+             vkResetCommandBuffer(c, 0);
+             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+@@ -769,6 +789,12 @@
+                 vkCmdResetQueryPool(c, m_queries, 2u * m_cmdIndex, 2u);
+                 vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_queries, 2u * m_cmdIndex);
+             }
++            if (m_profOn) // ER-305 (diagnostic): this buffer's start
++            {
++                vkCmdResetQueryPool(c, m_prof, kProfPerSlot * m_cmdIndex, kProfPerSlot);
++                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_prof, kProfPerSlot * m_cmdIndex);
++                m_profN[m_cmdIndex] = 1u;
++            }
+             m_recording = true;
+             m_commands = 0;
+         }
+@@ -873,6 +899,7 @@
+             vkCmdPushConstants(c, m_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes, push);
+         vkCmdDispatch(c, groups, 1, 1);
+         ++m_commands;
++        profMark(p); // ER-305 (diagnostic)
+         // ER-278: the submission budget. Estimated cost: an ordered draw (gs_draw, one invocation) 0.25 ms per pixel of
+         // its range (PS2X_GS_HW_TIMING measured about 0.2 ms; whole primitives, i.e. lines, points and the self-test's
+         // small ones, 50 ms); any other dispatch 5 ms (the worst measured: ER-277's ordered clear 95 ms, rare; parallel
+@@ -943,6 +970,7 @@
+             vkCmdPushConstants(c, m_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes, push);
+         vkCmdDispatchIndirect(c, args.buf, argsOff);
+         ++m_commands;
++        profMark(p); // ER-305 (diagnostic)
+         m_pendingMs += estMs;
+         if (m_pendingMs > kSubmitBudgetMs && !dt.on)
+             submit();
+@@ -989,6 +1017,8 @@
+         VkBufferCopy bc{srcOff, dstOff, bytes};
+         vkCmdCopyBuffer(c, src.buf, dst.buf, 1, &bc);
+         ++m_commands;
++        profMark(dst.buf == pass.buf ? kProfCopyPass : dst.buf == vram.buf ? kProfCopyVram
++                 : dst.buf == readback.buf ? kProfCopyReadback : kProfCopyOther); // ER-305 (diagnostic)
+     }
+ 
+     void VkHost::fill(const Buf &dst, VkDeviceSize off, VkDeviceSize bytes, uint32_t value)
+@@ -1004,6 +1034,7 @@
+         barrier();
+         vkCmdFillBuffer(c, dst.buf, off, bytes, value);
+         ++m_commands;
++        profMark(dst.buf == pass.buf ? kProfFillPass : dst.buf == scratch.buf ? kProfFillScratch : kProfFillOther); // ER-305
+     }
+ 
+     uint64_t VkHost::submit()
+@@ -1037,6 +1068,7 @@
+             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_queries, 2u * m_cmdIndex + 1u);
+             m_cmdTs[m_cmdIndex] = true;
+         }
++        m_profPending[m_cmdIndex] = m_profOn && m_profN[m_cmdIndex] > 1u; // ER-305 (diagnostic)
+         vkEndCommandBuffer(c);
+         const uint64_t value = ++m_timelineValue;
+         VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+@@ -1123,10 +1155,91 @@
+         submitAndWait();
+         // the slots in submission order, oldest first
+         for (uint32_t k = 1; k <= kCmdRing; ++k)
++        {
+             collectTs((m_cmdIndex + k) % kCmdRing);
++            profCollect((m_cmdIndex + k) % kCmdRing); // ER-305 (diagnostic)
++        }
+         return m_gpuNs / 1.0e6;
+     }
+ 
++    // ER-305 (diagnostic, PS2X_GS_HW_CMDPROF): after a command, a timestamp at the bottom of the pipe (written once every
++    // earlier command of the queue has finished) and the command's kind
++    void VkHost::profMark(uint32_t kind)
++    {
++        if (!m_profOn)
++            return;
++        VkCommandBuffer c = m_cmds[m_cmdIndex];
++        const uint32_t n = m_profN[m_cmdIndex];
++        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_prof, kProfPerSlot * m_cmdIndex + n);
++        m_profKind[static_cast<size_t>(kProfPerSlot) * m_cmdIndex + n] = static_cast<uint16_t>(kind);
++        m_profN[m_cmdIndex] = n + 1u;
++        if (n + 1u >= kProfPerSlot)
++            submit(); // the slots of this buffer are used up: it goes to the GPU now (the order stays)
++    }
++
++    // ER-305: one finished command buffer's per-command times (slots in submission order, as collectTs)
++    void VkHost::profCollect(uint32_t slot)
++    {
++        if (!m_profOn || !m_profPending[slot])
++            return;
++        m_profPending[slot] = false;
++        if (m_lost || m_cmdValue[slot] == 0u)
++            return;
++        const uint32_t n = m_profN[slot];
++        static std::vector<uint64_t> ts;
++        ts.assign(n, 0u);
++        if (vkGetQueryPoolResults(m_device, m_prof, kProfPerSlot * slot, n, n * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
++                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS)
++            return;
++        uint64_t prev = std::max(ts[0] & m_tsMask, m_profLastEnd);
++        for (uint32_t i = 1; i < n; ++i)
++        {
++            const uint64_t t = ts[i] & m_tsMask;
++            const uint32_t kind = m_profKind[static_cast<size_t>(kProfPerSlot) * slot + i];
++            if (t > prev)
++            {
++                m_profMs[kind] += static_cast<double>(t - prev) * m_tsPeriodNs / 1.0e6;
++                prev = t;
++            }
++            ++m_profCount[kind];
++        }
++        m_profLastEnd = std::max(m_profLastEnd, prev);
++    }
++
++    void VkHost::profReset()
++    {
++        for (uint32_t k = 0; k < kProfKinds; ++k)
++        {
++            m_profMs[k] = 0.0;
++            m_profCount[k] = 0u;
++        }
++    }
++
++    // ER-305: the summary, one line per kind with commands (GPU ms from the end of the command before)
++    void VkHost::printProfile()
++    {
++        if (!m_profOn)
++            return;
++        gpuMs(); // everything recorded runs and is collected
++        static const char *kOther[kProfKinds - kPipeCount] = {"copy into the pass buffer", "copy into local memory",
++                                                              "copy into the readback buffer", "copy (other)",
++                                                              "fill of the pass buffer", "fill of scratch", "fill (other)"};
++        double total = 0.0;
++        uint64_t cmds = 0u;
++        for (uint32_t k = 0; k < kProfKinds; ++k)
++        {
++            total += m_profMs[k];
++            cmds += m_profCount[k];
++        }
++        std::fprintf(stderr, "[er305] command profile: %llu commands, %.3f ms\n", static_cast<unsigned long long>(cmds), total);
++        for (uint32_t k = 0; k < kProfKinds; ++k)
++            if (m_profCount[k])
++                std::fprintf(stderr, "[er305] profile %s: %llu, %.3f ms, mean %.2f us\n", k < kPipeCount ? kPipeNames[k] : kOther[k - kPipeCount],
++                             static_cast<unsigned long long>(m_profCount[k]), m_profMs[k],
++                             1000.0 * m_profMs[k] / static_cast<double>(m_profCount[k]));
++        profReset(); // shutdown may run twice
++    }
++
+     VkDeviceSize VkHost::stageReserve(VkDeviceSize bytes)
+     {
+         bytes = (bytes + 15u) & ~VkDeviceSize(15u);
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-03 08:20:14.259182300 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-03 08:20:14.285851000 -0500
+@@ -83,6 +83,7 @@
+         void resetStats() // ER-279: GPU time and the worst estimate count from here (after the start-up self-test)
+         {
+             gpuMs();
++            profReset(); // ER-305: the command profile counts from here too
+             m_gpuNs = 0.0;
+             m_worstEst = 0.0;
+             m_submitsSinceReset = 0; // ER-280: PS2X_GS_HW_FORCE_LOST counts from here
+@@ -90,6 +91,12 @@
+             m_ringWaits = m_ringWaitNs = m_stageWraps = m_stageWrapWaits = m_stageWaitNs = 0; // ER-280: so do the ring counters
+         }
+         void barrier();
++        // ER-305: submit what is recorded first if a command estimated at estMs would carry it past the budget
++        void reserve(double estMs)
++        {
++            if (m_pendingMs > 0.0 && m_pendingMs + estMs > kSubmitBudgetMs)
++                submit();
++        }
+         void copy(const Buf &src, VkDeviceSize srcOff, const Buf &dst, VkDeviceSize dstOff, VkDeviceSize bytes);
+         void fill(const Buf &dst, VkDeviceSize off, VkDeviceSize bytes, uint32_t value);
+         bool recording() const { return m_recording && m_commands != 0u; }
+@@ -122,6 +129,7 @@
+         VkDeviceSize stageReserve(VkDeviceSize bytes); // aligned to 16
+         static uint32_t groupsFor(uint64_t items, uint32_t local = 64u, uint32_t maxGroups = 4096u);
+         void printTiming(); // ER-278: PS2X_GS_HW_TIMING summary (er277_vk.cpp)
++        void printProfile(); // ER-305: PS2X_GS_HW_CMDPROF summary (er277_vk.cpp)
+         static bool dryRun(); // ER-278: PS2X_GS_HW_DRYRUN (no GPU work; commands written to a file)
+ 
+     private:
+@@ -177,5 +185,33 @@
+         double m_gpuNs = 0.0;
+         void collectTs(uint32_t slot);
+         void dispatchImpl(Pipe p, const void *push, uint32_t pushBytes, uint32_t groups, double estMs);
++        // ER-305 (diagnostic, off by default): PS2X_GS_HW_CMDPROF=1. A timestamp (bottom of pipe) after every command of
++        // the normal stream, in a query pool of its own; a command's GPU time is the time from the previous command's end
++        // to its own end (its barrier wait included), summed per kind. Results cannot change: only timestamps are added,
++        // and a command buffer whose timestamp slots run out is submitted at once (when work runs, never what or in which
++        // order: one queue, a full barrier before every command).
++        enum ProfKind : uint32_t
++        {
++            kProfCopyPass = kPipeCount, // a copy into the pass buffer (binding 7: the pass blob)
++            kProfCopyVram,              // a copy into local memory (page pushes)
++            kProfCopyReadback,          // a copy into the readback buffer
++            kProfCopyOther,
++            kProfFillPass,
++            kProfFillScratch,
++            kProfFillOther,
++            kProfKinds
++        };
++        static constexpr uint32_t kProfPerSlot = 2048u;
++        VkQueryPool m_prof = VK_NULL_HANDLE;
++        bool m_profOn = false;
++        uint32_t m_profN[kCmdRing]{};     // timestamps written in the slot's command buffer (0: its start)
++        bool m_profPending[kCmdRing]{};   // submitted with timestamps, not yet collected
++        std::vector<uint16_t> m_profKind; // kCmdRing x kProfPerSlot: the kind of the command each timestamp ends
++        double m_profMs[kProfKinds]{};
++        uint64_t m_profCount[kProfKinds]{};
++        uint64_t m_profLastEnd = 0;
++        void profMark(uint32_t kind);
++        void profCollect(uint32_t slot);
++        void profReset();
+     };
+ }
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 08:20:14.095453000 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 08:20:14.126927600 -0500
+@@ -92,13 +92,12 @@
+         constexpr VkDeviceSize kRbFlag = 6u << 20; // free readback space between the cache record and kRbL2h
+ 
+         // ER-279: passes (design 5.1-5.3). The pass buffer (binding 7): the blob of a pass (primitive records, tile
+-        // headers, tile lists, the stale-lead candidate table, the texture page set) from word 0, the per-primitive
+-        // last-read keys and lead keys at fixed words after it.
++        // headers, tile lists, the stale-lead candidate table, the texture page set) from word 0, then (ER-305: in the same
++        // copy; ER-279 had them at fixed words 7 Mi on, filled separately) the per-primitive last-read keys and lead keys.
+         constexpr uint32_t kPrimWords = 128u;       // gs_tile.comp: record 0..95, set-up 96..115, CLUT 116, box 117..120
+         constexpr uint32_t kPassMaxPrims = 16384u;
+-        constexpr uint32_t kPassLastWord = 7u << 20;
+-        constexpr uint32_t kPassLeadKeyWord = kPassLastWord + kPassMaxPrims;
+-        constexpr uint64_t kPassBlobMaxWords = kPassLastWord;
++        constexpr uint64_t kPassBlobMaxWords = 7u << 20; // the blob's budget (ER-279's value): the keys still fit after it
++        static_assert(kPassBlobMaxWords + 2u * kPassMaxPrims <= VkHost::kPassBytes / 4u, "ER-305: blob and keys in binding 7");
+         constexpr uint32_t kTileShift = 5u;          // 32 x 32 tiles
+         constexpr uint32_t kTilesX = 2048u >> kTileShift;
+         constexpr uint32_t kTiles = kTilesX * kTilesX;
+@@ -130,6 +129,16 @@
+         constexpr double kLanes = 2560.0;
+         constexpr uint32_t kBlockCap = 128u; // PS2X_GS_HW_BLOCKCAP (diagnostic) can lower it
+         constexpr double kTileDispatchMs = 120.0;
++        // ER-305: hardware-float passes. The HF tile raster measured at most 0.9 ms per dispatch with 128 boxes on a
++        // block (PS2X_GS_HW_TIMING, five gameplay / cutscene captures, about 0.007 ms per primitive-pixel); kPixMsHf /
++        // kLaneMsHf keep ten times or more of margin. Such a pass may have kBlockCapHf boxes on a block; its gs_tile_defer
++        // dispatch (soft float from a deferred primitive on) keeps the soft-float bound kPixMs x boxes, so the throughput
++        // share of one dispatch is held to kSubmitMs minus that bound (at least 20 ms) and every dispatch of the pass is
++        // submitted on its own when it would carry the pending work past kSubmitMs (VkHost::reserve).
++        constexpr double kPixMsHf = 0.1;
++        constexpr double kLaneMsHf = 0.005;
++        constexpr uint32_t kBlockCapHf = 256u; // PS2X_GS_HW_BLOCKCAP_HF (diagnostic) can lower it
++        constexpr double kSubmitMs = 300.0;    // VkHost's submission budget
+         constexpr uint32_t kPassMaxCluts = 512u; // CLUT versions a pass may still read (1,024 slots)
+         constexpr uint64_t kLeadMaxPix = 16u << 20; // the stale-lead finder's pixels per pass (64 per invocation at most)
+         // ER-279: ER-277's ordered (one-invocation) clears, uploads and copies, in ranges of this many items per
+@@ -680,6 +689,7 @@
+         void passEventDone(bool clut, const std::array<uint64_t, 8> &pages);
+         uint64_t m_breaks[kBrCount]{};
+         uint32_t m_blockCap = kBlockCap; // ER-279
++        uint32_t m_blockCapHf = kBlockCapHf; // ER-305: hardware-float passes
+         bool m_arithHf = false;           // ER-281: PS2X_GS_HW_ARITH=hf (the tile raster in hardware float)
+         bool m_zPagesZte = false;         // ER-304: PS2X_GS_HW_ZPAGES=zte (Z pages whenever ZTE is set, patch 32's rule)
+         bool m_clutPar = true;            // ER-313: CLUT loads as one workgroup (PS2X_GS_HW_CLUT=serial: ER-277's one invocation)
+@@ -740,20 +750,60 @@
+         // memory for its page (or it holds no page); m_recPages: a superset of the pages it can be on while fresh.
+         // Any write to one of those pages makes it possibly stale (recNoteWrite, from markGpu / markHost); TEXFLUSH and
+         // Reset make it fresh again (no page); LoadCaptureState makes it unknown.
++        // ER-305: the stale set (default; PS2X_GS_HW_RECSET=old keeps ER-278's tracking above for A / B). m_recStale: a
++        // superset of the pages the record can be on WHILE STALE (within m_recPages): a write adds the written pages
++        // that are in m_recPages; a CLUT load, which reads every one of its entries, leaves the record on its last
++        // entry's page (a miss) or on P0, which is then the page of every entry, so m_recPages becomes the load's pages
++        // and m_recStale keeps only those of its pages it had (stale only if nothing missed). A primitive or CLUT load
++        // may meet a stale record only if its pages meet m_recStale; m_recStale empty is "fresh".
+         bool m_recFresh = true;
+         std::array<uint64_t, 8> m_recPages{};
++        bool m_recSet = true;                   // ER-305: the stale set (false: PS2X_GS_HW_RECSET=old)
++        std::array<uint64_t, 8> m_recStale{};   // ER-305
++        std::array<uint64_t, 8> m_recPagesOld{}; // ER-305: ER-278's m_recPages, kept for PS2X_GS_HW_RECSET=old
+         void recNoteWrite(const std::array<uint64_t, 8> &pages)
+         {
+             for (size_t i = 0; i < 8u; ++i)
+-                if ((pages[i] & m_recPages[i]) != 0u)
++            {
++                if ((pages[i] & m_recPagesOld[i]) != 0u)
+                     m_recFresh = false;
++                m_recStale[i] |= pages[i] & m_recPages[i]; // ER-305
++            }
+         }
+         void recSetNone()
+         {
+             m_recFresh = true;
+             m_recPages.fill(0ull);
++            m_recStale.fill(0ull);    // ER-305
++            m_recPagesOld.fill(0ull); // ER-305
+             m_recLoadPending = false;
+         }
++        // ER-305: may a read of these pages meet a stale record? (ER-278's test with PS2X_GS_HW_RECSET=old)
++        bool recMaybeStale(const std::array<uint64_t, 8> &pages) const
++        {
++            if (!m_recSet)
++                return !m_recFresh && anyBit(pages, m_recPagesOld);
++            return anyBit(pages, m_recStale);
++        }
++        bool recFreshNow() const // ER-305: for the pass log
++        {
++            if (!m_recSet)
++                return m_recFresh;
++            for (uint64_t v : m_recStale)
++                if (v != 0u)
++                    return false;
++            return true;
++        }
++        // ER-305: a CLUT load (it reads every entry: see above)
++        void recAfterClut(const std::array<uint64_t, 8> &pages)
++        {
++            for (size_t i = 0; i < 8u; ++i)
++            {
++                m_recPagesOld[i] |= pages[i];
++                m_recPages[i] = pages[i];
++                m_recStale[i] &= pages[i];
++            }
++        }
+         // LoadCaptureState's record, compared with local memory once the frontend has written the mirror
+         bool m_recLoadPending = false;
+         uint32_t m_recLoadBase = 0u;
+@@ -761,7 +811,10 @@
+         void recAddPages(const std::array<uint64_t, 8> &pages)
+         {
+             for (size_t i = 0; i < 8u; ++i)
++            {
+                 m_recPages[i] |= pages[i];
++                m_recPagesOld[i] |= pages[i]; // ER-305
++            }
+         }
+ 
+         GSTransferCommand m_transfer{};
+@@ -927,6 +980,10 @@
+                 m_recFresh = std::memcmp(m_host + b, m_recLoadBytes.data(), kPageBytes) == 0;
+                 m_recPages.fill(0ull);
+                 m_recPages[(b >> 13) >> 6] |= 1ull << ((b >> 13) & 63u);
++                m_recPagesOld = m_recPages; // ER-305
++                m_recStale.fill(0ull);
++                if (!m_recFresh)
++                    m_recStale = m_recPages;
+             }
+         }
+     }
+@@ -1293,8 +1350,18 @@
+                "\n";
+         log += std::string("[er279] page cells of page-aligned bases stay in their page: ") + (alignedNoSpill() ? "yes" : "no") + "\n";
+         if (const char *bc = std::getenv("PS2X_GS_HW_BLOCKCAP")) // ER-279 (diagnostic): a lower per-pixel work bound
+-            m_blockCap = static_cast<uint32_t>(std::max(1, std::min(static_cast<int>(kBlockCap), std::atoi(bc))));
++        {
++            // ER-305: a CPU-only dry run (no GPU work) may count passes with a higher one (up to 4,096)
++            const int capMax = VkHost::dryRun() ? 4096 : static_cast<int>(kBlockCap);
++            m_blockCap = static_cast<uint32_t>(std::max(1, std::min(capMax, std::atoi(bc))));
++        }
+         log += "[er279] most primitive boxes on one 8 x 8 block of a pass: " + std::to_string(m_blockCap) + "\n";
++        if (const char *bc = std::getenv("PS2X_GS_HW_BLOCKCAP_HF")) // ER-305 (diagnostic): the same for hardware-float passes
++        {
++            const int capMax = VkHost::dryRun() ? 4096 : static_cast<int>(kBlockCapHf);
++            m_blockCapHf = static_cast<uint32_t>(std::max(1, std::min(capMax, std::atoi(bc))));
++        }
++        log += "[er305] most primitive boxes on one 8 x 8 block of a hardware-float pass: " + std::to_string(m_blockCapHf) + "\n";
+         // ER-281: the tile raster's arithmetic (Unofficial switch name): sf (default: ER-279's soft float, the reference)
+         // or hf (hardware float where proven, soft float for the rest, docs/gs_compute_design.md 4.2)
+         if (const char *ar = std::getenv("PS2X_GS_HW_ARITH"); ar && std::strcmp(ar, "hf") == 0)
+@@ -1324,6 +1391,12 @@
+         log += std::string("[er304] Z pages: ") +
+                (m_zPagesZte ? "whenever ZTE is set (patch 32's rule)" : "only when Z is read or written (ZTST GEQUAL / GREATER, or ZMSK 0)") +
+                "\n";
++        // ER-305: what the host knows of the page cache record (Unofficial switch name): the stale set (default) or old
++        // (ER-278's: any write to a page the record may be on makes every such page suspect until TEXFLUSH)
++        if (const char *rs = std::getenv("PS2X_GS_HW_RECSET"); rs && std::strcmp(rs, "old") == 0)
++            m_recSet = false;
++        log += std::string("[er305] page cache record tracking: ") +
++               (m_recSet ? "stale set (a CLUT load narrows it)" : "old (ER-278's)") + "\n";
+         // ER-280: when recorded work goes to the GPU (Unofficial switch name PS2X_GS_HW_SUBMIT)
+         m_submitEarly = submitEarlyFromEnv();
+         log += std::string("[er280] submission: ") +
+@@ -1593,7 +1666,7 @@
+         {
+             const uint32_t groups = VkHost::groupsFor(pixels);
+             // the stale check only when the host cannot prove the record fresh (or its page outside the texture set)
+-            const bool check = texReads && !m_recFresh && anyBit(tp, m_recPages);
++            const bool check = texReads && recMaybeStale(tp); // ER-305: the stale set
+             bool gpuDecides = check; // the GPU picks the path (conditional dispatches) ...
+             bool stale = false;
+             if (check)
+@@ -1655,7 +1728,11 @@
+             {
+                 recAddPages(tp);
+                 if (anyBit(tp, written)) // feedback: the copy taken at a miss may be written later in the primitive
++                {
+                     m_recFresh = false;
++                    for (size_t i = 0; i < 8u; ++i) // ER-305: the stale set (markGpu adds the same again)
++                        m_recStale[i] |= tp[i] & written[i];
++                }
+             }
+         }
+         return written;
+@@ -1788,7 +1865,7 @@
+             markGpu(recordDraw(rec, false));
+             if (passLog())
+             {
+-                std::fprintf(stderr, "[er279 pass] per-primitive path: path %u, fresh after %d\n", m_lastPath, m_recFresh ? 1 : 0);
++                std::fprintf(stderr, "[er279 pass] per-primitive path: path %u, fresh after %d\n", m_lastPath, recFreshNow() ? 1 : 0);
+                 // ER-304 (diagnostic): which check refused it, and the numbers behind it
+                 auto cnt = [](const std::array<uint64_t, 8> &a) {
+                     int n = 0;
+@@ -1892,9 +1969,11 @@
+                 const uint64_t boxPix0 = (static_cast<uint64_t>(x1 - x0) + 1u) * (static_cast<uint64_t>(y1 - y0) + 1u);
+                 bool over = Q.n + 1u > kPassMaxPrims || blob > kPassBlobMaxWords || Q.clutLoads >= kPassMaxCluts ||
+                             (texReads && Q.candTotal + boxPix0 > kLeadMaxPix);
++                // ER-305: a hardware-float pass (or one this primitive makes one) has the higher bound
++                const uint32_t cap = (m_arithHf && (Q.hfMode != 0u || hfModeCls != 0u)) ? m_blockCapHf : m_blockCap;
+                 for (uint32_t by = by0; by <= by1 && !over; ++by)
+                     for (uint32_t bx = bx0; bx <= bx1 && !over; ++bx)
+-                        over = Q.blocks[by * kBlocksX + bx] + 1u > m_blockCap;
++                        over = Q.blocks[by * kBlocksX + bx] + 1u > cap;
+                 if (over)
+                     why = kBrBudget;
+             }
+@@ -1931,7 +2010,7 @@
+         const uint64_t boxPix = (static_cast<uint64_t>(x1 - x0) + 1u) * (static_cast<uint64_t>(y1 - y0) + 1u);
+         if (texReads)
+         {
+-            if (!m_recFresh && anyBit(tp, m_recPages))
++            if (recMaybeStale(tp)) // ER-305: the stale set
+             {
+                 Q.lead = true; // the record may be stale and this primitive may read its page
+                 ++m_st.leadPrims;
+@@ -1948,7 +2027,7 @@
+         }
+         if (passLog())
+             std::fprintf(stderr, "[er279 pass] admit #%u %s tex %d lead %d (fresh %d) box %d..%d x %d..%d\n", idx,
+-                         sprite ? "sprite" : "tri", texReads ? 1 : 0, Q.lead ? 1 : 0, m_recFresh ? 1 : 0, x0, x1, y0, y1);
++                         sprite ? "sprite" : "tri", texReads ? 1 : 0, Q.lead ? 1 : 0, recFreshNow() ? 1 : 0, x0, x1, y0, y1);
+         for (size_t i = 0; i < 8u; ++i)
+         {
+             Q.W[i] |= written[i];
+@@ -2033,8 +2112,14 @@
+         const uint32_t candCount = static_cast<uint32_t>(Q.cands.size());
+         const uint32_t setWord = candWord + 2u * candCount;
+         const uint32_t blobWords = setWord + 16u;
++        // ER-305: the per-primitive last-read keys (0) and lead keys (0xFFFFFFFF) right after it, in the same copy (ER-279
++        // filled them at fixed words with two more commands)
++        const uint32_t lastWord = blobWords;
++        const uint32_t leadKeyWord = blobWords + n;
++        const uint32_t copyWords = blobWords + 2u * n;
+         static thread_local std::vector<uint32_t> blob;
+-        blob.assign(blobWords, 0u);
++        blob.assign(copyWords, 0u);
++        std::fill(blob.begin() + leadKeyWord, blob.end(), 0xFFFFFFFFu);
+         std::memcpy(blob.data(), Q.recs.data(), static_cast<size_t>(n) * kPrimWords * 4u);
+         uint32_t lw = listWord;
+         for (uint32_t k = 0; k < T; ++k)
+@@ -2060,18 +2145,16 @@
+             blob[setWord + 2u * k] = static_cast<uint32_t>(Q.leadSet[k]);
+             blob[setWord + 2u * k + 1u] = static_cast<uint32_t>(Q.leadSet[k] >> 32);
+         }
+-        const VkDeviceSize off = m_vk.stage(blob.data(), static_cast<VkDeviceSize>(blobWords) * 4u);
+-        m_vk.copy(m_vk.staging, off, m_vk.pass, 0, static_cast<VkDeviceSize>(blobWords) * 4u);
+-        m_vk.fill(m_vk.pass, static_cast<VkDeviceSize>(kPassLastWord) * 4u, static_cast<VkDeviceSize>(n) * 4u, 0u);
++        const VkDeviceSize off = m_vk.stage(blob.data(), static_cast<VkDeviceSize>(copyWords) * 4u);
++        m_vk.copy(m_vk.staging, off, m_vk.pass, 0, static_cast<VkDeviceSize>(copyWords) * 4u);
+         const bool lead = Q.lead && candCount != 0u;
+         if (lead)
+         {
+             // the record's state for this pass, and where its stale lead ends (both decided on the GPU)
+-            m_vk.fill(m_vk.pass, static_cast<VkDeviceSize>(kPassLeadKeyWord) * 4u, static_cast<VkDeviceSize>(n) * 4u, 0xFFFFFFFFu);
+             const uint32_t pre[6] = {0u, kLeadWord, setWord, 0u, 0u, 0u};
+             m_vk.dispatchEst(kPipePassAux, pre, sizeof(pre), 1u, 1.0);
+             const uint32_t groups = VkHost::groupsFor(candTotal);
+-            const uint32_t pl[7] = {candWord, candCount, static_cast<uint32_t>(candTotal), 0u, kLeadWord, kPassLeadKeyWord,
++            const uint32_t pl[7] = {candWord, candCount, static_cast<uint32_t>(candTotal), 0u, kLeadWord, leadKeyWord,
+                                     64u * groups};
+             const double est = kPixMs * std::ceil(static_cast<double>(candTotal) / (64.0 * groups)) +
+                                kLaneMs * static_cast<double>(candTotal) / kLanes;
+@@ -2081,6 +2164,8 @@
+         // the raster, in dispatches of tiles whose estimated total work (the throughput term) stays under
+         // kTileDispatchMs; the per-workgroup bound (serial) holds for every tile at once (they run side by side)
+         const double serial = kPixMs * Q.maxBlock;
++        // ER-305: one dispatch's throughput share, so that a soft-float estimate stays within the submission budget
++        const double throughputCap = std::min(kTileDispatchMs, std::max(20.0, kSubmitMs - serial));
+         if (m_arithHf)
+             ++(Q.hfMode != 0u ? m_st.hfPasses : m_st.sfPasses); // ER-281
+         m_st.maxBlock = std::max<uint64_t>(m_st.maxBlock, Q.maxBlock);
+@@ -2093,7 +2178,7 @@
+             while (e < T && e - k < 4096u)
+             {
+                 const double a = static_cast<double>(Q.tileArea[Q.touched[e]]);
+-                if (e > k && kLaneMs * (area + a) / kLanes > kTileDispatchMs)
++                if (e > k && kLaneMs * (area + a) / kLanes > throughputCap)
+                     break;
+                 area += a;
+                 ++e;
+@@ -2104,17 +2189,22 @@
+             {
+                 // ER-281: the raster in hardware float (the pass's rounding mode), then in soft float the pixels it left
+                 // (from their deferred primitive on), as many as the HF dispatch put on the list (indirect). The soft-float
+-                // estimate is kept for both: neither can take longer than ER-279's soft-float raster of these tiles.
++                // estimate is kept for the second: it cannot take longer than ER-279's soft-float raster of these tiles.
++                // ER-305: the first gets the hardware-float estimate; each goes into a submission of its own when it would
++                // carry the pending work past the budget (when work runs, never what or in which order).
++                const double estHf = kPixMsHf * Q.maxBlock + kLaneMsHf * area / kLanes;
+                 m_vk.fill(m_vk.scratch, static_cast<VkDeviceSize>(kHfDeferWord) * 4u, 8u, 0u);
+-                const uint32_t pc[10] = {hdrWord + 4u * k, 0u, kPassLastWord, lead ? kLeadWord : 0xFFFFFFFFu, kPassLeadKeyWord,
++                const uint32_t pc[10] = {hdrWord + 4u * k, 0u, lastWord, lead ? kLeadWord : 0xFFFFFFFFu, leadKeyWord,
+                                          kStatWord, Q.lowerBound, kHfDeferWord, kDeferListWord, kHfStatWord};
+-                m_vk.dispatchEst(Q.hfMode == 1u ? kPipeTileHfRte : kPipeTileHfRtz, pc, sizeof(pc), 4u * (e - k), est);
++                m_vk.reserve(estHf);
++                m_vk.dispatchEst(Q.hfMode == 1u ? kPipeTileHfRte : kPipeTileHfRtz, pc, sizeof(pc), 4u * (e - k), estHf);
++                m_vk.reserve(est);
+                 m_vk.dispatchIndirect(kPipeTileDefer, pc, sizeof(pc), m_vk.scratch, static_cast<VkDeviceSize>(kHfDeferWord + 1u) * 4u,
+                                       est);
+             }
+             else
+             {
+-                const uint32_t pc[7] = {hdrWord + 4u * k, 0u, kPassLastWord, lead ? kLeadWord : 0xFFFFFFFFu, kPassLeadKeyWord,
++                const uint32_t pc[7] = {hdrWord + 4u * k, 0u, lastWord, lead ? kLeadWord : 0xFFFFFFFFu, leadKeyWord,
+                                         kStatWord, Q.lowerBound};
+                 m_vk.dispatchEst(kPipeTile, pc, sizeof(pc), 4u * (e - k), est);
+             }
+@@ -2123,7 +2213,7 @@
+             k = e;
+         }
+         // the record the pass leaves
+-        const uint32_t post[6] = {1u, lead ? kLeadWord : 0xFFFFFFFFu, 0u, kPassLastWord, n, Q.lowerBound};
++        const uint32_t post[6] = {1u, lead ? kLeadWord : 0xFFFFFFFFu, 0u, lastWord, n, Q.lowerBound};
+         m_vk.dispatchEst(kPipePassAux, post, sizeof(post), 1u, 1.0);
+         m_st.bins += Q.entries;
+         // reset the binning state the pass used
+@@ -2171,7 +2261,7 @@
+             return;
+         if (clut && anyBit(pages, Q.W))
+             flushPass(kBrClut);
+-        else if (Q.lead || (clut && !m_recFresh && anyBit(pages, m_recPages)) || (!clut && !Q.cands.empty()))
++        else if (Q.lead || (clut && recMaybeStale(pages)) || (!clut && !Q.cands.empty())) // ER-305: the stale set
+             flushPass(kBrCache); // (a TEXFLUSH keeps the record's bytes: those of the last read before it, which a
+                                  // textured primitive earlier in the pass may set only when its raster runs; fuzz seed 201)
+         else if (clut && Q.clutLoads >= kPassMaxCluts)
+@@ -2191,7 +2281,7 @@
+         Q.leadSet.fill(0ull);
+         if (passLog())
+             std::fprintf(stderr, "[er279 pass] %s inside the pass (lowerBound %u, fresh %d)\n", clut ? "CLUT load" : "TEXFLUSH", Q.n,
+-                         m_recFresh ? 1 : 0);
++                         recFreshNow() ? 1 : 0);
+         if (clut)
+         {
+             for (size_t i = 0; i < 8u; ++i)
+@@ -2246,7 +2336,7 @@
+             m_vk.dispatch(kPipeClutPar, pc, sizeof(pc), 1u);
+         else
+             m_vk.dispatch(kPipeClut, pc, 10u * sizeof(uint32_t), 1u);
+-        recAddPages(clutPages);
++        recAfterClut(clutPages); // ER-305: it read every entry (the stale set; ER-278's m_recPages only grows)
+         passEventDone(true, clutPages);
+         m_clutSlot = dst;
+         m_clutHostValid = false;
+@@ -3005,6 +3095,8 @@
+         m_hostAllPending = true; // GS::er142LoadState copies local memory into the mirror right after this call
+         m_recFresh = false;      // ER-278: the capture's record may be stale (decided in hostWroteAllPendingCheck)
+         m_recPages.fill(~0ull);
++        m_recPagesOld.fill(~0ull); // ER-305
++        m_recStale.fill(~0ull);
+         m_recLoadPending = true;
+         m_recLoadBase = pageBase;
+         m_recLoadBytes.assign(pageBytes, pageBytes + kPageBytes);
+diff -ruN a/ps2xRuntime/tools/er276_gs_fuzz.cpp b/ps2xRuntime/tools/er276_gs_fuzz.cpp
+--- a/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-12-03 08:20:14.555740500 -0500
++++ b/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-12-03 08:20:14.598571900 -0500
+@@ -21,6 +21,11 @@
+ //        --hw the run compares the GPU with the same kernel on the CPU directly (design 6.1 step 3).
+ //   --spread (ER-278 local): frame, Z and texture buffers in separate areas of local memory most of the time, so most
+ //        triangles and sprites take the Hardware renderer's parallel path (without it most of them overlap a texture).
++//   --stack N (ER-305 local): runs of 1..N triangles and sprites on one held target with a tiny scissor (8-24
++//        pixels a side), a held Z test and a held MXCSR (a quarter of the primitives FTZ / DAZ, so they are drawn in
++//        soft float after the hardware-float pass), transfers / CLUT loads / TEXFLUSH rare inside a run: 8 x 8
++//        blocks with hundreds of primitive boxes (the hardware-float pass bound, 256) and deep deferred lists;
++//        compare rarely (--every 400) so the passes stay long
+ //   --runs N (ER-279 local): the frame / Z target, scissor and offset held for runs of 1..N primitives (frame pages 0 /
+ //        30 / 60, Z 160 / 220), textures from eight shared slots (pages 330 + 20 k) most of the time, and half of the
+ //        uploads, copies and CLUT sources aimed at those slots, so the Hardware renderer's passes hold many overlapping
+@@ -98,6 +103,8 @@
+         bool big = false;
+         bool spread = false; // ER-278 local
+         uint32_t runs = 0u;   // ER-279 local
++        uint32_t stack = 0u;  // ER-305 local
++        uint32_t heldMx = 0x1F80u; // ER-305 local
+         bool clut = false;    // ER-313 local
+         bool zread = false;   // ER-304 local
+         bool haveLastClut = false; // ER-313 local: the last --clut load on the CLUT pages
+@@ -144,7 +151,36 @@
+                 c.zbuf.zbp = 160u + r.below(60);
+                 c.tex0.tbp0 = (320u + r.below(150)) * 32u + (r.chance(30) ? r.below(32) : 0u);
+             }
+-            if (runs) // ER-279 local: a held target, textures from the shared slots
++            if (stack) // ER-305 local: a held target, a tiny scissor, a held Z test
++            {
++                if (runLeft == 0u)
++                {
++                    held = c;
++                    held.frame.fbp = 30u * r.below(3);
++                    held.zbuf.zbp = r.chance(50) ? 160u : 220u;
++                    held.scissor.x0 = static_cast<uint16_t>(r.below(64));
++                    held.scissor.y0 = static_cast<uint16_t>(r.below(64));
++                    held.scissor.x1 = static_cast<uint16_t>(held.scissor.x0 + 7u + r.below(17));
++                    held.scissor.y1 = static_cast<uint16_t>(held.scissor.y0 + 7u + r.below(17));
++                    held.test = static_cast<uint64_t>(r.below(8)) << 16; // ZTE and ZTST for the whole run
++                    static const uint8_t kF[] = {GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_CT16S};
++                    static const uint8_t kZ[] = {GS_PSM_Z32, GS_PSM_Z24, GS_PSM_Z16, GS_PSM_Z16S};
++                    held.frame.psm = kF[r.below(4)];
++                    held.zbuf.psm = kZ[r.below(4)];
++                    if (held.frame.fbw < 2u)
++                        held.frame.fbw = 2u;
++                    static const uint32_t kMx[] = {0x1F80u, 0x7F80u};
++                    heldMx = kMx[r.below(2)];
++                    runLeft = 1u + r.below(stack);
++                }
++                --runLeft;
++                c.frame = held.frame;
++                c.zbuf = held.zbuf;
++                c.scissor = held.scissor;
++                c.xyoffset = held.xyoffset;
++                c.tex0.tbp0 = slotBlock(); // always a slot (a texture on the frame would leave the pass)
++            }
++            else if (runs) // ER-279 local: a held target, textures from the shared slots
+             {
+                 if (runLeft == 0u)
+                 {
+@@ -198,6 +234,12 @@
+                 c.test = (c.test & ~0x70000ull) | (r.chance(50) ? 0x50000ull : 0x70000ull); // ZTE 1, ZTST GEQUAL / GREATER
+                 c.zbuf.zmask = 1u;
+             }
++            if (stack) // ER-305 local: the run's Z test (one pass key); small textures (few pages)
++            {
++                c.test = (c.test & ~0x70000ull) | (held.test & 0x70000ull);
++                c.tex0.tw = static_cast<uint8_t>(std::min<uint32_t>(c.tex0.tw, 6u));
++                c.tex0.th = static_cast<uint8_t>(std::min<uint32_t>(c.tex0.th, 6u));
++            }
+             c.fba = r.below(2);
+             s.prim.iip = r.chance(70);
+             s.prim.tme = r.chance(75);
+@@ -228,6 +270,8 @@
+             const uint32_t t = r.below(100);
+             b.state.prim.type = t < 35 ? GS_PRIM_TRISTRIP : t < 45 ? GS_PRIM_TRIANGLE : t < 50 ? GS_PRIM_TRIFAN
+                               : t < 80 ? GS_PRIM_SPRITE : t < 90 ? GS_PRIM_LINE : t < 93 ? GS_PRIM_LINESTRIP : GS_PRIM_POINT;
++            if (stack && t >= 80) // ER-305 local: no lines or points (they leave the pass)
++                b.state.prim.type = (t & 1u) ? GS_PRIM_SPRITE : GS_PRIM_TRIANGLE;
+             b.vertexCount = 3;
+             const GSContext &c = b.state.context;
+             const int ox = c.xyoffset.ofx >> 4;
+@@ -331,6 +375,7 @@
+     bool akernel = false; // ER-278 local
+     bool spread = false;  // ER-278 local
+     uint32_t runs = 0u;   // ER-279 local
++    uint32_t stack = 0u;  // ER-305 local
+     bool clutHeavy = false; // ER-313 local
+     bool zread = false;     // ER-304 local
+     uint64_t traceFrom = ~0ull; // ER-279 local (diagnostic)
+@@ -351,12 +396,13 @@
+         else if (a == "--spread") spread = true;
+         else if (a == "--trace-from" && i + 1 < argc) traceFrom = std::strtoull(argv[++i], nullptr, 10);
+         else if (a == "--runs" && i + 1 < argc) runs = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
++        else if (a == "--stack" && i + 1 < argc) stack = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i]))); // ER-305 local
+         else if (a == "--hw") hw = true;
+         else if (a == "--xfer") xfer = true;
+         else if (a == "--every" && i + 1 < argc) every = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
+         else if (a == "--clut") clutHeavy = true; // ER-313 local
+         else if (a == "--zread") zread = true;    // ER-304 local
+-        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N] [--akernel] [--spread] [--runs N] [--clut] [--zread]\n"); return 2; }
++        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N] [--akernel] [--spread] [--runs N] [--stack N] [--clut] [--zread]\n"); return 2; }
+     }
+ 
+     const size_t kMem = GSMem::MEMORY_SIZE;
+@@ -366,6 +412,7 @@
+     fz.big = big;
+     fz.spread = spread;
+     fz.runs = runs;
++    fz.stack = stack;
+     fz.clut = clutHeavy;
+     fz.zread = zread;
+     for (size_t i = 0; i < kMem; i += 8)
+@@ -415,7 +462,9 @@
+     uint64_t prims = 0, cluts = 0, flushes = 0, xfers = 0;
+     for (uint64_t step = 0; step < count; ++step)
+     {
+-        const uint32_t kind = fz.r.below(100);
++        uint32_t kind = fz.r.below(100);
++        if (fz.stack && fz.runLeft != 0u && kind < 54 && !fz.r.chance(5)) // ER-305 local: a stack run stays primitives
++            kind = 54u + fz.r.below(46u);
+         GSPrimitiveBatch b{};
+         uint32_t mx = toolMx;
+         const char *what = "prim";
+@@ -612,6 +661,8 @@
+         {
+             b = fz.prim();
+             mx = fz.mxcsr();
++            if (fz.stack) // ER-305 local: the run's MXCSR; a quarter FTZ / DAZ (drawn in soft float after the HF pass)
++                mx = fz.r.chance(25) ? (fz.heldMx | 0x8040u) : fz.heldMx;
+             if (step >= traceFrom)
+                 std::printf("T %llu prim %s\n", static_cast<unsigned long long>(step), describe(b, mx).c_str());
+             _mm_setcsr(mx);

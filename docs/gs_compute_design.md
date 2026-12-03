@@ -483,6 +483,11 @@ read is on page 210 while the cache holds page 214 (each row crosses pages 210-2
 misses, and **no stale read happens in any of the 13 captures**. The stale lead is therefore a correctness
 mechanism that these scenes never pay for. Build card ER-144a counts real stale reads (cache byte differs from
 local memory) with an instrumented replay to confirm the 0.
+**As built (ER-305, Thu 3 Dec 2026):** the host keeps a stale set (the pages the record can be on while stale: a write
+adds the written pages it may be on; a CLUT load, which reads every entry, narrows the possible pages to its own and the
+stale set to those of them it held), and a primitive or CLUT load is a lead candidate only if its pages meet it. Gameplay's
+stale-check passes went from 18-94 per capture to 0 and its cache-order breaks from 17-74 to 1; hardware-float passes
+may hold 256 boxes on a block (spike 43).
 
 ## 5. Ordering and parallelism (item 4)
 
