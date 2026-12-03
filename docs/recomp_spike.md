@@ -5008,7 +5008,7 @@ passes are per replay; every column ended with Software's end VRAM and frames di
 
 ## 44. ER-315: the Hardware renderer live on the CONTINUE route, and the gameplay A/B (ER-280 follow-up 2) (Thu 3 Dec 2026)
 
-Written by ER-315 (Opus 5.5, medium), Thu 3 Dec 2026, 09:23-11:30 Eastern; LuciDin drove every live run (10:19-11:06).
+Written by ER-315 (Opus 5.5, medium), Thu 3 Dec 2026, 09:23-11:10 Eastern; LuciDin drove every live run (10:19-11:06).
 Question (handoff ER-315, spike 41.6): with patches 33 and 34 (the menus' full-screen sprite off the one-thread path,
 fewer passes), does the Hardware renderer stay exact live over CONTINUE (the memory-card slot list), the save room, the
 cave corridor, the beach and pause Options, which ER-280 could not reach, and how fast is it there against Software?
