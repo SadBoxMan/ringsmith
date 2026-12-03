@@ -1,0 +1,1042 @@
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-03 03:54:00.493899200 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-03 03:54:00.519493200 -0500
+@@ -115,6 +115,26 @@
+         }
+     }
+ 
++    // ER-280 local: the time this thread spent blocked in wait() (PS2X_GS_HW_HOSTTIME, diagnostic)
++    namespace
++    {
++        thread_local uint64_t t_er280WaitNs = 0u;
++    }
++    uint64_t VkHost::threadWaitNs() { return t_er280WaitNs; }
++
++    // ER-280 local: a lost device is remembered (the backend then falls back to Software); every error is logged.
++    void VkHost::noteResult(VkResult r, const char *where)
++    {
++        if (r == VK_SUCCESS || r == VK_TIMEOUT || r == VK_NOT_READY)
++            return;
++        std::fprintf(stderr, "[er278] %s: %s\n", where, vkr(r));
++        if (r == VK_ERROR_DEVICE_LOST && !m_lost.load())
++        {
++            m_lostWhere.store(where);
++            m_lost.store(true);
++        }
++    }
++
+     VkHost::~VkHost() { shutdown(); }
+ 
+     uint32_t VkHost::groupsFor(uint64_t items, uint32_t local, uint32_t maxGroups)
+@@ -196,6 +216,16 @@
+             ~Flush() { log = L.str() + log; }
+         } flushLog{L, log};
+ 
++        // ER-280 (diagnostic): PS2X_GS_HW_FORCE_LOST=<n> treats the n-th submission after the start-up self-test as
++        // VK_ERROR_DEVICE_LOST (it is not sent), to prove the Software fallback without a real GPU reset
++        if (const char *fl = std::getenv("PS2X_GS_HW_FORCE_LOST"); fl && fl[0])
++        {
++            m_forceLostAt = std::strtoull(fl, nullptr, 10);
++            if (m_forceLostAt)
++                L << "[er280] PS2X_GS_HW_FORCE_LOST: submission " << m_forceLostAt
++                  << " after the start-up self-test counts as a lost device\n";
++        }
++
+         VkResult r = volkInitialize();
+         if (r != VK_SUCCESS)
+         {
+@@ -718,6 +748,14 @@
+         if (!m_recording)
+         {
+             m_cmdIndex = (m_cmdIndex + 1u) % kCmdRing;
++            if (!done(m_cmdValue[m_cmdIndex])) // ER-280 (counter): the ring slot's last submission is still running
++            {
++                const auto t0 = std::chrono::steady_clock::now();
++                wait(m_cmdValue[m_cmdIndex]);
++                ++m_ringWaits;
++                m_ringWaitNs += static_cast<uint64_t>(
++                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++            }
+             wait(m_cmdValue[m_cmdIndex]); // that buffer's previous submission is finished
+             collectTs(m_cmdIndex);        // ER-279: its GPU time
+             VkCommandBuffer c = m_cmds[m_cmdIndex];
+@@ -980,6 +1018,15 @@
+         if (!m_recording)
+             return m_timelineValue;
+         VkCommandBuffer c = m_cmds[m_cmdIndex];
++        if (m_lost) // ER-280: nothing more goes to a lost device (the backend falls back to Software)
++        {
++            vkEndCommandBuffer(c);
++            m_recording = false;
++            m_commands = 0;
++            m_pendingMs = 0.0;
++            m_cmdValue[m_cmdIndex] = 0u;
++            return m_timelineValue;
++        }
+         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; // results visible to the host after the wait
+         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+@@ -1003,10 +1050,18 @@
+         si.pSignalSemaphores = &m_timeline;
+         m_worstEst = std::max(m_worstEst, m_pendingMs); // ER-279
+         m_pendingMs = 0.0; // ER-278: the submission budget starts again
+-        const VkResult sr = vkQueueSubmit(m_queue, 1, &si, VK_NULL_HANDLE);
+-        if (sr != VK_SUCCESS) // ER-278 local: a lost device must not pass silently
+-            std::fprintf(stderr, "[er278] vkQueueSubmit: %s\n", vkr(sr));
+-        m_cmdValue[m_cmdIndex] = value;
++        ++m_submitsSinceReset;
++        VkResult sr = VK_SUCCESS;
++        if (m_forceArmed && m_forceLostAt != 0u && m_submitsSinceReset >= m_forceLostAt) // ER-280 (diagnostic): not sent
++        {
++            sr = VK_ERROR_DEVICE_LOST;
++            std::fprintf(stderr, "[er280] PS2X_GS_HW_FORCE_LOST: submission %llu not sent, treated as VK_ERROR_DEVICE_LOST\n",
++                         static_cast<unsigned long long>(m_submitsSinceReset));
++        }
++        else
++            sr = vkQueueSubmit(m_queue, 1, &si, VK_NULL_HANDLE);
++        noteResult(sr, "vkQueueSubmit"); // ER-278 / ER-280: a lost device must not pass silently
++        m_cmdValue[m_cmdIndex] = (sr == VK_SUCCESS) ? value : 0u;
+         m_recording = false;
+         m_commands = 0;
+         ++m_submitCount;
+@@ -1017,15 +1072,28 @@
+     {
+         if (dryFile())
+             return;
+-        if (value == 0u || !m_timeline)
++        if (value == 0u || !m_timeline || m_lost) // ER-280: a lost device signals nothing more
+             return;
+         VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+         wi.semaphoreCount = 1;
+         wi.pSemaphores = &m_timeline;
+         wi.pValues = &value;
++        const auto t0 = std::chrono::steady_clock::now();
+         const VkResult wr = vkWaitSemaphores(m_device, &wi, UINT64_MAX);
+-        if (wr != VK_SUCCESS) // ER-278 local
+-            std::fprintf(stderr, "[er278] vkWaitSemaphores: %s\n", vkr(wr));
++        t_er280WaitNs += static_cast<uint64_t>(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++        noteResult(wr, "vkWaitSemaphores"); // ER-278 / ER-280
++    }
++
++    // ER-280: whether the timeline has reached `value` (0, a dry run and a lost device count as reached)
++    bool VkHost::done(uint64_t value)
++    {
++        if (value == 0u || dryFile() || !m_timeline || m_lost)
++            return true;
++        uint64_t now = 0u;
++        const VkResult r = vkGetSemaphoreCounterValue(m_device, m_timeline, &now);
++        noteResult(r, "vkGetSemaphoreCounterValue");
++        return r != VK_SUCCESS || now >= value;
+     }
+ 
+     // ER-279: one finished command buffer's GPU time: from its start (or the end of the previous one, if it started
+@@ -1035,6 +1103,8 @@
+         if (!m_queries || !m_cmdTs[slot])
+             return;
+         m_cmdTs[slot] = false;
++        if (m_lost || m_cmdValue[slot] == 0u) // ER-280: not sent (a lost device)
++            return;
+         uint64_t ts[2] = {0, 0};
+         if (vkGetQueryPoolResults(m_device, m_queries, 2u * slot, 2u, sizeof(ts), ts, sizeof(uint64_t),
+                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS)
+@@ -1062,7 +1132,16 @@
+         bytes = (bytes + 15u) & ~VkDeviceSize(15u);
+         if (m_stagingHead + bytes > staging.size)
+         {
+-            submitAndWait(); // everything that reads the ring has finished (one queue, a monotonic timeline)
++            const uint64_t v = submit();
++            ++m_stageWraps; // ER-280 (counter)
++            if (!done(v))
++            {
++                const auto t0 = std::chrono::steady_clock::now();
++                wait(v); // everything that reads the ring has finished (one queue, a monotonic timeline)
++                ++m_stageWrapWaits;
++                m_stageWaitNs += static_cast<uint64_t>(
++                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++            }
+             m_stagingHead = 0;
+         }
+         const VkDeviceSize off = m_stagingHead;
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-03 03:54:00.336094400 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-03 03:54:00.363485900 -0500
+@@ -4,6 +4,7 @@
+ // dependent commands, and a timeline semaphore whose values the readbacks wait on.
+ #pragma once
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <sstream>
+ #include <string>
+@@ -56,7 +57,10 @@
+         static constexpr VkDeviceSize kCacheBytes = 4u + 8192u;
+         static constexpr uint32_t kClutSlots = 1024u;
+         static constexpr VkDeviceSize kScratchBytes = 64u << 20;
+-        static constexpr VkDeviceSize kReadbackBytes = 72u << 20;
++        // ER-280: 72 MiB as before plus 4 MiB at the end for the presenter's page snapshots (read on the presenter's
++        // thread after the GPU signals, while the GS thread goes on recording)
++        static constexpr VkDeviceSize kReadbackBytes = 76u << 20;
++        static constexpr VkDeviceSize kReadbackPresent = 72u << 20;
+         static constexpr VkDeviceSize kPassBytes = 32u << 20; // ER-279: binding 7
+ 
+         ~VkHost();
+@@ -81,6 +85,9 @@
+             gpuMs();
+             m_gpuNs = 0.0;
+             m_worstEst = 0.0;
++            m_submitsSinceReset = 0; // ER-280: PS2X_GS_HW_FORCE_LOST counts from here
++            m_forceArmed = true;
++            m_ringWaits = m_ringWaitNs = m_stageWraps = m_stageWrapWaits = m_stageWaitNs = 0; // ER-280: so do the ring counters
+         }
+         void barrier();
+         void copy(const Buf &src, VkDeviceSize srcOff, const Buf &dst, VkDeviceSize dstOff, VkDeviceSize bytes);
+@@ -90,6 +97,24 @@
+         void wait(uint64_t value);
+         void submitAndWait() { wait(submit()); }
+         uint64_t submits() const { return m_submitCount; }
++        // ER-280: estimated GPU work recorded and not yet submitted (ms), and the commands in it
++        double pendingMs() const { return m_pendingMs; }
++        // ER-280: VK_ERROR_DEVICE_LOST seen (or forced by PS2X_GS_HW_FORCE_LOST=<n>: the n-th submission after
++        // resetStats() is not sent and the device counts as lost). Once lost, submit() sends nothing and wait() returns
++        // at once; the backend then falls back to Software. `lostWhere` names the call that saw it.
++        bool lost() const { return m_lost.load(std::memory_order_acquire); }
++        const char *lostWhere() const { return m_lostWhere.load(std::memory_order_acquire); }
++        // ER-280 (diagnostic): the time this thread has spent blocked in wait() (ns), for PS2X_GS_HW_HOSTTIME
++        static uint64_t threadWaitNs();
++        // ER-280: whether the GPU has signalled `value` (no wait)
++        bool done(uint64_t value);
++        // ER-280 (counters): command-buffer ring slots whose previous submission was still running when reused, and
++        // staging-ring wraps that had to wait for the GPU; the host time both waited (ms)
++        uint64_t ringWaits() const { return m_ringWaits; }
++        double ringWaitMs() const { return static_cast<double>(m_ringWaitNs) / 1.0e6; }
++        uint64_t stageWraps() const { return m_stageWraps; }
++        uint64_t stageWrapWaits() const { return m_stageWrapWaits; }
++        double stageWaitMs() const { return static_cast<double>(m_stageWaitNs) / 1.0e6; }
+ 
+         // Staging ring: host bytes the GPU reads. Returns the byte offset; when the ring is full, everything
+         // queued is finished first and the ring starts again.
+@@ -120,7 +145,7 @@
+         VkDescriptorSet m_set = VK_NULL_HANDLE;
+         VkPipeline m_pipes[kPipeCount]{};
+         VkCommandPool m_cmdPool = VK_NULL_HANDLE;
+-        static constexpr uint32_t kCmdRing = 4u;
++        static constexpr uint32_t kCmdRing = 16u; // ER-280: 16 (was 4): the GS thread can run 16 submissions ahead of the GPU
+         VkCommandBuffer m_cmds[kCmdRing]{};
+         uint64_t m_cmdValue[kCmdRing]{};
+         uint32_t m_cmdIndex = 0;
+@@ -135,6 +160,14 @@
+         double m_pendingMs = 0.0;
+         static constexpr double kSubmitBudgetMs = 300.0;
+         double m_worstEst = 0.0; // ER-279
++        // ER-280: the lost device (real or forced)
++        std::atomic<bool> m_lost{false}; // written by whichever thread sees it (the presenter waits too)
++        std::atomic<const char *> m_lostWhere{""};
++        uint64_t m_submitsSinceReset = 0;
++        uint64_t m_forceLostAt = 0; // PS2X_GS_HW_FORCE_LOST (0: off)
++        bool m_forceArmed = false;  // set by resetStats (after the start-up self-test)
++        uint64_t m_ringWaits = 0, m_ringWaitNs = 0, m_stageWraps = 0, m_stageWrapWaits = 0, m_stageWaitNs = 0; // ER-280
++        void noteResult(VkResult r, const char *where);
+         // ER-279: timestamps at the start and end of each command buffer (2 per ring slot)
+         VkQueryPool m_queries = VK_NULL_HANDLE;
+         double m_tsPeriodNs = 0.0;
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 03:54:00.183206800 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 03:54:00.208548600 -0500
+@@ -41,6 +41,8 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+ #include <iostream>
+@@ -71,7 +73,9 @@
+         constexpr VkDeviceSize kRbClut = 4u << 20;
+         constexpr VkDeviceSize kRbCache = kRbClut + 2048u;
+         constexpr VkDeviceSize kRbL2h = 8u << 20;
+-        constexpr VkDeviceSize kRbL2hMax = VkHost::kReadbackBytes - kRbL2h;
++        constexpr VkDeviceSize kRbL2hMax = VkHost::kReadbackPresent - kRbL2h; // ER-280: below the presenter's area
++        constexpr VkDeviceSize kRbPresent = VkHost::kReadbackPresent;          // ER-280: the presenter's page snapshots
++        static_assert(kRbPresent + (4u << 20) <= VkHost::kReadbackBytes, "ER-280 presenter area inside the readback buffer");
+         constexpr VkDeviceSize kUploadChunk = 16u << 20;
+         // ER-278: two scratch words at the end (the copies use the start): the stale flag and the last-read key
+         constexpr uint32_t kFlagWord = static_cast<uint32_t>(VkHost::kScratchBytes / 4u) - 2u;
+@@ -434,6 +438,119 @@
+             return on;
+         }
+ 
++        // ER-280 (diagnostic): PS2X_GS_HW_HOSTTIME=1 times the backend's calls on the host by kind, exclusively (a call
++        // made inside another counts for its own kind), with the part of each spent blocked on the GPU (VkHost::wait);
++        // printed at shutdown as one [er280] line. Off: one test per call.
++        enum HostCat : uint32_t
++        {
++            kHtDraw = 0, // Submit: page sets, admission and binning (submitTile), ER-278's per-primitive path
++            kHtRecord,   // of a draw: the record from the batch (Er278Record)
++            kHtSetup,    // of a draw: the kernel's set-up on the host (gsk_triSetup / gsk_sprSetup), the sprite page narrowing
++            kHtPass,     // flushPass: the pass blob, its staging and its dispatches
++            kHtClut,     // LoadClut
++            kHtUpload,   // UploadImage
++            kHtCopy,     // local-to-local
++            kHtL2h,      // local-to-host (recorded and submitted)
++            kHtConsume,  // ConsumeLocalToHostBytes (its wait)
++            kHtClear,    // ClearFramebuffer
++            kHtFlush,    // Flush, Sync, TextureFlush
++            kHtSnap,     // the presenter's page snapshot (on the GS thread)
++            kHtPresent,  // its completion (on the presenter's thread: the wait and the copy out)
++            kHtOther,    // Initialize, Reset, ReadVram / WriteVram, SnapshotVram, capture state, the host mirror sync
++            kHtCount
++        };
++        const char *const kHtNames[kHtCount] = {"draw",  "record", "setup", "pass",  "clut",     "upload",  "copy",
++                                                "l2h",   "consume", "clear", "flush", "snapshot", "present", "other"};
++        bool hostTimeOn()
++        {
++            static const bool on = [] {
++                const char *v = std::getenv("PS2X_GS_HW_HOSTTIME");
++                return v && v[0] == '1';
++            }();
++            return on;
++        }
++        struct HostTimes
++        {
++            std::atomic<uint64_t> ns[kHtCount]{}, waitNs[kHtCount]{}, calls[kHtCount]{};
++        };
++        HostTimes &hostTimes()
++        {
++            static HostTimes t;
++            return t;
++        }
++        uint64_t htNow()
++        {
++            return static_cast<uint64_t>(
++                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++        }
++        struct HtFrame
++        {
++            uint32_t cat;
++            uint64_t t0, w0;
++        };
++        constexpr int kHtDepth = 16;
++        thread_local HtFrame t_ht[kHtDepth];
++        thread_local int t_htDepth = 0;
++        class HtScope
++        {
++        public:
++            explicit HtScope(uint32_t cat) : m_on(hostTimeOn())
++            {
++                if (!m_on)
++                    return;
++                const uint64_t now = htNow(), w = VkHost::threadWaitNs();
++                HostTimes &T = hostTimes();
++                if (t_htDepth > 0 && t_htDepth <= kHtDepth) // the enclosing call stops counting
++                {
++                    HtFrame &o = t_ht[t_htDepth - 1];
++                    T.ns[o.cat].fetch_add(now - o.t0, std::memory_order_relaxed);
++                    T.waitNs[o.cat].fetch_add(w - o.w0, std::memory_order_relaxed);
++                }
++                if (t_htDepth < kHtDepth)
++                    t_ht[t_htDepth] = {cat, now, w};
++                ++t_htDepth;
++                T.calls[cat].fetch_add(1u, std::memory_order_relaxed);
++            }
++            ~HtScope() { end(); }
++            void end()
++            {
++                if (!m_on)
++                    return;
++                m_on = false;
++                const uint64_t now = htNow(), w = VkHost::threadWaitNs();
++                HostTimes &T = hostTimes();
++                --t_htDepth;
++                if (t_htDepth < kHtDepth)
++                {
++                    HtFrame &f = t_ht[t_htDepth];
++                    T.ns[f.cat].fetch_add(now - f.t0, std::memory_order_relaxed);
++                    T.waitNs[f.cat].fetch_add(w - f.w0, std::memory_order_relaxed);
++                }
++                if (t_htDepth > 0 && t_htDepth <= kHtDepth) // the enclosing call counts again
++                {
++                    HtFrame &o = t_ht[t_htDepth - 1];
++                    o.t0 = now;
++                    o.w0 = w;
++                }
++            }
++            HtScope(const HtScope &) = delete;
++            HtScope &operator=(const HtScope &) = delete;
++
++        private:
++            bool m_on;
++        };
++
++        // ER-280: PS2X_GS_HW_SUBMIT (Unofficial switch name): `early` (default) or `sync` (ER-279's: passes close only at
++        // sync points, the presenter's page snapshot waits for the GPU on the GS thread)
++        bool submitEarlyFromEnv()
++        {
++            const char *v = std::getenv("PS2X_GS_HW_SUBMIT");
++            return !(v && std::strcmp(v, "sync") == 0);
++        }
++        // ER-280: with early submission, the recorded work is submitted once this many primitives were closed into passes
++        // since the last submission (design 5.4's proposal), and at every FINISH
++        constexpr uint32_t kSubmitPrims = 2000u;
++
+         bool anyBit(const std::array<uint64_t, 8> &a, const std::array<uint64_t, 8> &b)
+         {
+             for (size_t i = 0; i < 8u; ++i)
+@@ -533,6 +650,7 @@
+             kBrAlias,      // the pass's frame / Z pages would meet or span more than 4 MiB
+             kBrBudget,     // the pass's size or per-pixel work bound
+             kBrArith,      // ER-281: hardware float on and the primitive's rounding mode is not the pass's
++            kBrFlush,      // ER-280: FINISH (Flush) with early submission: the GPU starts on the pass now
+             kBrCount
+         };
+         struct PassState
+@@ -565,6 +683,31 @@
+         bool m_arithHf = false;           // ER-281: PS2X_GS_HW_ARITH=hf (the tile raster in hardware float)
+         bool m_clutPar = true;            // ER-313: CLUT loads as one workgroup (PS2X_GS_HW_CLUT=serial: ER-277's one invocation)
+ 
++        // ER-280: early submission (PS2X_GS_HW_SUBMIT): passes close at FINISH and the work is submitted then and every
++        // kSubmitPrims primitives; the presenter's page snapshot is recorded and submitted on the GS thread and finished
++        // (waited for and copied out of the readback buffer's presenter area) on the presenter's thread.
++        bool m_submitEarly = true;
++        uint32_t m_primsSinceSubmit = 0u;
++        uint64_t m_earlySubmits = 0u, m_presentWaitsGs = 0u, m_presentLost = 0u;
++        struct PendingPresent
++        {
++            bool on = false;
++            uint64_t value = 0u;
++            GSPresentPageMask mask{};
++            bool poison = false;
++            std::vector<uint8_t> *out = nullptr;
++        };
++        mutable std::mutex m_presentMutex; // guards m_pendingPresent; never held while taking m_mutex
++        mutable PendingPresent m_pendingPresent;
++        void finishPresent(const PendingPresent &p) const; // the wait and the copy (no m_mutex)
++
++        // ER-280: the Software fallback after VK_ERROR_DEVICE_LOST (real, or PS2X_GS_HW_FORCE_LOST): every call goes to
++        // a GSCpuBackend on the same local memory from then on, with the state the host still has
++        std::unique_ptr<GSCpuBackend> m_fallback;
++        bool fallbackCheck() const; // under m_mutex: true when calls go to m_fallback (switching on a newly lost device)
++        void switchToSoftware();
++        void discardPass();
++
+         enum class DrawMode
+         {
+             Gpu,     // ER-279: passes of the tile raster where proven, else ER-278's per-primitive path (default)
+@@ -647,9 +790,46 @@
+ 
+     GSGpuBackend::~GSGpuBackend()
+     {
++        {
++            // ER-280: a presenter snapshot nobody finished (none in the frontend's use)
++            std::lock_guard<std::mutex> pl(m_presentMutex);
++            m_pendingPresent.on = false;
++        }
++        if (hostTimeOn())
++        {
++            // ER-280 (diagnostic): host time by kind, ms, with the GPU waits in brackets
++            HostTimes &T = hostTimes();
++            std::ostringstream s;
++            s << "[er280] host time (ms, of it waiting for the GPU in brackets, calls):";
++            double total = 0.0;
++            for (uint32_t c = 0; c < kHtCount; ++c)
++            {
++                const double ms = static_cast<double>(T.ns[c].load()) / 1.0e6;
++                total += ms;
++                if (T.calls[c].load() != 0u)
++                    s << " " << kHtNames[c] << " " << ms << " [" << static_cast<double>(T.waitNs[c].load()) / 1.0e6 << "] "
++                      << T.calls[c].load() << ";";
++            }
++            s << " total " << total;
++            std::cerr << s.str() << std::endl;
++        }
++        if (m_fallback || m_vk.lost())
++        {
++            // ER-280: nothing is read back from a lost device
++            std::cerr << "[er280] the Hardware renderer fell back to Software (VK_ERROR_DEVICE_LOST in " << m_vk.lostWhere()
++                      << "); its counters up to then: draws " << m_st.draws << ", passes " << m_st.passes << ", GPU submits "
++                      << m_vk.submits() << std::endl;
++            return;
++        }
+         if (m_pass.open)
+             flushPass(kBrCount); // ER-279: an unclosed pass still runs (not counted as a break)
+         if (m_st.draws || m_st.uploads || m_st.clears)
++            std::cerr << "[er280] submission: " << (m_submitEarly ? "early" : "sync") << ", FINISH pass closes "
++                      << m_breaks[kBrFlush] << ", early submits " << m_earlySubmits << ", presenter snapshots waited on the GS thread "
++                      << m_presentWaitsGs << "; command-buffer ring waits " << m_vk.ringWaits() << " (" << m_vk.ringWaitMs()
++                      << " ms), staging-ring wraps " << m_vk.stageWraps() << " (" << m_vk.stageWrapWaits() << " waited, "
++                      << m_vk.stageWaitMs() << " ms)" << std::endl;
++        if (m_st.draws || m_st.uploads || m_st.clears)
+         {
+             // ER-279: the GPU's own counters (reads served from the record's copy, and of those the stale ones)
+             uint32_t g[2] = {0u, 0u};
+@@ -793,6 +973,8 @@
+             p = e;
+         }
+         m_vk.submitAndWait();
++        if (m_vk.lost()) // ER-280: nothing came back; the pages stay GPU-newer (lost), the caller falls back
++            return;
+         for (uint32_t p = 0; p < kPages; ++p)
+             if (m_page[p] == kGpuNewer)
+             {
+@@ -851,6 +1033,8 @@
+         if (m_cacheState == kGpuNewer)
+             m_vk.copy(m_vk.cache, 0, m_vk.readback, kRbCache, VkHost::kCacheBytes);
+         m_vk.submitAndWait();
++        if (m_vk.lost()) // ER-280: the GPU's CLUT / record did not come back (lost); the caller falls back
++            return;
+         std::vector<uint8_t> blob = engineBlob();
+         if (!m_clutHostValid)
+         {
+@@ -899,9 +1083,117 @@
+     void GSGpuBackend::Er278SyncHostMirror()
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtOther); // ER-280
++        if (fallbackCheck()) // ER-280: Software writes local memory directly
++            return;
+         flushPass(kBrSync); // ER-279
+         if (m_host)
+             pullGpuPages();
++        fallbackCheck(); // ER-280: a device lost in the pull: the mirror keeps what it has
++    }
++
++    // ---- ER-280: the Software fallback ------------------------------------------------------------------------------
++
++    bool GSGpuBackend::fallbackCheck() const
++    {
++        if (m_fallback)
++            return true;
++        if (!m_vk.lost())
++            return false;
++        const_cast<GSGpuBackend *>(this)->switchToSoftware();
++        return true;
++    }
++
++    // An open pass's primitives are dropped (their pages are GPU-newer, so counted as lost).
++    void GSGpuBackend::discardPass()
++    {
++        PassState &Q = m_pass;
++        if (!Q.open)
++            return;
++        Q.open = false;
++        for (uint32_t ti : Q.touched)
++        {
++            Q.lists[ti].clear();
++            Q.tileArea[ti] = 0u;
++        }
++        Q.touched.clear();
++        for (uint32_t b : Q.touchedBlocks)
++            Q.blocks[b] = 0u;
++        Q.touchedBlocks.clear();
++        Q.recs.clear();
++        Q.cands.clear();
++        Q.candPix.clear();
++    }
++
++    // The device is lost (VK_ERROR_DEVICE_LOST, or forced): nothing more can be read from the GPU. Software (a
++    // GSCpuBackend in its normal mode, as the default renderer) takes over the frontend's local memory as the host
++    // has it, the CLUT and the texture page cache record as the draw engine last had them, and the transfer state.
++    // Not exact: what the GPU wrote since its last read-back is lost, and the log line says how much.
++    void GSGpuBackend::switchToSoftware()
++    {
++        hostWroteAllPendingCheck();
++        discardPass();
++        uint32_t lostPages = 0u;
++        for (uint32_t p = 0; p < kPages; ++p)
++            lostPages += m_page[p] == kGpuNewer ? 1u : 0u;
++        const bool clutLost = !m_clutHostValid;
++        const bool cacheLost = m_cacheState == kGpuNewer;
++        const bool l2hLost = m_l2hValue != 0u;
++        auto fb = std::make_unique<GSCpuBackend>();
++        fb->Initialize(m_host, m_hostSize); // the same local memory; Initialize does not clear it
++        if (m_engine && m_host)
++        {
++            const std::vector<uint8_t> e = engineBlob();
++            std::vector<uint8_t> st;
++            put(st, kCpuStateTag);
++            st.insert(st.end(), e.begin() + kBlobClut, e.begin() + kBlobCbp); // CLUT
++            put(st, m_cbp);
++            st.insert(st.end(), e.begin() + kBlobCache, e.begin() + kBlobTransfer); // page bytes and base
++            put(st, m_transfer);
++            put(st, m_transferState);
++            if (l2hLost)
++            {
++                put(st, static_cast<uint64_t>(0u));
++                put(st, static_cast<uint64_t>(0u));
++            }
++            else
++            {
++                put(st, static_cast<uint64_t>(m_l2h.size()));
++                st.insert(st.end(), m_l2h.begin(), m_l2h.end());
++                put(st, static_cast<uint64_t>(m_l2hReadPos));
++            }
++            if (!fb->LoadCaptureState(st.data(), st.size()))
++                std::cerr << "[er280] fallback: the state did not load into Software (its defaults are used)" << std::endl;
++            if (l2hLost && m_transfer.direction == 1u)
++                fb->BeginTransfer(m_transfer); // the pending local-to-host, packed again from the host's local memory
++        }
++        m_fallback = std::move(fb);
++        for (uint32_t p = 0; p < kPages; ++p)
++            m_page[p] = kBoth; // the host's bytes are the truth from here
++        m_hostNewer = m_gpuNewer = 0u;
++        m_l2hValue = 0u;
++        std::cerr << "[er280] Hardware renderer: VK_ERROR_DEVICE_LOST in " << m_vk.lostWhere()
++                  << ": falling back to Software from here (renderer: software); " << lostPages
++                  << " of 512 pages of GS local memory had GPU writes not yet read back and are stale on the host; CLUT "
++                  << (clutLost ? "lost (the last one the host had is used)" : "kept") << ", texture page cache record "
++                  << (cacheLost ? "lost (the last one the host had is used)" : "kept") << ", pending local-to-host "
++                  << (l2hLost ? (m_transfer.direction == 1u ? "packed again from the host's local memory" : "lost") : "none or kept")
++                  << "; the picture can be wrong until the game draws or uploads those pages again" << std::endl;
++    }
++
++    // The presenter's page snapshot: wait for its submission, copy the marked pages out of the presenter area.
++    void GSGpuBackend::finishPresent(const PendingPresent &p) const
++    {
++        auto *self = const_cast<GSGpuBackend *>(this);
++        self->m_vk.wait(p.value);
++        std::vector<uint8_t> &out = *p.out;
++        out.resize(m_hostSize);
++        if (p.poison)
++            std::memset(out.data(), 0xA5, out.size());
++        for (uint32_t pg = 0u; pg < kPages; ++pg)
++            if ((p.mask[pg >> 6u] >> (pg & 63u)) & 1ull)
++                std::memcpy(out.data() + static_cast<size_t>(pg) * kPageBytes,
++                            m_vk.readback.map + kRbPresent + static_cast<size_t>(pg) * kPageBytes, kPageBytes);
+     }
+ 
+     // ---- start-up -----------------------------------------------------------------------------------------------------
+@@ -1020,6 +1312,13 @@
+             m_clutPar = false;
+         log += std::string("[er313] CLUT loads: ") +
+                (m_clutPar ? "parallel (one workgroup of 256)" : "serial (ER-277's one invocation)") + "\n";
++        // ER-280: when recorded work goes to the GPU (Unofficial switch name PS2X_GS_HW_SUBMIT)
++        m_submitEarly = submitEarlyFromEnv();
++        log += std::string("[er280] submission: ") +
++               (m_submitEarly ? "early (passes close at FINISH; submitted then and every 2,000 primitives; the presenter's "
++                                "snapshot is waited for on the presenter's thread)"
++                              : "sync (ER-279: passes close at sync points only; the presenter's snapshot waits on the GS thread)") +
++               "\n";
+         m_engine = std::make_unique<GSCpuBackend>();
+         m_engine->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
+         m_engine->Er277SetDirtyPages(&m_engineDirty);
+@@ -1052,6 +1351,12 @@
+         recSetNone(); // ER-278
+         const char *th = std::getenv("PS2X_GS_THREAD");
+         m_eager = th && std::strcmp(th, "check") == 0;
++        for (uint32_t c = 0; c < kHtCount; ++c) // ER-280: the host times count the replay's or game's own calls
++        {
++            hostTimes().ns[c] = 0u;
++            hostTimes().waitNs[c] = 0u;
++            hostTimes().calls[c] = 0u;
++        }
+         return true;
+     }
+ 
+@@ -1062,6 +1367,14 @@
+         if (vram && vramSize < GSMem::MEMORY_SIZE)
+             throw std::invalid_argument("GS Hardware backend requires at least 4 MiB of VRAM");
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtOther); // ER-280
++        if (fallbackCheck())
++        {
++            m_host = vram;
++            m_hostSize = vramSize;
++            m_fallback->Initialize(vram, vramSize);
++            return;
++        }
+         flushPass(kBrSync); // ER-279
+         m_vk.submitAndWait();
+         finishL2h();
+@@ -1082,6 +1395,9 @@
+     void GSGpuBackend::Reset()
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtOther); // ER-280
++        if (fallbackCheck())
++            return m_fallback->Reset();
+         flushPass(kBrSync); // ER-279
+         resetUnlocked();
+         afterCall();
+@@ -1115,6 +1431,9 @@
+     void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtDraw); // ER-280
++        if (fallbackCheck())
++            return m_fallback->Submit(batch);
+         if (!m_host || batch.vertexCount == 0u)
+             return;
+         ++m_st.draws;
+@@ -1132,7 +1451,10 @@
+         }
+         // ER-278: on the GPU, from the same record the CPU kernel draws (this thread's MXCSR)
+         uint32_t rec[96];
+-        m_engine->Er278Record(batch, rec);
++        {
++            HtScope htr(kHtRecord); // ER-280
++            m_engine->Er278Record(batch, rec);
++        }
+         pushHostPages();
+         ensureGpuCache();
+         if (m_drawMode == DrawMode::Gpu)
+@@ -1374,6 +1696,7 @@
+         uint32_t setup[20] = {};
+         int32_t x0, x1, y0, y1;
+         HostAddr::GskSpr P{};
++        HtScope hts(kHtSetup); // ER-280 (diagnostic): the set-up, ended below
+         if (sprite)
+         {
+             P = h.gsk_sprSetup(S, V[0], V[1]);
+@@ -1398,6 +1721,7 @@
+             std::memcpy(setup, &T, sizeof(T));
+             x0 = T.minX, x1 = T.maxX, y0 = T.minY, y1 = T.maxY;
+         }
++        hts.end();
+         const bool zte = ((S.test >> 16) & 1u) != 0u;
+         const uint32_t ztest = zte ? ((S.test >> 17) & 3u) : 1u;
+         const bool zUsed = ztest >= 2u || (zte && S.zmask == 0u);
+@@ -1425,6 +1749,7 @@
+             bool narrowed = false;
+             if (sprite)
+             {
++                HtScope htn(kHtSetup); // ER-280 (diagnostic)
+                 narrowed = spriteTexPages(S, P, tp);
+                 ++(narrowed ? m_st.sprNarrowed : m_st.sprWhole);
+             }
+@@ -1646,6 +1971,7 @@
+         PassState &Q = m_pass;
+         if (!Q.open)
+             return;
++        HtScope ht(kHtPass); // ER-280
+         Q.open = false;
+         if (reason < kBrCount)
+             ++m_breaks[reason];
+@@ -1765,6 +2091,15 @@
+         for (uint32_t b : Q.touchedBlocks)
+             Q.blocks[b] = 0u;
+         Q.touchedBlocks.clear();
++        // ER-280: early submission: the GPU starts on the recorded passes once enough primitives are waiting (only when
++        // the work runs changes, not what or in which order: one queue, a full barrier before every command)
++        m_primsSinceSubmit += n;
++        if (m_submitEarly && m_primsSinceSubmit >= kSubmitPrims)
++        {
++            m_vk.submit();
++            m_primsSinceSubmit = 0u;
++            ++m_earlySubmits;
++        }
+     }
+ 
+     // An upload, local-to-local copy or clear while a pass is open: it runs before the pass's raster, which is only
+@@ -1826,6 +2161,9 @@
+     void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtClut); // ER-280
++        if (fallbackCheck())
++            return m_fallback->LoadClut(tex0, texclut);
+         HostAddr h;
+         if (!m_host || (!h.gsk_is4bit(tex0.psm) && !h.gsk_is8bit(tex0.psm)))
+             return;
+@@ -1875,6 +2213,9 @@
+     void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(command.direction == 1u ? kHtL2h : command.direction == 2u ? kHtCopy : kHtUpload); // ER-280
++        if (fallbackCheck())
++            return m_fallback->BeginTransfer(command);
+         m_transfer = command;
+         m_transferState.x = command.trxpos.dsax;
+         m_transferState.y = command.trxpos.dsay;
+@@ -1932,6 +2273,9 @@
+     void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtUpload); // ER-280
++        if (fallbackCheck())
++            return m_fallback->UploadImage(data, sizeBytes);
+         if (!data || sizeBytes == 0u || !m_host || m_transferState.direction != 0u)
+             return;
+         if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
+@@ -2190,6 +2534,8 @@
+             return;
+         auto *self = const_cast<GSGpuBackend *>(this);
+         self->m_vk.wait(m_l2hValue);
++        if (m_vk.lost()) // ER-280: the bytes did not come back; m_l2hValue stays set (the fallback packs them again)
++            return;
+         m_l2h.assign(m_vk.readback.map + kRbL2h, m_vk.readback.map + kRbL2h + m_l2hBytes);
+         m_l2hValue = 0u;
+     }
+@@ -2197,8 +2543,13 @@
+     uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtConsume); // ER-280
++        if (fallbackCheck())
++            return m_fallback->ConsumeLocalToHostBytes(dst, maxBytes);
+         flushPass(kBrSync); // ER-279
+         finishL2h();
++        if (fallbackCheck()) // ER-280: lost while waiting for the bytes
++            return m_fallback->ConsumeLocalToHostBytes(dst, maxBytes);
+         if (!dst || maxBytes == 0u || m_l2hReadPos >= m_l2h.size())
+             return 0u;
+         const size_t count = std::min<size_t>(maxBytes, m_l2h.size() - m_l2hReadPos);
+@@ -2211,12 +2562,23 @@
+     void GSGpuBackend::Flush()
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtFlush); // ER-280
++        if (fallbackCheck())
++            return m_fallback->Flush();
++        // ER-280: with early submission the open pass closes here too, so the GPU starts on the frame's raster at
++        // FINISH instead of at the next readback (exact either way: a pass break only splits the work, design 5.1)
++        if (m_submitEarly)
++            flushPass(kBrFlush);
+         m_vk.submit(); // the GPU starts on what is recorded; readbacks wait on their own timeline values
++        m_primsSinceSubmit = 0u;
+     }
+ 
+     void GSGpuBackend::TextureFlush()
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtFlush); // ER-280
++        if (fallbackCheck())
++            return m_fallback->TextureFlush();
+         passEvent(false, {}); // ER-279
+         // TexturePageCache::Invalidate on whichever side holds the record (the bytes stay)
+         if (m_cacheState != kGpuNewer)
+@@ -2229,8 +2591,11 @@
+         afterCall();
+     }
+ 
+-    void GSGpuBackend::Sync(GSSyncReason)
++    void GSGpuBackend::Sync(GSSyncReason reason)
+     {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (fallbackCheck()) // ER-280
++            m_fallback->Sync(reason);
+     }
+ 
+     bool GSGpuBackend::PredictClearFramebuffer(const GSContext &context) const
+@@ -2244,6 +2609,9 @@
+     bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtClear); // ER-280
++        if (fallbackCheck())
++            return m_fallback->ClearFramebuffer(context, rgba);
+         if (!PredictClearFramebuffer(context))
+             return false;
+         const uint32_t x0 = context.scissor.x0;
+@@ -2298,11 +2666,16 @@
+     uint32_t GSGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtOther); // ER-280
++        if (fallbackCheck())
++            return m_fallback->ReadVram(psm, base, bw, x, y);
+         if (!m_host)
+             return 0u;
+         auto *self = const_cast<GSGpuBackend *>(this);
+         self->flushPass(kBrSync); // ER-279
+         self->pullGpuPages(); // the GPU's bytes into the mirror, then the reference's own read of them
++        if (fallbackCheck()) // ER-280: lost in the pull
++            return m_fallback->ReadVram(psm, base, bw, x, y);
+         ++m_st.readVram;
+         return m_engine->ReadVram(psm, base, bw, x, y);
+     }
+@@ -2310,10 +2683,15 @@
+     void GSGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtOther); // ER-280
++        if (fallbackCheck())
++            return m_fallback->WriteVram(psm, base, bw, x, y, value);
+         if (!m_host)
+             return;
+         flushPass(kBrSync); // ER-279
+         pullGpuPages();
++        if (fallbackCheck()) // ER-280: lost in the pull
++            return m_fallback->WriteVram(psm, base, bw, x, y, value);
+         m_engine->WriteVram(psm, base, bw, x, y, value);
+         HostAddr h;
+         const uint32_t p6 = psm & 0x3Fu;
+@@ -2332,6 +2710,9 @@
+     void GSGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtOther); // ER-280
++        if (fallbackCheck())
++            return m_fallback->SnapshotVram(out);
+         if (!m_host || m_hostSize == 0u)
+         {
+             out.clear();
+@@ -2342,6 +2723,8 @@
+         self->pushHostPages();
+         self->m_vk.copy(m_vk.vram, 0, m_vk.readback, 0, VkHost::kVramBytes);
+         self->m_vk.submitAndWait();
++        if (fallbackCheck()) // ER-280: lost while waiting
++            return m_fallback->SnapshotVram(out);
+         out.resize(m_hostSize);
+         std::memcpy(out.data(), m_vk.readback.map, std::min<size_t>(m_hostSize, VkHost::kVramBytes));
+         // the mirror is whole now too
+@@ -2360,6 +2743,9 @@
+     void GSGpuBackend::SnapshotPresentPages(std::vector<uint8_t> &out, const GSPresentPageMask &mask, bool poison) const
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtSnap); // ER-280
++        if (fallbackCheck())
++            return m_fallback->SnapshotPresentPages(out, mask, poison);
+         if (!m_host || m_hostSize == 0u)
+         {
+             out.clear();
+@@ -2368,6 +2754,50 @@
+         auto *self = const_cast<GSGpuBackend *>(this);
+         self->flushPass(kBrSync); // ER-279
+         self->pushHostPages();
++        if (m_submitEarly)
++        {
++            // ER-280: the copies are recorded here (this point of the command stream) into the presenter area and
++            // submitted; the presenter's thread waits for them in PresentFromPageSnapshot, so the GS thread goes on.
++            // A snapshot not yet finished (the frontend always finishes each one before the next latch) is finished
++            // first, here, so the area is free.
++            {
++                std::lock_guard<std::mutex> pl(m_presentMutex);
++                if (m_pendingPresent.on)
++                {
++                    const PendingPresent prev = m_pendingPresent;
++                    m_pendingPresent.on = false;
++                    finishPresent(prev);
++                    ++self->m_presentWaitsGs;
++                }
++            }
++            for (uint32_t p = 0u; p < kPages;)
++            {
++                if (!((mask[p >> 6u] >> (p & 63u)) & 1ull))
++                {
++                    ++p;
++                    continue;
++                }
++                uint32_t e = p + 1u;
++                while (e < kPages && ((mask[e >> 6u] >> (e & 63u)) & 1ull))
++                    ++e;
++                self->m_vk.copy(m_vk.vram, static_cast<VkDeviceSize>(p) * kPageBytes, m_vk.readback,
++                                kRbPresent + static_cast<VkDeviceSize>(p) * kPageBytes, static_cast<VkDeviceSize>(e - p) * kPageBytes);
++                p = e;
++            }
++            const uint64_t value = self->m_vk.submit();
++            self->m_primsSinceSubmit = 0u;
++            {
++                std::lock_guard<std::mutex> pl(m_presentMutex);
++                m_pendingPresent.on = true;
++                m_pendingPresent.value = value;
++                m_pendingPresent.mask = mask;
++                m_pendingPresent.poison = poison;
++                m_pendingPresent.out = &out;
++            }
++            ++m_st.pageSnapshots;
++            return;
++        }
++        ++self->m_presentWaitsGs;
+         out.resize(m_hostSize);
+         if (poison)
+             std::memset(out.data(), 0xA5, out.size());
+@@ -2386,6 +2816,8 @@
+             p = e;
+         }
+         self->m_vk.submitAndWait();
++        if (fallbackCheck()) // ER-280: lost while waiting
++            return m_fallback->SnapshotPresentPages(out, mask, poison);
+         for (uint32_t p = 0u; p < kPages; ++p)
+             if ((mask[p >> 6u] >> (p & 63u)) & 1ull)
+                 std::memcpy(out.data() + static_cast<size_t>(p) * kPageBytes, m_vk.readback.map + static_cast<size_t>(p) * kPageBytes,
+@@ -2396,6 +2828,32 @@
+     PresentationFrame GSGpuBackend::PresentFromPageSnapshot(std::vector<uint8_t> &snapshot, const GSPresentationRequest &request,
+                                                             std::vector<uint8_t> &recycle)
+     {
++        // ER-280: the snapshot recorded on the GS thread for this vector is finished here (wait, copy out)
++        bool lostNow = false;
++        PendingPresent mine{};
++        {
++            std::lock_guard<std::mutex> pl(m_presentMutex);
++            if (m_pendingPresent.on && m_pendingPresent.out == &snapshot)
++            {
++                mine = m_pendingPresent;
++                m_pendingPresent.on = false;
++            }
++        }
++        if (mine.on)
++        {
++            HtScope ht(kHtPresent);
++            finishPresent(mine);
++            lostNow = m_vk.lost();
++        }
++        if (lostNow)
++        {
++            // the copies never ran: Software serves this frame from the host's local memory (not at the latch's exact
++            // point of the stream: after a lost device nothing is exact any more; the fallback's log line says so)
++            std::lock_guard<std::mutex> lock(m_mutex);
++            if (fallbackCheck())
++                m_fallback->SnapshotPresentPages(snapshot, mine.mask, mine.poison);
++            ++m_presentLost;
++        }
+         return m_presenter.Er145PresentFromSnapshot(snapshot, request, recycle); // the same conversion as Software
+     }
+ 
+@@ -2414,6 +2872,8 @@
+     GSTransferSnapshot GSGpuBackend::GetTransferSnapshot() const
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        if (m_fallback) // ER-280 (a getter: it does not switch by itself)
++            return m_fallback->GetTransferSnapshot();
+         GSTransferSnapshot result = m_transferState;
+         const size_t size = m_l2hValue != 0u ? m_l2hBytes : m_l2h.size();
+         result.localToHostPendingBytes = m_l2hReadPos < size ? size - m_l2hReadPos : 0u;
+@@ -2424,10 +2884,15 @@
+     bool GSGpuBackend::SaveCaptureState(std::vector<uint8_t> &out) const
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtOther); // ER-280
++        if (fallbackCheck())
++            return m_fallback->SaveCaptureState(out);
+         auto *self = const_cast<GSGpuBackend *>(this);
+         self->flushPass(kBrSync); // ER-279
+         finishL2h();
+         self->ensureEngineState(); // the engine holds the current CLUT and page cache record now
++        if (fallbackCheck()) // ER-280: lost while waiting
++            return m_fallback->SaveCaptureState(out);
+         const std::vector<uint8_t> e = engineBlob();
+         out.clear();
+         put(out, kCpuStateTag);
+@@ -2445,6 +2910,9 @@
+     bool GSGpuBackend::LoadCaptureState(const uint8_t *data, size_t size)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        HtScope ht(kHtOther); // ER-280
++        if (fallbackCheck())
++            return m_fallback->LoadCaptureState(data, size);
+         const uint8_t *p = data;
+         const uint8_t *end = data + size;
+         uint32_t tag = 0u;
+@@ -2554,6 +3022,12 @@
+             m_vk.submitAndWait();
+             const uint32_t *out = reinterpret_cast<const uint32_t *>(m_vk.readback.map + kRbL2h);
+             uint32_t diffs = 0u;
++            // ER-280 (diagnostic): PS2X_GS_HW_FORCE_SELFTEST_FAIL=1 flips the lowest bit of the GPU's result for case 0,
++            // so the comparison below finds a real difference and the Hardware renderer refuses to start (Software runs)
++            const char *forceFail = std::getenv("PS2X_GS_HW_FORCE_SELFTEST_FAIL");
++            const bool er280Flip = forceFail && forceFail[0] == '1';
++            if (er280Flip)
++                L << "[er280] PS2X_GS_HW_FORCE_SELFTEST_FAIL: the GPU's result of soft-float case 0 has its lowest bit flipped\n";
+             for (uint32_t i = 0; i < kCases; ++i)
+             {
+                 const uint32_t *c = &in[static_cast<size_t>(i) * 8u];
+@@ -2583,7 +3057,7 @@
+                 case 18: r = sf32_fabs(a); break;
+                 default: break;
+                 }
+-                const uint64_t g = out[2u * i] | (static_cast<uint64_t>(out[2u * i + 1u]) << 32);
++                const uint64_t g = (out[2u * i] | (static_cast<uint64_t>(out[2u * i + 1u]) << 32)) ^ ((er280Flip && i == 0u) ? 1u : 0u);
+                 if (g != r && diffs++ < 4u)
+                     L << "[er277] self-test: soft float case " << i << " op " << op << " mx 0x" << std::hex << mx << " a 0x" << A
+                       << " b 0x" << B << ": GPU 0x" << g << ", CPU 0x" << r << std::dec << "\n";

@@ -4165,7 +4165,7 @@ one-thread path, ER-304). Hardware replay time (host and GPU) is still above Sof
 
 ## 40. ER-313: CLUT loads in parallel in the Hardware renderer, equal to Software (ER-281 follow-up 1) (Wed 2 Dec 2026)
 
-Written by ER-313 (Opus 5.5, high), Wed 2 Dec 2026, from 14:43 to about 20:00 Eastern. Question (ER-281's finding,
+Written by ER-313 (Opus 5.5, high), Wed 2 Dec 2026, from 14:43 to 19:26 Eastern. Question (ER-281's finding,
 39.8): with the hardware-float raster, the Hardware renderer's GPU time is bounded by CLUT loads. Patch 27's
 `gs_clut.comp` does each load on one GPU thread (a 512-entry slot copy and an 8 KiB page copy on a cache miss, about
 0.17 ms per load, 64-179 loads per gameplay capture). Can one load be one workgroup, with the same bits as the
@@ -4386,3 +4386,157 @@ self-test's 10 loads):
 - Speed figures come from one machine (RTX 3050, driver 610.47) with the GPU otherwise idle; replay times vary by
   session (the serial and parallel columns are from the same session).
 - Unofficial labels: `PS2X_GS_HW_CLUT`, `gs_clut_par`, `--clut`, `kClutStatWord`.
+
+## 41. ER-280: the Hardware renderer on the GS thread in the live game, and its live proof (ER-144's build card e) (Wed 2 - Thu 3 Dec 2026)
+
+Written by ER-280 (Opus 5.5, high). Work ran Wed 2 Dec 20:07-20:32 Eastern, then paused on LuciDin's word. It resumed
+Thu 3 Dec 00:42-01:09 (the matrix), and the live runs went 03:22-03:52 (LuciDin overrode the 01:45 stop). Question
+(design `docs/gs_compute_design.md` 5.4, 6.1 steps 6-8): can the Hardware renderer run on ER-141's GS thread in the
+live game, still exactly Software's results, with the GPU started early instead of at the next readback, a Software
+fallback on a lost device, and how fast is it live?
+
+**Short answer: yes for every scene it can reach, and faster where the GS was the bound.**
+- **Live check mode, 0 mismatches.** Four check-mode runs compared Hardware with a synchronous Software shadow at every
+  presented frame and readback: SF, HF and the serial-CLUT path, from boot to the NEWGAME cutscene, plus HF gameplay
+  in the cave corridor. In all, 44,397 presented frames, 55,200 memory and state compares and 10,803 readbacks.
+- **Cross replays.** All 5 captures made live in Hardware replay to their live results through Software (single
+  thread and threaded) and through Hardware.
+- **Replay matrix, 0 differences.** 841 replays; Hardware 377 of 377 pairs equal to Software.
+- **Fallback.** A forced device loss falls back to Software with its log line, live and in replays. A forced self-test
+  refusal starts Software.
+- **Speed, live A/B.** The cutscene's heavier part goes from 18-20 FPS (Software, GS-bound) to 30 FPS (Hardware,
+  game-thread bound); the movies stay at 60 on both.
+- **Not reached live in Hardware:** the memory-card load screen (CONTINUE) and pause Options. Each costs seconds per
+  frame there (ER-304's one-thread path). L1 stopped at the slot list, so the save room, CONTINUE and pause Options were
+  not run live; the beach and save room are covered by the matrix only.
+
+The thirty-second local patch `er280_gs_live.patch` is an EX option inside the Hardware renderer, which stays off by
+default. Software is unchanged and stays the default. Change: `tools/recomp/ER-280_gs_live.md`.
+
+### 41.1 What changed on the GS thread
+
+| Change | Before (patches 27-31) | Now | Why exact |
+|---|---|---|---|
+| When work reaches the GPU | at sync points (readbacks, latches, snapshots) and at the 300 ms estimate budget; FINISH submitted only what was recorded, with the open pass still unrecorded | early (`PS2X_GS_HW_SUBMIT=early`, the default): the open pass closes at FINISH and is submitted then, after every 2,000 primitives closed into passes, and at each presenter snapshot. `sync` keeps the old behaviour | one queue and a full barrier before every command: submission timing changes when the GPU runs, never what it reads; a pass break only splits work (design 5.1) |
+| The presenter's page snapshot | recorded and waited for on the GS thread (it stalled every latch until the GPU had finished) | recorded and submitted on the GS thread into a 4 MiB presenter area (readback buffer 72 -> 76 MiB); the presenter's thread waits for that timeline value and copies the pages out | the copies sit at the same point of the stream; nothing else writes that area; an unfinished snapshot is finished before the next is recorded (the frontend never leaves one) |
+| Command-buffer ring | 4 deep: the GS thread waited whenever the GPU was more than 4 submissions behind | 16 deep | only how far the host may run ahead |
+| A lost device | logged, then every later call used dead GPU state | `VK_ERROR_DEVICE_LOST` (submit, wait, or `PS2X_GS_HW_FORCE_LOST`) switches every later call to a Software `GSCpuBackend` on the same local memory, with the CLUT, page cache record, transfer state and local-to-host bytes the host has; one log line says what was lost | not exact by nature: GPU writes not yet read back are gone, and the line says how many pages |
+
+Diagnostics: `PS2X_GS_HW_FORCE_LOST=N` (the N-th submission after the start-up self-test counts as lost),
+`PS2X_GS_HW_FORCE_SELFTEST_FAIL=1` (a real difference in self-test part (a)), and `PS2X_GS_HW_HOSTTIME=1` (host time
+by kind, with the GPU waits, at exit). No shader changed: every SPIR-V module is patch 31's.
+
+### 41.2 GPU safety
+
+- **Dry run first.** A CPU-only dry run of all 29 captures in both submission modes (`dry_all.txt`) showed the same
+  dispatches and the same pass counts in each mode, and the same worst submission estimates as ER-313's (up to 429 ms
+  estimated, against the 2 s reset). FINISH closes no extra pass in a replay: in the captures the latch follows FINISH
+  with no primitive between.
+- **Watchdog and load.** Every GPU run had the watchdog armed and ran as the one GPU job. 0 `nvlddmkm` events during
+  the card. Noita was closed for the live runs, at LuciDin's word.
+- **L1's stall.** With the GPU at 100% for the memory-card screen there was still no driver event: the submission
+  budget held under load.
+
+### 41.3 Replay matrix (Thu 3 Dec 00:42-01:09, the final patch-32 build, one GPU job)
+
+`er142_gs_replay` over all 29 readable captures: Software and Hardware (HF, parallel CLUT, early submission) in every
+setting (`PS2X_GS_THREAD` 0 / 1 / check, sprite flip 1 / 0, exact constant 1 / 0, plus `PS2X_GS_RASTER=0`). One
+default-settings replay per capture of ER-279's sync submission, the SF raster and the serial CLUT loads. 841 replays
+(`matrix.txt`, `matrix_agg.txt`):
+
+| Result | Count |
+|---|---|
+| Hardware (early) / Software pairs with the same end-VRAM SHA-256 and presented-frames digest | **377 of 377** |
+| Hardware sync / SF / serial-CLUT against Software | **29 / 29** each |
+| Check-mode replays with a mismatch | 0 of 232 |
+| Settings where thread modes disagree | 0 |
+| Software against ER-313's matrix | 377 of 377 equal (Software unchanged) |
+| Hardware (early) against ER-313's Hardware (sync) | 377 of 377 equal |
+| Latch mismatches against the live run | only ER-274's known ones, on both renderers (as spikes 35-40) |
+
+A first attempt on Wed (170 of 841, all equal) was stopped at the pause; the result above is the full rerun.
+
+### 41.4 Fallback
+
+| Test | Result |
+|---|---|
+| `PS2X_GS_HW_FORCE_SELFTEST_FAIL=1`, replay | self-test (a): 1 difference; `renderer: software (... self-test found a difference)`; the replay equals the Software reference |
+| `PS2X_GS_HW_FORCE_LOST=1`, replay | fallback before any draw (0 pages lost); the replay equals the reference exactly |
+| `FORCE_LOST=10` / `40`, replay (cutscene capture) | fallback line (174 / 206 pages stale, CLUT and page cache record lost); the replay completes on Software; end VRAM differs, as expected |
+| `FORCE_LOST=600`, live (run L5) | at about 10 s, during the logos: `falling back to Software from here`, 334 of 512 pages stale, CLUT kept, record lost; the game ran on in Software to the title; LuciDin: "picture looked fine" |
+
+### 41.5 Live runs (Thu 3 Dec 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`; LuciDin's yes for each, run tables per handoff item 7; `C:\rs\recomp\scripts\er280_run.ps1`, logs `work_er280\logs\live\`, shots `C:\rs\recomp\shots\er280_*`)
+
+| Run | Start | Setting | Route | Result |
+|---|---|---|---|---|
+| L1 | 03:22 | Hardware HF, check | boot, logos, FMV, title, CONTINUE | boot to title: 1,800 frames, 1,800 compares, **0 mismatches**. LuciDin: "froze on load screen", the memory-card slot list (on Software it responds at once). The process was blocked with the GPU at 100% and no driver event; killed by PID at his word. Reading (**Unconfirmed**): ER-304. That screen's capture `er276\gs_20261129_173731_0` takes 3.7 s per replay in Hardware (one full-screen textured primitive on the one-thread path), so live it costs seconds per frame. |
+| L2a | 03:25 | the same, NEWGAME route | | relaunched at LuciDin's word after about 40 s (no mismatch, no event) |
+| L2 | 03:26 | Hardware HF, check, captures | boot, title, NEWGAME, cutscene about 10 min, then gameplay (the cave corridor) | **35,439 frames, 45,600 compares, 10,161 readbacks, 0 mismatches** (4 padding-only); 3 captures (cutscene x2, gameplay). LuciDin closed the window after opening pause (ER-304's Options risk) |
+| L3 | 03:40 | Hardware **SF**, check | boot, title, NEWGAME, cutscene | **0 mismatches** over the run. The last progress line (1,184 frames, 1,200 compares) was printed early; the SF cutscene is slow (GPU 100%), and no mismatch line appeared up to the close at 120 s. 1 capture |
+| L4 | 03:43 | Hardware HF, **serial CLUT**, check | the same | **5,974 frames, 6,600 compares, 626 readbacks, 0 mismatches**; 1 capture |
+| L5 | 03:46 | Hardware HF, `FORCE_LOST=600` | boot, title | fallback (41.4) |
+| A / B | 03:49 / 03:51 | Software / Hardware HF, ER-272's temporary counters | logos, FMV, NEWGAME, about 60 s of cutscene | 41.6 |
+
+**Cross replays** (design 6.1 step 6): the 5 live Hardware captures in `E:\Claude\Project Ringsmith\captures\gs\er280\`
+(`gs_20261203_032930_0`, `_033015_1`, `_033807_2` (gameplay), `_034204_0` (SF), `_034504_0` (serial)) each replay to
+their live end VRAM and presented frames through Software with the GS thread off (the original path) and on, and
+through Hardware (HF; also SF for the SF capture, and both CLUT paths for the serial one). 0 latch, result or readback
+mismatches.
+
+Not run live: CONTINUE, the save room, the beach and pause Options. The CONTINUE route needs the memory-card slot list,
+and pause Options has the same one-thread path (4.7 s per replay); LuciDin ruled the NEWGAME route too long for
+gameplay tests until ER-304 is fixed. The corridor was reached through NEWGAME (L2).
+
+### 41.6 Speed
+
+**Live A/B** (ER-272's temporary counters, `scripts\er280_diag.py` apply / restore; per-second lines; frames = DISPFB1
+changes at VBlank; GS thread = its CPU time per second). The same short route both times; LuciDin drove:
+
+| Scene | Software (run A) | Hardware HF, early submission (run B) |
+|---|---|---|
+| Agetec / FromSoftware logos, FMV | 60 FPS | 60 FPS |
+| NEWGAME cutscene, first about 20 s | 27-28 FPS; GS thread 87-97% busy | 27-30 FPS; GS thread 81-92%; game thread waits 110-195 ms per second at the per-frame StoreImage drain |
+| cutscene, about 22-50 s in (the heavier part ER-272 timed) | **18-20 FPS**, GS-bound (GS thread 93-100%) | **30 FPS**, steady; StoreImage wait about 2 ms per second; GS thread 56-78%; game thread about 19 ms per frame (the bound at 30 FPS) |
+
+Reading it: Hardware removes the GS as the cutscene's bound; the game thread (EE + VU1, about 19 ms per frame) caps
+it at 30. The Hardware GS thread is still 56-92% busy on the CPU, more than the replay host times suggest. Its
+breakdown was not printed: closing the window skips the exit line, as with ER-271's VU1 counters. Why it is that busy
+is **Unconfirmed**. Candidates are the per-primitive pass building, the driver's own CPU time in `vkWaitSemaphores`
+or submissions, and the GS thread's spin before it sleeps (ER-231).
+
+**Replays** (Wed 20:2x with Noita on the GPU, the build before the 16-deep ring, `timing_probe.txt`, 5 replays each):
+early submission roughly halves the GS thread's busy time on gameplay captures (ER-141 corridor 100 -> 56 ms, ER-142
+corridor 166 -> 63 ms over 5 replays). Replay ms stay about the same (40-65 ms), because in a replay the presenter now
+waits for the GPU instead and no game work overlaps it. Host time per primitive is about 0.5 us for the draw (page
+sets, admission, binning) plus 0.2 us of set-up. The 16-deep ring cut command-buffer waits from 78 to 9 (cutscene) and
+from 1,519 to 134 (FMV) per 5 replays.
+
+**Ready to be the default?** Not yet. It is exact everywhere it was tested: 0 differences in the matrix, 0 live
+mismatches, the cross replays, the fallback. It is faster where the GS bounds the frame (the cutscene's heavier part,
+19 -> 30 FPS). But three screens are unusable live in Hardware (the memory-card slot list, pause Options, ER-142 menu
+2: seconds per frame). ER-304 is the blocker. After it, a gameplay A/B on the CONTINUE route (save room, corridor,
+beach) should precede LuciDin's decision.
+
+### 41.7 Files
+
+- Recomp: `patches/er280_gs_live.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 32,
+  `tools/recomp/ER-280_gs_live.md`, this section, spike 40's header (ER-313 ended 19:26, not about 20:00).
+- Patch 32's files (in `game_build\ps2xRuntime`): `src/lib/gs/gpu/gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`.
+- Outside git: `C:\rs\recomp\work_er280\` (`a\` the files before (`a_sha1.txt`), `pre\` the exes before,
+  `er280_build_2027\` the Wed build, `scripts\` (build, watchdog, watchdog_ev for L5, dry_all, timing, matrix, agg,
+  make_patch, er280_diag), `logs\` (`live\` the runs' logs, `cross\`, `dry\`), `forced\`, `dry_all.txt`,
+  `timing_probe.txt`, `matrix.txt`, `matrix_agg.txt`, `matrix_partial_2032.txt`, `PAUSE.md`);
+  `C:\rs\recomp\scripts\er280_run.ps1`; captures `E:\Claude\Project Ringsmith\captures\gs\er280\`.
+- `game_build`: patch 32 applied, the game exe rebuilt at 03:52 with Software default and no counters.
+
+### 41.8 Not verified / Unconfirmed / Unofficial
+
+- Live in Hardware: CONTINUE, the save room, the beach and pause Options (ER-304), and gameplay A/B speed.
+- Why L1 stalled: the ER-304 reading above is Unconfirmed (not traced live).
+- L3's check count after its last progress line: no mismatch line was printed, but no total either (the window was
+  closed).
+- Why the Hardware GS thread is still 56-92% busy live (41.6).
+- A real device loss (only forced ones were tested; a real one needs a GPU reset).
+- Other GPUs and drivers (the start-up self-test is the guard).
+- Unofficial labels: `PS2X_GS_HW_SUBMIT`, early / sync submission, `PS2X_GS_HW_FORCE_LOST`,
+  `PS2X_GS_HW_FORCE_SELFTEST_FAIL`, `PS2X_GS_HW_HOSTTIME`, presenter area, FINISH pass close.
