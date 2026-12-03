@@ -1,0 +1,199 @@
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 05:02:47.824887200 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 05:02:47.855701300 -0500
+@@ -681,6 +681,7 @@
+         uint64_t m_breaks[kBrCount]{};
+         uint32_t m_blockCap = kBlockCap; // ER-279
+         bool m_arithHf = false;           // ER-281: PS2X_GS_HW_ARITH=hf (the tile raster in hardware float)
++        bool m_zPagesZte = false;         // ER-304: PS2X_GS_HW_ZPAGES=zte (Z pages whenever ZTE is set, patch 32's rule)
+         bool m_clutPar = true;            // ER-313: CLUT loads as one workgroup (PS2X_GS_HW_CLUT=serial: ER-277's one invocation)
+ 
+         // ER-280: early submission (PS2X_GS_HW_SUBMIT): passes close at FINISH and the work is submitted then and every
+@@ -779,6 +780,7 @@
+                      passCluts = 0, passFlushes = 0, passXfers = 0, sprNarrowed = 0, sprWhole = 0, maxPassPrims = 0,
+                      maxBlock = 0; // ER-279
+             uint64_t hfPasses = 0, sfPasses = 0, hfPrims = 0, hfNot = 0; // ER-281
++            uint64_t zUnused = 0, zUnusedTexOnZ = 0;                       // ER-304
+             double worstTileEst = 0.0; // ER-279
+             uint64_t draws = 0, uploads = 0, uploadsOrdered = 0, copies = 0, copiesOrdered = 0, l2h = 0, clears = 0,
+                      clearsOrdered = 0, cluts = 0, clutSkips = 0, texflush = 0, pushedPages = 0, pulledPages = 0,
+@@ -854,6 +856,9 @@
+                       << " / whole " << m_st.sprWhole << "; worst submission estimate " << m_vk.worstSubmitEstMs()
+                       << " ms; GPU busy " << gpu << " ms" << std::endl;
+         }
++        if (m_st.zUnused != 0u)
++            std::cerr << "[er304] tile primitives with ZTE set and Z unused (no Z pages counted): " << m_st.zUnused
++                      << ", of them with texture pages on their Z area " << m_st.zUnusedTexOnZ << std::endl;
+         if (m_clutPar && m_st.cluts)
+         {
+             // ER-313: the parallel CLUT load's counters
+@@ -1312,6 +1317,13 @@
+             m_clutPar = false;
+         log += std::string("[er313] CLUT loads: ") +
+                (m_clutPar ? "parallel (one workgroup of 256)" : "serial (ER-277's one invocation)") + "\n";
++        // ER-304: a primitive's Z pages (Unofficial switch name PS2X_GS_HW_ZPAGES): counted only when the kernel reads or
++        // writes Z (default), or whenever ZTE is set (`zte`: patches 29-32's rule)
++        if (const char *zp = std::getenv("PS2X_GS_HW_ZPAGES"); zp && std::strcmp(zp, "zte") == 0)
++            m_zPagesZte = true;
++        log += std::string("[er304] Z pages: ") +
++               (m_zPagesZte ? "whenever ZTE is set (patch 32's rule)" : "only when Z is read or written (ZTST GEQUAL / GREATER, or ZMSK 0)") +
++               "\n";
+         // ER-280: when recorded work goes to the GPU (Unofficial switch name PS2X_GS_HW_SUBMIT)
+         m_submitEarly = submitEarlyFromEnv();
+         log += std::string("[er280] submission: ") +
+@@ -1725,6 +1737,7 @@
+         const bool zte = ((S.test >> 16) & 1u) != 0u;
+         const uint32_t ztest = zte ? ((S.test >> 17) & 3u) : 1u;
+         const bool zUsed = ztest >= 2u || (zte && S.zmask == 0u);
++        const bool zPages = m_zPagesZte ? zte : zUsed; // ER-304: PS2X_GS_HW_ZPAGES=zte keeps patch 32's rule (ZTE alone)
+         const bool fOk = S.fpsm == GS_PSM_CT32 || S.fpsm == GS_PSM_CT24 || S.fpsm == GS_PSM_CT16 || S.fpsm == GS_PSM_CT16S;
+         const bool zOk = !zte || S.zpsm == GS_PSM_Z32 || S.zpsm == GS_PSM_Z24 || S.zpsm == GS_PSM_Z16 || S.zpsm == GS_PSM_Z16S;
+         const bool boxOk = x0 >= 0 && y0 >= 0 && x1 < 2048 && y1 < 2048;
+@@ -1735,7 +1748,9 @@
+             rf = rectInfo(S.fpsm, S.fbp, S.fbw, static_cast<uint32_t>(x0), static_cast<uint32_t>(x1), static_cast<uint32_t>(y0),
+                           static_cast<uint32_t>(y1));
+             disjoint = rf.disjoint;
+-            if (zte)
++            // ER-304: Z pages only when the kernel touches Z (gsk_pixel reads Z only for ZTST GEQUAL / GREATER and
++            // writes it only with ZTE and ZMSK 0: zUsed); ZTE with ZTST ALWAYS and ZMSK 1 reads and writes no Z byte
++            if (zPages)
+             {
+                 rz = rectInfo(S.zpsm, S.zbp, S.fbw, static_cast<uint32_t>(x0), static_cast<uint32_t>(x1),
+                               static_cast<uint32_t>(y0), static_cast<uint32_t>(y1));
+@@ -1772,7 +1787,30 @@
+             flushPass(kBrOrdered);
+             markGpu(recordDraw(rec, false));
+             if (passLog())
++            {
+                 std::fprintf(stderr, "[er279 pass] per-primitive path: path %u, fresh after %d\n", m_lastPath, m_recFresh ? 1 : 0);
++                // ER-304 (diagnostic): which check refused it, and the numbers behind it
++                auto cnt = [](const std::array<uint64_t, 8> &a) {
++                    int n = 0;
++                    for (uint64_t w : a)
++                        for (; w != 0u; w &= w - 1u)
++                            ++n;
++                    return n;
++                };
++                std::array<uint64_t, 8> fz{}, tw{};
++                for (size_t i = 0; i < 8u; ++i)
++                    fz[i] = rf.pages[i] & rz.pages[i], tw[i] = tp[i] & written[i];
++                std::fprintf(stderr,
++                             "[er304] refused: %s%s%s%s%s%s | prim %u box %d..%d x %d..%d fpsm %u fbp %u fbw %u zte %u ztst %u zmsk %u "
++                             "zpsm %u zbp %u | tme %u tpsm %u tbp %u tbw %u texW %d texH %d fst %u lin %u wrap %u/%u | pages f %d z %d "
++                             "t %d f&z %d t&(f|z) %d fspan %lld..%lld zspan %lld..%lld\n",
++                             !boxOk ? "box " : "", !fOk ? "fpsm " : "", !zOk ? "zpsm " : "", (boxOk && fOk && zOk && !disjoint) ? "disjoint " : "",
++                             anyBit(rf.pages, rz.pages) ? "frame&Z " : "", (texReads && anyBit(tp, written)) ? "tex&written " : "", t, x0, x1,
++                             y0, y1, S.fpsm, S.fbp, S.fbw, zte ? 1u : 0u, (S.test >> 17) & 3u, S.zmask, S.zpsm, S.zbp, S.tme, S.tpsm,
++                             S.tbp0, S.tbw, S.texW, S.texH, S.fst, S.linear, S.wrapU, S.wrapV, cnt(rf.pages), cnt(rz.pages), cnt(tp),
++                             cnt(fz), cnt(tw), static_cast<long long>(rf.pMin), static_cast<long long>(rf.pMax),
++                             static_cast<long long>(rz.pMin), static_cast<long long>(rz.pMax));
++            }
+             return;
+         }
+ 
+@@ -1816,6 +1854,13 @@
+             hfCls = in ? hfModeCls : 0u;
+         }
+ 
++        if (zte && !zPages) // ER-304: counters only (the Z rectangle's pages, which this primitive does not touch)
++        {
++            ++m_st.zUnused;
++            if (texReads && anyBit(tp, rectInfo(S.zpsm, S.zbp, S.fbw, static_cast<uint32_t>(x0), static_cast<uint32_t>(x1),
++                                                static_cast<uint32_t>(y0), static_cast<uint32_t>(y1)).pages))
++                ++m_st.zUnusedTexOnZ;
++        }
+         PassState &Q = m_pass;
+         const uint64_t k0 = static_cast<uint64_t>(S.fbp) | (static_cast<uint64_t>(S.fbw) << 24) | (static_cast<uint64_t>(S.fpsm) << 40);
+         const uint64_t k1 = zUsed ? (static_cast<uint64_t>(S.zbp) | (static_cast<uint64_t>(S.zpsm) << 24)) : ~0ull;
+@@ -1838,7 +1883,7 @@
+                 why = kBrWar;
+             else if (anyBit(rf.pages, Q.Z) || anyBit(rz.pages, Q.F) ||
+                      (Q.hasF && std::max(Q.fMax, rf.pMax) - std::min(Q.fMin, rf.pMin) + 1 > static_cast<int64_t>(kPages)) ||
+-                     (zte && Q.hasZ && std::max(Q.zMax, rz.pMax) - std::min(Q.zMin, rz.pMin) + 1 > static_cast<int64_t>(kPages)))
++                     (zPages && Q.hasZ && std::max(Q.zMax, rz.pMax) - std::min(Q.zMin, rz.pMin) + 1 > static_cast<int64_t>(kPages)))
+                 why = kBrAlias;
+             else
+             {
+@@ -1913,7 +1958,7 @@
+         Q.fMin = Q.hasF ? std::min(Q.fMin, rf.pMin) : rf.pMin;
+         Q.fMax = Q.hasF ? std::max(Q.fMax, rf.pMax) : rf.pMax;
+         Q.hasF = true;
+-        if (zte)
++        if (zPages)
+         {
+             Q.zMin = Q.hasZ ? std::min(Q.zMin, rz.pMin) : rz.pMin;
+             Q.zMax = Q.hasZ ? std::max(Q.zMax, rz.pMax) : rz.pMax;
+diff -ruN a/ps2xRuntime/tools/er276_gs_fuzz.cpp b/ps2xRuntime/tools/er276_gs_fuzz.cpp
+--- a/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-12-03 05:02:47.948125700 -0500
++++ b/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-12-03 05:02:47.981498000 -0500
+@@ -31,6 +31,12 @@
+ //        page while it is stale and leaves it (a CLUT load's stale lead), or misses and comes back to it; 40 % of
+ //        those loads repeat the last one's place as T4 or T8 (CLD 1) and half of those uploads land on it. Without
+ //        it the random stream is unchanged.
++//   --zread (ER-304 local): half of the primitives take their texture from their own Z buffer's base (TBP = ZBP, half
++//        of those with TBW = FBW), and 70 % of those have Z neither read nor written (ZTE 1, ZTST ALWAYS, ZMSK 1: the
++//        menus' full-screen sprite), so the Hardware renderer's passes hold primitives whose texture is their unused
++//        Z area, while those with Z in use must still be refused; of the other half, 20 % put their frame on their
++//        own Z buffer (FBP = ZBP) with Z only read (ZTE 1, ZTST GEQUAL / GREATER, ZMSK 1: a frame / Z alias the page
++//        sets must still see). Without it the random stream is unchanged.
+ //   PS2X_SPRITE_FLIP / PS2X_GS_EXACT_CONSTANT apply to both backends as in the game.
+ // Exit code 0 = no difference; 1 = a difference (the first is printed, with the primitive).
+ 
+@@ -93,6 +99,7 @@
+         bool spread = false; // ER-278 local
+         uint32_t runs = 0u;   // ER-279 local
+         bool clut = false;    // ER-313 local
++        bool zread = false;   // ER-304 local
+         bool haveLastClut = false; // ER-313 local: the last --clut load on the CLUT pages
+         GSTex0Reg lastClut{};
+         GSTexClutReg lastClutReg{};
+@@ -174,6 +181,23 @@
+             c.test = static_cast<uint64_t>(r.u32()) & 0x7FFFFull;
+             if (r.chance(40))
+                 c.test = 0x70FF5ull & (r.chance(50) ? 0xFFFFFull : 0x7FFFEull); // the beach's TEST and variants
++            if (zread && r.chance(50)) // ER-304 local: read the Z buffer's area as a texture (the menus' full-screen sprite)
++            {
++                c.tex0.tbp0 = c.zbuf.zbp * 32u;
++                if (r.chance(50))
++                    c.tex0.tbw = static_cast<uint8_t>(c.frame.fbw);
++                if (r.chance(70)) // Z neither read nor written: ZTE 1, ZTST ALWAYS, ZMSK 1
++                {
++                    c.test = (c.test & ~0x70000ull) | 0x30000ull;
++                    c.zbuf.zmask = 1u;
++                }
++            }
++            else if (zread && r.chance(20)) // ER-304 local: the frame on its own Z buffer, Z only read (a frame / Z alias)
++            {
++                c.frame.fbp = c.zbuf.zbp;
++                c.test = (c.test & ~0x70000ull) | (r.chance(50) ? 0x50000ull : 0x70000ull); // ZTE 1, ZTST GEQUAL / GREATER
++                c.zbuf.zmask = 1u;
++            }
+             c.fba = r.below(2);
+             s.prim.iip = r.chance(70);
+             s.prim.tme = r.chance(75);
+@@ -308,6 +332,7 @@
+     bool spread = false;  // ER-278 local
+     uint32_t runs = 0u;   // ER-279 local
+     bool clutHeavy = false; // ER-313 local
++    bool zread = false;     // ER-304 local
+     uint64_t traceFrom = ~0ull; // ER-279 local (diagnostic)
+     bool hw = false;   // ER-277 local
+     bool xfer = false; // ER-277 local
+@@ -330,7 +355,8 @@
+         else if (a == "--xfer") xfer = true;
+         else if (a == "--every" && i + 1 < argc) every = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
+         else if (a == "--clut") clutHeavy = true; // ER-313 local
+-        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N] [--akernel] [--spread] [--runs N] [--clut]\n"); return 2; }
++        else if (a == "--zread") zread = true;    // ER-304 local
++        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N] [--akernel] [--spread] [--runs N] [--clut] [--zread]\n"); return 2; }
+     }
+ 
+     const size_t kMem = GSMem::MEMORY_SIZE;
+@@ -341,6 +367,7 @@
+     fz.spread = spread;
+     fz.runs = runs;
+     fz.clut = clutHeavy;
++    fz.zread = zread;
+     for (size_t i = 0; i < kMem; i += 8)
+     {
+         const uint64_t v = fz.r.next();

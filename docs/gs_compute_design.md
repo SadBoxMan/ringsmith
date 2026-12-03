@@ -540,7 +540,9 @@ never remove one. It also refuses the tile path for a primitive that would break
 | Self-alias: pixels at x >= FBW x 64 (they map into the next page row), or a buffer crossing the 4 MiB wrap | rectangle against FBW, and the page span | ordered path |
 | Lines, points, frame formats outside the tile kernel | prim type, psm | ordered path |
 
-The census found none of the first three. The **ordered path** is one workgroup that runs the primitive's pixels
+The census found none of the first three. A primitive's Z pages count only when Z is read (ZTST GEQUAL / GREATER)
+or written (ZTE with ZMSK 0): ZTE with ZTST ALWAYS and ZMSK 1 touches no Z byte (ER-304, after the menus' full-screen
+sprite, whose texture is its own unused Z area, was refused as feedback; spike 42). The **ordered path** is one workgroup that runs the primitive's pixels
 literally in the reference's loop order, with the page cache as the reference has it (miss, copy, deferred
 settle). It is slow (one primitive at a time) but exact, and the check mode names it in its counters.
 

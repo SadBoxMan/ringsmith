@@ -4540,3 +4540,176 @@ beach) should precede LuciDin's decision.
 - Other GPUs and drivers (the start-up self-test is the guard).
 - Unofficial labels: `PS2X_GS_HW_SUBMIT`, early / sync submission, `PS2X_GS_HW_FORCE_LOST`,
   `PS2X_GS_HW_FORCE_SELFTEST_FAIL`, `PS2X_GS_HW_HOSTTIME`, presenter area, FINISH pass close.
+
+## 42. ER-304: Z pages only when Z is used: the menus' full-screen sprite off the one-thread path (ER-279 follow-up 2) (Thu 3 Dec 2026)
+
+Written by ER-304 (Opus 5.5, medium), Thu 3 Dec 2026, 04:06-06:16 Eastern (unattended; no live run). Question: three
+menu captures (the memory-card slot list after CONTINUE, pause Options, ER-142 menu 2) took 3.5-4.8 s per replay in
+Hardware, and live the slot list stalled (ER-280's run L1, spike 41.5). Which page set refuses their full-screen
+textured primitive, and can the page sets be made exact so that it takes the tile path, with Software's results bit for
+bit?
+
+**Short answer: its Z pages, which it never touches; yes.**
+- **Cause.** On all three captures the refused primitive is a 640 x 224 sprite whose texture (TBP 4480, CT32, TBW 10,
+  bilinear) is the area of its own Z buffer (ZBP 4480, Z32). It has ZTE = 1 with ZTST = ALWAYS and ZMSK = 1, so the
+  kernel reads and writes no Z byte. But the page sets counted the Z rectangle whenever ZTE was set, so its 70 texture
+  pages met its 70 Z pages ("feedback") and ER-278's per-primitive path drew it on one GPU thread.
+- **Fix.** The thirty-third local patch `er304_gs_zpages.patch` (inside the Hardware renderer, which stays off by
+  default): a primitive's Z pages count only when Z is read (ZTST GEQUAL / GREATER) or written (ZTE with ZMSK 0).
+  `PS2X_GS_HW_ZPAGES=zte` keeps the old rule. No shader changes. Software is unchanged and the default.
+- **Proofs.** Replay matrix 986 replays, **442 of 442** Hardware / Software pairs equal; fuzzer 370,000 steps, 0
+  differences, 10,126 tile primitives drawn with their texture on their unused Z area; three negative controls
+  caught.
+- **Speed.** Memory-card load **3,508 -> 20 ms** per replay (174x), pause Options **4,542 -> 81 ms** (56x), ER-142 menu
+  2 **4,726 -> 53 ms** (89x). Still 1.9x, 5.8x and 2.4x Software's time: the passes' fixed costs, not the raster
+  (42.6).
+
+Change: `tools/recomp/ER-304_gs_zpages.md`.
+
+### 42.1 Which page set (PASSLOG plus a detail line)
+
+`PS2X_GS_HW_PASSLOG=1` now prints an `[er304] refused:` line for each primitive the pass path refuses: the check, the
+registers, the page counts. CPU-only dry runs (`PS2X_GS_HW_DRYRUN`) of the three captures, patch 32's rule:
+
+| Capture | Check | Primitive | Frame | Z | Texture | Pages f / z / t; t & (f or z) |
+|---|---|---|---|---|---|---|
+| `er276\gs_20261129_173731_0` (memory-card load) | texture meets written | sprite, box 0..639 x 0..223 | CT32, FBP 0, FBW 10 | ZTE 1, ZTST 1 (ALWAYS), ZMSK 1, Z32, ZBP 4480 | CT32, TBP 4480, TBW 10, 1024 x 256, STQ, bilinear, REPEAT | 70 / 70 / 70; 70 |
+| `er276\gs_20261129_173814_3` (pause Options) | the same | the same | the same | the same | the same | the same |
+| `gs_20261123_171551_2` (ER-142 menu 2) | the same | the same | CT32, FBP 2240, FBW 10 | the same | the same | the same |
+
+The frame and Z pages are apart (frame pages 0-69 or 70-139, Z 140-209). The texture is the Z area. ER-276's exact count
+had already found no real feedback (spike 38.10). The rule `gsk_pixel` follows (`gs_exact_kernel.h`, the per-pixel
+function the reference, the tile raster and the per-primitive path share):
+
+| Z access | When |
+|---|---|
+| read | ZTE 1 and ZTST GEQUAL or GREATER (with ZTE 0, `ztest` is ALWAYS) |
+| written | ZTE 1, ZMSK 0 and the alpha test keeps the Z write |
+| neither | ZTST ALWAYS (or ZTE 0) with ZMSK 1 |
+
+Z bytes are not read through the texture page cache. Patch 29's pass key already took the Z buffer only "when Z is read
+or written" (the same `zUsed`). Only the page sets still used ZTE alone.
+
+### 42.2 The change
+
+In `submitTile` (the pass admission) the Z rectangle's pages (and its page span, for the pass's 4 MiB alias rule) are
+taken only when `zUsed`. Then a primitive with Z unused has no Z pages: pixel ownership, feedback, RAW / WAR and the
+pass-level alias checks meet only the bytes it touches. A pass cannot mix primitives with Z used and unused (their pass
+keys differ). ER-278's per-primitive path (`recordDraw`: lines, points and refused primitives) keeps ZTE's rule; it is
+conservative, and nothing in the captures needs it. Counters: `[er304] tile primitives with ZTE set and Z unused (no Z
+pages counted): N, of them with texture pages on their Z area M`.
+
+Dry runs of all 34 captures (CPU only, `dry_all.txt`, before the first GPU run): only the three menu captures change
+host decisions. Their per-primitive draw is gone ("ordered primitive" breaks 1 -> 0, the same passes otherwise), and
+submissions go 123-136 -> 11-24 and dispatches 865-1,851 -> 305-1,291. Every other capture is as in ER-280's dry run.
+In those three captures every tile primitive has ZTE set with Z unused (58, 199 and 238), and exactly one per capture
+reads its Z area. No other capture has a tile primitive with Z unused.
+
+### 42.3 GPU safety
+
+One GPU job at a time; the watchdog (`work_er304\scripts\watchdog.ps1`) armed from 04:14 for every GPU run; 0
+`nvlddmkm` events and 0 `VK_ERROR_DEVICE_LOST` in any log. The dry runs sized the new work first: the menu captures'
+worst raster dispatch estimate 7.6 ms and worst submission estimate 303-305 ms, within the existing rules (a submission is sent once its estimate passes 300 ms; every other capture's worst stays at
+up to 429 ms, as in spikes 40-41). The first GPU run was one replay of the memory-card capture (equal to Software, 24.6 ms).
+
+### 42.4 Replay matrix (04:17-04:42, the final build, one GPU job)
+
+`er142_gs_replay` over all 34 readable captures (ER-280's five live captures added): Software and Hardware (HF,
+parallel CLUT, early submission) in every setting (`PS2X_GS_THREAD` 0 / 1 / check x sprite flip 1 / 0 x exact constant
+1 / 0, plus `PS2X_GS_RASTER=0`), and per capture one default-settings replay of the sync submission, the SF raster and
+the serial CLUT loads. 986 replays (`matrix.txt`, `matrix_agg.txt`):
+
+| Result | Count |
+|---|---|
+| Hardware / Software pairs with the same end-VRAM SHA-256 and presented-frames digest | **442 of 442** |
+| Hardware sync / SF / serial CLUT against Software | **34 / 34** each |
+| Check-mode replays with a mismatch | 0 of 272 |
+| Settings where thread modes disagree | 0 |
+| Software against ER-280's matrix (its 29 captures) | 377 of 377 equal (Software unchanged) |
+| Hardware against ER-280's Hardware | 377 of 377 equal |
+| Latch mismatches against the live run | only ER-274's known ones (`gs_20261128_145024_2`, `gs_20261129_173512_0` with patch 24 off), on both renderers |
+
+`PS2X_GS_HW_ZPAGES=zte` on the three menu captures: the old per-primitive path (3.5-4.7 s), equal to Software.
+
+### 42.5 Fuzzer and negative controls
+
+New fuzzer mode `--zread`. Half of the primitives take their texture from their own Z buffer (TBP = ZBP, half of
+those with TBW = FBW), and 70% of those have Z unused (ZTE 1, ZTST ALWAYS, ZMSK 1: the menus' sprite). Of the other
+half, 20% put their frame on their own Z buffer with Z only read (ZTST GEQUAL / GREATER, ZMSK 1): a frame / Z alias that
+must still be refused. Campaign, one GPU job (05:02-06:12, `fuzz_campaign.txt`, `fuzz_table_raw.txt`):
+
+| Seed | Arith | Switches (exact / flip / ER-143) | Mode | Steps (compared every) | Primitives | Tile primitives with Z unused (texture on their Z area) | Differences |
+|---|---|---|---|---|---|---|---|
+| 601 | hf | 1 / 1 / 1 | `--zread --runs 40` | 50,000 (25) | 38,952 | 4,163 (1,857) | 0 |
+| 602 | hf | 0 / 0 / 0 | `--zread` | 20,000 (1) | 15,569 | 1,645 (740) | 0 |
+| 603 | hf | 1 / 1 / 1 | `--zread --runs 40 --mx game` | 50,000 (25) | 39,002 | 3,991 (1,865) | 0 |
+| 604 | hf | 1 / 0 / 1 | `--zread --runs 200` | 30,000 (50) | 23,337 | 2,495 (1,147) | 0 |
+| 605 | hf | 1 / 1 / 1 | `--zread --akernel --runs 40` | 30,000 (25) | 23,416 | 2,649 (1,243) | 0 |
+| 606 | hf | 0 / 1 / 0 | `--zread --clut --runs 40` | 30,000 (25) | 13,830 | 1,415 (680) | 0 |
+| 607 | hf | 1 / 1 / 1 | `--runs 40` | 30,000 (25) | 23,494 | 219 (0) | 0 |
+| 608 | hf | 0 / 0 / 0 | (plain) | 30,000 (25) | 23,276 | 252 (20) | 0 |
+| 609 | hf | 1 / 0 / 1 | `--zread --runs 40 --big` | 20,000 (10) | 15,538 | 1,429 (629) | 0 |
+| 611 | sf | 1 / 1 / 1 | `--zread --runs 40` | 30,000 (25) | 23,334 | 2,516 (1,201) | 0 |
+| 612 | sf | 0 / 0 / 0 | `--zread` | 20,000 (1) | 15,628 | 1,644 (744) | 0 |
+| 613 | sf | 1 / 1 / 1 | `--runs 40` | 30,000 (25) | 23,263 | 204 (0) | 0 |
+| **total** | | | | **370,000** | **278,639** | **22,622 (10,126)** | **0** |
+
+(All runs `--hw --xfer`: 39,415 CLUT loads, 7,343 TEXFLUSH and 46,020 transfers / clears / writes in all.)
+
+**Negative controls** (`game_build\out\neg`; plants switched by `PS2X_ER304_PLANT`, which existed only there; the source
+was restored afterwards and checked by SHA-1, 7b234444; `neg_results.txt`). Seed 710, 5,000 steps, compared every step:
+
+| Plant | `--zread` | `--zread --runs 40` |
+|---|---|---|
+| none (the real rule) | 0 differences | 0 differences |
+| Z pages never counted | caught, step 798 (7 local-memory bytes) | caught, step 675 (the record) |
+| Z pages only for a Z read (Z writes missed) | caught, step 1,540 | caught, step 1,612 |
+| Z pages only for a Z write (Z reads missed) | not caught | caught, step 1,206 (4 local-memory bytes) |
+
+The third plant needs a frame on Z pages that are only read. Before the frame / Z alias case was added to `--zread`
+it passed 70,000 steps (seeds 700-702; `neg_results.txt`), so that case is what makes the fuzzer see it.
+
+### 42.6 Speed
+
+`scripts/timing.sh`, default settings (GS thread on), one replay at a time, 06:12-06:14, GPU otherwise near idle;
+GPU busy from timestamps (`timing.txt`, `speed_table.txt`). Every Hardware replay ended with Software's end VRAM and
+frames digest, on all 34 captures.
+
+| Capture | Software ms | Hardware ms (ER-280, spike 41 / ER-313) | Hardware ms (ER-304) | GPU busy ms | ER-304 / Software |
+|---|---|---|---|---|---|
+| memory-card load | 10.5 | 3,508 (with `PS2X_GS_HW_ZPAGES=zte` today) | **20.1** | 15.6 | 1.9x |
+| pause Options | 14.1 | 4,542 | **81.4** | 76.3 | 5.8x |
+| ER-142 menu 2 | 21.9 | 4,726 | **53.3** | 41.1 | 2.4x |
+
+Elsewhere the host decisions did not change: on the gameplay, cutscene and movie captures Hardware takes 0.61-1.49x
+Software's replay time in this run. The three menus are no longer the outliers by hundreds of times. They now run at about 12-50 frames
+per second if a capture is one frame of work (it is by default, spike 19). Their GPU time is many small passes, not
+raster: 46, 173 and 203 passes (most closed by uploads, "transfer", and by "cache order"), worst raster dispatch
+estimate 7.6 ms, about 0.2-0.45 ms of GPU per pass. That is the per-pass fixed cost ER-305 measures (reading:
+**Unconfirmed**, not timed per pass here). Pause Options at 81 ms per frame would still feel slow live; ER-315's live
+run will show it.
+
+### 42.7 Files
+
+- Recomp: `patches/er304_gs_zpages.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 33,
+  `tools/recomp/ER-304_gs_zpages.md`, this section, a line in `docs/gs_compute_design.md` 5.3.
+- Patch 33's files (in `game_build\ps2xRuntime`): `src/lib/gs/gpu/gs_gpu_backend.cpp`, `tools/er276_gs_fuzz.cpp`.
+- Outside git: `C:\rs\recomp\work_er304\` (`a\` the files before (`a_sha1.txt`), `pre\` the exes before, `scripts\`
+  (build, build_neg, watchdog, dry_all, matrix, agg, timing, fuzz_campaign, make_patch, plant, edit scripts), `logs\`
+  (`dry\` the dry runs, matrix and timing run logs, the watchdog's output), `neg\` (the plant runs, the clean source
+  and its SHA-1), `dry_all.txt`, `dry_counters.txt`, `matrix.txt`, `matrix_agg.txt`, `matrix_partial_stopped.txt` (a
+  first matrix stopped at 52 lines to add the counters), `fuzz_jobs.txt`, `fuzz_campaign.txt`, `fuzz_logs\`,
+  `neg_results.txt`, `timing*.txt`, `speed_table.txt`, `er304_gs_zpages.patch`); `game_build\out\neg\` the
+  negative-control build.
+- `game_build`: patch 33 applied; the replay tool and fuzzer rebuilt; the game exe rebuilt with Software default.
+
+### 42.8 Not verified / Unconfirmed / Unofficial
+
+- Live in Hardware: the memory-card slot list, CONTINUE, the save room and pause Options (LuciDin holds live runs for
+  him; the CONTINUE-route live check and gameplay A/B are ER-315's). That L1's live stall was this primitive is now
+  very likely but **Unconfirmed** live.
+- Why the menu captures' remaining GPU time is per-pass cost (42.6): **Unconfirmed** (not timed per pass).
+- ER-278's per-primitive path still counts Z pages whenever ZTE is set (conservative, unchanged).
+- Other GPUs and drivers (the start-up self-test is the guard).
+- Unofficial labels: `PS2X_GS_HW_ZPAGES`, `--zread`, `PS2X_ER304_PLANT` (negative-control tree only), the
+  `[er304]` lines.
