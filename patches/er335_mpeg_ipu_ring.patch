@@ -1,0 +1,484 @@
+diff -ruN a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h	2026-12-04 04:22:55.163672500 -0500
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h	2026-12-04 04:22:55.464099900 -0500
+@@ -321,6 +321,7 @@
+     [[noreturn]] void invokeCurrentSequence(std::vector<GuestInvocation> invocations);
+     [[nodiscard]] bool hasInvocation(GuestInvocationKind kind, uint64_t tag) const;
+     [[nodiscard]] uint32_t invocationStackTop();
++    void releaseInvocationStacks(int threadId); // ER-335
+ 
+     int addIrqHandler(bool dmac,
+                       uint32_t cause,
+@@ -455,6 +456,7 @@
+     uint32_t m_gsVSyncCallbackGp = 0;
+     uint32_t m_gsVSyncCallbackSp = 0;
+     std::unordered_map<uint64_t, uint32_t> m_invocationStackTops;
++    std::vector<uint32_t> m_freeInvocationStacks; // ER-335
+     std::atomic<uint64_t> m_nextDeadlineCycle{0};
+     std::chrono::steady_clock::time_point m_hostAnchor{};
+     std::atomic<std::chrono::steady_clock::rep> m_nextDeadlineHostTicks{std::numeric_limits<std::chrono::steady_clock::rep>::max()};
+diff -ruN a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+--- a/ps2xRuntime/include/runtime/ps2_memory.h	2026-12-04 04:22:55.154910000 -0500
++++ b/ps2xRuntime/include/runtime/ps2_memory.h	2026-12-04 04:22:55.411045000 -0500
+@@ -451,6 +451,7 @@
+     std::array<EeTimer, 4> m_eeTimers{};
+     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
+     void completeDmacChannel(uint32_t channelBase, uint32_t cause);
++    bool tryProcessIpuInSink(uint32_t channelBase, uint32_t chcr); // ER-335
+     void queueCompletedDmacCause(uint32_t cause);
+ };
+ 
+diff -ruN a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-12-04 04:22:55.067073100 -0500
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-12-04 04:22:55.464099900 -0500
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "runtime/ee_scheduler.h"
+ 
+ #include "ps2_log.h"
+@@ -385,6 +386,25 @@
+     m_eventCv.notify_one();
+ }
+ 
++namespace
++{
++    // ER-335: the PS2 EE kernel schedules by priority only: a thread keeps the CPU until it waits, yields
++    // (RotateThreadReadyQueue) or a thread of higher priority becomes ready; threads of equal priority are
++    // not time-sliced. Upstream preempted a thread after 65,536 charged cycles whenever another thread of
++    // the same priority was ready, which let Eternal Ring's movie player (three priority-0 threads that rely
++    // on running uninterrupted between yields) overwrite its own decoder state and hang after an FMV skip.
++    // PS2X_EE_TIMESLICE=1 keeps upstream's slice (the original code path).
++    bool eeTimeSliceEnabled() noexcept
++    {
++        static const bool s_enabled = []
++        {
++            const char *v = std::getenv("PS2X_EE_TIMESLICE");
++            return v != nullptr && v[0] != 0 && v[0] != '0';
++        }();
++        return s_enabled;
++    }
++}
++
+ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+ {
+     accountCycles(cycles);
+@@ -418,6 +438,10 @@
+         }
+     }
+ 
++    if (!eeTimeSliceEnabled()) // ER-335: no round-robin slice between equal priorities
++    {
++        return false;
++    }
+     if (m_eeCycle < m_sliceEndCycle)
+     {
+         return false;
+@@ -520,6 +544,7 @@
+     {
+         ownedStack = it->second.stack;
+     }
++    releaseInvocationStacks(id); // ER-335
+     m_threads.erase(it);
+     publishSnapshot();
+     return KE_OK;
+@@ -568,6 +593,7 @@
+     m_currentThreadId = 0;
+     if (deleteThreadRecord && id != kMainThreadId)
+     {
++        releaseInvocationStacks(id); // ER-335
+         m_threads.erase(id);
+     }
+     if (ownedStack != 0u)
+@@ -1203,6 +1229,33 @@
+                        });
+ }
+ 
++// ER-335: a deleted thread's invocation stacks go back to a free list (PS2X_EE_STACK_REUSE=0 keeps upstream,
++// which kept them for ever: one per thread id and depth, from a 1 MiB area that new threads used up).
++void EeScheduler::releaseInvocationStacks(int threadId)
++{
++    static const bool s_reuse = []
++    {
++        const char *v = std::getenv("PS2X_EE_STACK_REUSE");
++        return !(v != nullptr && v[0] == '0' && v[1] == 0);
++    }();
++    if (!s_reuse)
++    {
++        return;
++    }
++    for (auto it = m_invocationStackTops.begin(); it != m_invocationStackTops.end();)
++    {
++        if (static_cast<int>(static_cast<uint32_t>(it->first >> 32u)) == threadId)
++        {
++            m_freeInvocationStacks.push_back(it->second);
++            it = m_invocationStackTops.erase(it);
++        }
++        else
++        {
++            ++it;
++        }
++    }
++}
++
+ uint32_t EeScheduler::invocationStackTop()
+ {
+     assertExecutor();
+@@ -1220,7 +1273,16 @@
+         return existing->second;
+     }
+     constexpr uint32_t kInvocationStackSize = 0x4000u;
+-    const uint32_t top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
++    uint32_t top = 0u;
++    if (!m_freeInvocationStacks.empty()) // ER-335: a deleted thread's stack first
++    {
++        top = m_freeInvocationStacks.back();
++        m_freeInvocationStacks.pop_back();
++    }
++    else
++    {
++        top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
++    }
+     if (top == 0u)
+     {
+         throw std::runtime_error("EE invocation stack space exhausted");
+diff -ruN a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp	2026-12-04 04:22:55.029923900 -0500
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp	2026-12-04 04:22:55.411045000 -0500
+@@ -1,3 +1,4 @@
++#include <cstdlib> // ER-335
+ #include "Common.h"
+ #include "MPEG.h"
+ #include "runtime/ee_scheduler.h"
+@@ -1621,7 +1622,8 @@
+                                          R5900Context *callerCtx,
+                                          PS2Runtime *runtime,
+                                          const MpegStreamCallbackEvent &event,
+-                                         const MpegRegisteredCallback &callback)
++                                         const MpegRegisteredCallback &callback,
++                                         std::vector<GuestInvocation> *syncOut = nullptr) // ER-335
+         {
+             if (!rdram || !callerCtx || !runtime || callback.func == 0u || !runtime->hasFunction(callback.func))
+             {
+@@ -1655,9 +1657,34 @@
+             {
+                 runtime->guestFree(cbDataAddr);
+             };
++            if (syncOut != nullptr) // ER-335
++            {
++                syncOut->push_back(std::move(invocation));
++                return;
++            }
+             runtime->eeScheduler().queueInvocation(std::move(invocation));
+         }
+ 
++        // ER-335: run queued stream callbacks one after another on the current thread, each started from the
++        // completion of the one before, so they share one invocation depth (and one callback stack).
++        void er335RunCallbackChain(PS2Runtime *runtime, std::shared_ptr<std::vector<GuestInvocation>> chain, size_t index)
++        {
++            GuestInvocation invocation = std::move((*chain)[index]);
++            auto inner = std::move(invocation.onComplete);
++            invocation.onComplete = [runtime, chain, index, inner](const R5900Context &done, R5900Context &parent)
++            {
++                if (inner)
++                {
++                    inner(done, parent);
++                }
++                if (index + 1u < chain->size())
++                {
++                    er335RunCallbackChain(runtime, chain, index + 1u);
++                }
++            };
++            runtime->eeScheduler().invokeCurrent(std::move(invocation));
++        }
++
+         void dispatchStreamCallbacks(uint8_t *rdram,
+                                      R5900Context *ctx,
+                                      PS2Runtime *runtime,
+@@ -1668,13 +1695,30 @@
+                 return;
+             }
+ 
++            // ER-335: real libmpeg calls the stream callbacks inside sceMpegDemuxPss / DemuxPssRing, in stream
++            // order, on the calling thread. Upstream queued them as asynchronous invocations, which start on
++            // whatever thread next reaches the dispatcher: two of Eternal Ring's video callbacks could then both
++            // pass the ring's free-space check before either added its bytes (one started on the decoder thread
++            // while the main thread's copy was time-sliced away), so the ring's pending count overshot its size.
++            // Now they run as one sequence on the caller before it continues (the demux sets its return value
++            // first). PS2X_MPEG_SYNC_CB=0 keeps the original queued callbacks.
++            static const bool s_er335Sync = []
++            {
++                const char *v = std::getenv("PS2X_MPEG_SYNC_CB");
++                return !(v != nullptr && v[0] == '0' && v[1] == 0);
++            }();
++            std::vector<GuestInvocation> sync;
+             for (const MpegStreamCallbackEvent &event : events)
+             {
+                 for (const MpegRegisteredCallback &callback : event.callbacks)
+                 {
+-                    dispatchGuestStreamCallback(rdram, ctx, runtime, event, callback);
++                    dispatchGuestStreamCallback(rdram, ctx, runtime, event, callback, s_er335Sync ? &sync : nullptr);
+                 }
+             }
++            if (!sync.empty())
++            {
++                er335RunCallbackChain(runtime, std::make_shared<std::vector<GuestInvocation>>(std::move(sync)), 0u);
++            }
+         }
+ 
+         void dispatchStreamCallbacksUnlocked(uint8_t *rdram,
+@@ -2039,6 +2083,20 @@
+         {
+             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+             getPlaybackState(param_1) = makeFreshPlaybackState();
++            // ER-335: real sceMpegCreate initialises the struct, its callback table included. Upstream kept
++            // the HLE's list of a struct's callbacks across creates; Eternal Ring re-creates the same struct and
++            // adds its six callbacks for every movie (its sceMpegDelete is a stub), so movie n ran n Background
++            // callbacks per sceMpegGetPicture, each on a new invocation depth with its own 16 KiB stack, until the
++            // 1 MiB callback stack area ran out (about 10 movies upstream). PS2X_MPEG_CREATE_RESET=0 keeps them.
++            static const bool s_er335CreateReset = []
++            {
++                const char *v = std::getenv("PS2X_MPEG_CREATE_RESET");
++                return !(v != nullptr && v[0] == '0' && v[1] == 0);
++            }();
++            if (s_er335CreateReset)
++            {
++                g_mpeg_stub_state.callbacksByMpeg.erase(param_1);
++            }
+         }
+ 
+         const uint32_t puVar4 = uVar3 + 0x108u;
+@@ -2184,8 +2242,8 @@
+             });
+         }
+ 
++        setReturnS32(ctx, static_cast<int32_t>(consumed)); // ER-335: before the callbacks, which may not return here
+         dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, callbackEvents);
+-        setReturnS32(ctx, static_cast<int32_t>(consumed));
+     }
+ 
+     void sceMpegDemuxPssRing(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -2283,8 +2341,8 @@
+             });
+         }
+ 
++        setReturnS32(ctx, static_cast<int32_t>(consumed)); // ER-335: before the callbacks, which may not return here
+         dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, callbackEvents);
+-        setReturnS32(ctx, static_cast<int32_t>(consumed));
+     }
+ 
+     void sceMpegDispCenterOffX(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -2483,16 +2541,42 @@
+     // is not called: the HLE does not use the guest IPU path.)
+     void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        constexpr uint32_t kMpegCbNodata = 1u;      // ER-335
+         constexpr uint32_t kMpegCbBackground = 4u;
+         const uint32_t mpegAddr = getRegU32(ctx, 4);
++        // ER-335: Nodata (type 1) callbacks too, before the Background ones. Real libmpeg calls Nodata when
++        // the IPU wants more of the bitstream; games refill their IPU input ring there (Eternal Ring frees the
++        // sectors the to-IPU DMA has read, queues the new ones and restarts the DMA, which the runtime
++        // completes as a sink, ps2_memory.cpp). Without it the ring never drains: it fills about 256 KiB into
++        // each movie and the player's end-of-input write (4 bytes) can find no room, so the movie hangs on
++        // its last frame (the FMV skip and the attract loop). PS2X_MPEG_NODATA=0 keeps the original.
++        static const bool s_er335Nodata = []
++        {
++            const char *v = std::getenv("PS2X_MPEG_NODATA");
++            return !(v != nullptr && v[0] == '0' && v[1] == 0);
++        }();
+         std::vector<MpegRegisteredCallback> background;
+         {
+             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
++            // ER-335: Nodata only while the video stream still has bitstream to come. Once its end has been
++            // demuxed, libmpeg asks for no more data, so the last batch stays counted in the game's ring and
++            // the player ends through its decoder state 3 (queue drained), as on PCSX2, not through its
++            // 'ring empty' test, which the instant sink would otherwise make true before the last pictures.
++            const MpegPlaybackState &er335Playback = getPlaybackState(mpegAddr);
++            const bool er335StreamOpen = !er335Playback.streamEnded && !er335Playback.videoEndedAtSequenceEnd;
+             auto it = g_mpeg_stub_state.callbacksByMpeg.find(mpegAddr);
+             if (it != g_mpeg_stub_state.callbacksByMpeg.end())
+             {
+                 for (const MpegRegisteredCallback &callback : it->second)
+                 {
++                    if (s_er335Nodata && er335StreamOpen && !callback.stream && callback.type == kMpegCbNodata &&
++                        callback.func != 0u && runtime->hasFunction(callback.func))
++                    {
++                        background.push_back(callback); // ER-335: Nodata first
++                    }
++                }
++                for (const MpegRegisteredCallback &callback : it->second)
++                {
+                     if (!callback.stream && callback.type == kMpegCbBackground &&
+                         callback.func != 0u && runtime->hasFunction(callback.func))
+                     {
+@@ -2515,7 +2599,7 @@
+             if (uint8_t *data = cbDataAddr ? getMemPtr(rdram, cbDataAddr) : nullptr)
+             {
+                 std::memset(data, 0, kMpegCallbackDataSize);
+-                *reinterpret_cast<uint32_t *>(data + 0x00u) = kMpegCbBackground;
++                *reinterpret_cast<uint32_t *>(data + 0x00u) = callback.type; // ER-335: 1 Nodata or 4 Background
+             }
+             GuestInvocation invocation{};
+             invocation.kind = GuestInvocationKind::HleCall;
+diff -ruN a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp	2026-12-04 04:22:55.058572600 -0500
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp	2026-12-04 04:22:55.412041900 -0500
+@@ -1,3 +1,5 @@
++#include <iostream> // ER-335
++#include <cstdlib> // ER-335
+ #include "runtime/ps2_memory.h"
+ #include "runtime/ps2_address.h"
+ #include "runtime/gs/gs_frontend.h"
+@@ -1311,6 +1313,11 @@
+                 return true;
+             }
+ 
++            if (tryProcessIpuInSink(channelBase, value)) // ER-335
++            {
++                return true;
++            }
++
+             if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && (m_gsVRAM || channelBase == 0x10008000u))
+             {
+                 auto enqueueTransfer = [&](uint32_t srcAddr, uint32_t qwCount)
+@@ -1660,6 +1667,141 @@
+     return true;
+ }
+ 
++// ER-335: a to-IPU DMA (channel 4) completes at once as a sink. The runtime decodes movies in the HLE
++// libmpeg from its own copy of the demuxed stream and does not emulate the IPU, so the data is not used; what
++// the guest sees is what the DMAC leaves after the IPU has taken it: MADR / TADR past the last tag, QWC 0,
++// CHCR.TAG = that tag's upper half, STR clear, D_STAT CIS4 and the DMAC interrupt. Games that refill an IPU
++// input ring from libmpeg's Nodata callback count the sectors read from MADR (Eternal Ring, func_001C79D8).
++// Source chain tags: refe 0, cnt 1, next 2, ref 3, refs 4, call 5, ret 6, end 7; call / ret use the two
++// CHCR.ASP slots (D4_ASR0 / ASR1 at +0x40 / +0x50). The walk stops at refe / end, a ret with ASP 0, a tag
++// with IRQ while CHCR.TIE is set, or after 65,536 tags (a ring without an end; logged once).
++// PS2X_IPU_SINK=0 keeps the original (the start is stored and nothing moves).
++bool PS2Memory::tryProcessIpuInSink(uint32_t channelBase, uint32_t chcr)
++{
++    static constexpr uint32_t kToIpu = 0x1000B400u;
++    if (channelBase != kToIpu)
++        return false;
++    static const bool s_enabled = []
++    {
++        const char *v = std::getenv("PS2X_IPU_SINK");
++        return !(v != nullptr && v[0] == '0' && v[1] == 0);
++    }();
++    if (!s_enabled)
++        return false;
++
++    uint32_t madr = m_ioRegisters[kToIpu + 0x10u] & 0x7FFFFFF0u;
++    uint32_t qwc = m_ioRegisters[kToIpu + 0x20u] & 0xFFFFu;
++    uint32_t tadr = m_ioRegisters[kToIpu + 0x30u] & 0x7FFFFFF0u;
++    uint32_t asr[2] = {m_ioRegisters[kToIpu + 0x40u] & 0x7FFFFFF0u, m_ioRegisters[kToIpu + 0x50u] & 0x7FFFFFF0u};
++    uint32_t asp = (chcr >> 4u) & 0x3u;
++    const uint32_t mode = (chcr >> 2u) & 0x3u;
++    const bool tie = (chcr & 0x80u) != 0u;
++
++    // the rest of the current transfer (normal mode: all of it)
++    madr = (madr + qwc * 16u) & 0x7FFFFFF0u;
++    qwc = 0u;
++
++    auto readTag = [this](uint32_t addr, uint64_t &tag) -> bool
++    {
++        if (addr & 0x80000000u)
++        {
++            const uint32_t off = addr & (PS2_SCRATCHPAD_SIZE - 1u) & ~0xFu;
++            std::memcpy(&tag, m_scratchpad + off, sizeof(tag));
++            return true;
++        }
++        const uint32_t phys = addr & 0x01FFFFF0u;
++        if (phys > PS2_RAM_SIZE - 16u)
++            return false;
++        std::memcpy(&tag, m_rdram + phys, sizeof(tag));
++        return true;
++    };
++
++    if (mode == 1u)
++    {
++        uint32_t id = (chcr >> 28u) & 0x7u;
++        // restarted after a refe / end tag with nothing left: the DMAC ends at once
++        bool done = (id == 0u || id == 7u) && (m_ioRegisters[kToIpu + 0x20u] & 0xFFFFu) == 0u;
++        uint32_t steps = 0u;
++        while (!done)
++        {
++            if (++steps > 65536u)
++            {
++                static bool s_logged = false;
++                if (!s_logged)
++                {
++                    s_logged = true;
++                    std::cerr << "[er335] to-IPU DMA chain without an end after 65536 tags; stopped" << std::endl;
++                }
++                break;
++            }
++            uint64_t tag = 0u;
++            if (!readTag(tadr, tag))
++                break;
++            const uint32_t tagQwc = static_cast<uint32_t>(tag & 0xFFFFu);
++            id = static_cast<uint32_t>((tag >> 28u) & 0x7u);
++            const bool irq = ((tag >> 31u) & 0x1u) != 0u;
++            const uint32_t addr = static_cast<uint32_t>((tag >> 32u) & 0xFFFFFFF0u);
++            chcr = (chcr & 0x0000FFFFu) | (static_cast<uint32_t>(tag) & 0xFFFF0000u);
++            switch (id)
++            {
++            case 0u: // refe
++                madr = (addr + tagQwc * 16u) & 0x7FFFFFF0u;
++                tadr = (tadr + 16u) & 0x7FFFFFF0u;
++                done = true;
++                break;
++            case 1u: // cnt
++                madr = (tadr + 16u + tagQwc * 16u) & 0x7FFFFFF0u;
++                tadr = madr;
++                break;
++            case 2u: // next
++                madr = (tadr + 16u + tagQwc * 16u) & 0x7FFFFFF0u;
++                tadr = addr & 0x7FFFFFF0u;
++                break;
++            case 3u: // ref
++            case 4u: // refs
++                madr = (addr + tagQwc * 16u) & 0x7FFFFFF0u;
++                tadr = (tadr + 16u) & 0x7FFFFFF0u;
++                break;
++            case 5u: // call
++                madr = (tadr + 16u + tagQwc * 16u) & 0x7FFFFFF0u;
++                if (asp >= 2u)
++                {
++                    done = true;
++                    break;
++                }
++                asr[asp++] = madr;
++                tadr = addr & 0x7FFFFFF0u;
++                break;
++            case 6u: // ret
++                madr = (tadr + 16u + tagQwc * 16u) & 0x7FFFFFF0u;
++                if (asp == 0u)
++                {
++                    tadr = madr;
++                    done = true;
++                    break;
++                }
++                tadr = asr[--asp];
++                break;
++            default: // 7 end
++                madr = (tadr + 16u + tagQwc * 16u) & 0x7FFFFFF0u;
++                done = true;
++                break;
++            }
++            if (irq && tie)
++                done = true;
++        }
++    }
++
++    m_ioRegisters[kToIpu + 0x10u] = madr;
++    m_ioRegisters[kToIpu + 0x20u] = qwc;
++    m_ioRegisters[kToIpu + 0x30u] = tadr;
++    m_ioRegisters[kToIpu + 0x40u] = asr[0];
++    m_ioRegisters[kToIpu + 0x50u] = asr[1];
++    m_ioRegisters[kToIpu] = (chcr & ~0x30u) | (asp << 4u);
++    completeDmacChannel(kToIpu, 4u);
++    return true;
++}
++
+ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
+ {
+     static constexpr uint32_t kDStat = 0x1000E010u;

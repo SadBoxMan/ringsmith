@@ -5333,3 +5333,112 @@ The movies and the logo are unchanged: their uploads were already proven by the 
   desktop beside them.
 - **Unofficial labels:** `PS2X_GS_HW_UPLOAD`, `PS2X_GS_HW_UPLOADLOG`, `PS2X_GS_HW_CMDPROF_EVERY`, slot walk, the
   `[er323]` lines, `PS2X_ER323_PLANT` (negative-control tree only), the scene names.
+
+## 46. ER-335: the movie freezes (FMV skip, attract loop, opening FMV) (Thu 3 - Fri 4 Dec 2026)
+
+Written by ER-335 (Opus 5.5, high), Thu 3 Dec 2026 20:29 to Fri 4 Dec 2026 about 10:50 Eastern (the session stood idle from
+about 20:50 to 03:24 and from 04:50 to 09:54, waiting for LuciDin; he asked to go on past 2 AM; he drove L1-L4). Question (handoff ER-335, with ER-136, ER-288, ER-059):
+why does the port freeze in the movies, as shipped, and can it be fixed as on PCSX2?
+
+LuciDin's answers before any tracing (global rule): he has seen the freeze after Start in the opening FMV (ER-136)
+and in the attract loop's movies (ER-288); the last frame stays on screen; on PCSX2 / console the FMV plays, then the
+title, and Start skips straight to the title.
+
+**Short answer: one cause behind all of them, in the HLE movie path, plus three runtime faults it exposed; fixed
+as shipped in the thirty-sixth local patch `er335_mpeg_ipu_ring.patch` (six parts, each with its switch).**
+- **The cause.** Eternal Ring's movie player feeds the video bitstream into its own 256 KiB ring (videoDec+0x48 =
+  `0x0034D0B0`), which on the console the IPU's input DMA (channel 4) empties as it decodes; the player frees the
+  sectors the DMA has read only in libmpeg's **Nodata** callback (type 1, `func_001C8CA8` -> `func_001C79D8`, by the
+  channel's MADR). The port's HLE libmpeg never called Nodata and the runtime never ran channel 4, so the ring never
+  drained: it filled within the first second of every movie and stayed full. At the end of the input the main thread
+  writes the 4-byte end code into that ring (`func_001C8A30`) and retries, yielding, until it fits; with the ring full
+  it never fits, the decoder finishes on its own, and the main thread loops for ever with the playing flag set: the
+  last frame stays on screen. The skip after Start goes through the same write (ER-136), and so does the end of every
+  attract-loop movie (ER-288) and of the opening FMV (R4b, Unconfirmed: no dump).
+- **Why it was intermittent, and worse with every movie.** The video callback copies a packet only if it fits
+  (all or nothing), so a full ring keeps a leftover of 0 to one packet; the end code fits while that leftover is 4 or
+  more. Two HLE faults pushed the count past the ring's size (R5 260,628 > 258,048 in C1): the demux ran its stream
+  callbacks as queued asynchronous invocations that start on whichever thread next reaches the dispatcher, so two
+  could pass the free-space check before either added its bytes; and the HLE kept every movie's six callback
+  registrations, so movie n ran n Background callbacks per picture (reading, Unconfirmed: this is why the as-shipped
+  runs froze at the fifth movie, the attract loop's second Agetec movie, in both D1 and C1).
+- **The fix (patch 36).** (1) HLE `sceMpegGetPicture` calls the Nodata callbacks (before Background) while the video
+  stream still has data to come; (2) a to-IPU DMA completes at once as a sink (the HLE decodes from its own copy), its
+  registers left as the DMAC leaves them, with D_STAT CIS4 and the DMAC interrupt; (3) the demux runs its stream
+  callbacks synchronously, in order, on the calling thread, chained at one invocation depth; (4) HLE `sceMpegCreate`
+  clears the struct's callbacks; (5) no time slicing between EE threads of equal priority, as the PS2 kernel; (6) a
+  deleted thread's invocation stacks are reused. Parts 1-2 drain the ring; 3-4 stop the overshoot; 5 keeps the
+  player's end order (decoder state 2, then 3 with the queue drained, then playing flag 0, as ER-018's PCSX2 log);
+  4 and 6 stop the 1 MiB callback-stack area running out (upstream: about 10 movies; with part 1 alone: 8).
+- **Proof.** Hands-off runs with the fix: 13 movie endings in 10 minutes (F8: the opening FMV and six attract cycles),
+  every one through 2 then 3, 0 stalls; as shipped, D1 and C1 froze at the fifth movie. Skip trials (auto Start):
+  10 of 10 clean (B1-B10, Start at 18-77 s: decoder state 1, then 3 with the queue drained, then playing flag 0; as shipped, batch A was also 10 of 10, the skip freeze being rare). Live (LuciDin drove): four runs, no freeze (L1 a Start skip, CONTINUE, gameplay and pause menus; L2 the FMV to its end and one attract cycle; L3 the FMV to its end and two full attract cycles, the title back twice; L4 a Start skip early in the FMV and one attract cycle).
+
+### 46.1 How the player feeds and ends a movie (read from our split's asm; role names Unofficial)
+
+| Address | What it does |
+|---|---|
+| `func_001C5188` main loop | reads the PSS 64 KiB at a time, demuxes with `sceMpegDemuxPssRing`; after Start (16 pictures in) sets the decoder state to 1 (`func_001C8970`) on every pass; leaves the feed loop when fewer than 5 bytes are left or the state is 3; then `while (func_001C8A30() == 0) yield;` (0x001C5340 / 0x001C5348); then waits until `func_001C8B00` (ring empty and `sceMpegIsRefBuffEmpty`) or state 3; then the playing flag 0 (`func_001C6FD0`) |
+| `func_001C6FE0` | video stream callback: copies the packet into the ring only if it fits (`func_001C71E0`, all or nothing), adds its length to R5 (`func_001C8928` -> `func_001C7988`) |
+| ring at `0x0034D0B0` | R0 buffer, R1 DMA tag list, R2 128 sectors, R3 read sector, R4 queued sectors, R5 pending bytes, R6 262,144; free = (R2 - R4 - 2) x 2048 - R5 (`func_001C78A0`) |
+| `func_001C8A30` | end of input: needs 4 free bytes, writes `00 00 01 B7`, pads R5 to a sector (`func_001C80D0`), state 0 -> 2 |
+| `func_001C8CA8` (Nodata) | sends audio (`func_001C5B38`, as Background), yields, `func_001C79D8`: stops channel 4 (CHCR 5), counts the sectors read from its MADR (`func_001C7538`), frees them (R3, R4), commits the full pending sectors as REF tags ending in a REFE, restarts the DMA (CHCR ID 3 + STR) |
+| `func_001C8B48` decoder thread | `func_001C8BB8`: until `sceMpegIsEnd` or state 1, wait for a display slot, `sceMpegGetPicture`, mark the slot full, yield; then `sceMpegReset`; busy-waits **without yielding** at 0x001C8B80 until the display queue is empty; state 3 |
+
+### 46.2 Runs (console hidden, muted, window on the secondary monitor, killed by PID; `C:\rs\recomp\scripts\er335_run.ps1`, logs `work_er335\logs\live\er335_<tag>_*`, shots `shots\er335_*`)
+
+| Run | Start | Build | Input | Result |
+|---|---|---|---|---|
+| D1 | Thu 20:40 | as shipped + log | none, 6 min | **froze**: 5th movie (attract cycle 2, Agetec), v=11818: decoder state 0 -> 3 (never 2), queue 0, playing flag stuck at 1 |
+| A1-A10 | Fri 03:25 | + log, auto Start | Start at 18-77 s of the FMV | 10 of 10 skips clean (slice on, as upstream) |
+| C1 | 03:38 | + log and dumps | none, 8 min | **froze** at the same point (v=11812); main thread at ra 0x001C5348 (the `func_001C8A30` loop), decoder done; ring R3 = R4 = 0, R5 = 260,628 |
+| F1 | 03:48 | parts 1-2 | none | froze at the 1st movie: the overshoot made the game commit 129 sectors into a 128-sector ring (F2's sink trace) |
+| F3 | 03:56 | + part 3 as one invocation sequence | none | stopped at 10 s: "EE invocation stack space exhausted" (one stack per sequence entry); part 3 rewritten as a chain |
+| F4 / F5 | 04:00 / 04:02 | + part 3 (chain); F5 + part 5 | none | the 1st movie's last 4-5 pictures cut: the 'ring empty' exit came true early (instant sink; F4 also time-sliced into the decoder's spin); Nodata limited to an open stream |
+| F6 | 04:07 | parts 1-3, 5 | none | 7 movies clean, then "EE invocation stack space exhausted" at about 300 s: the callback list grew per movie (F7 trace: 2, 4, 6, 8 stacks per decoder thread); parts 4 and 6 added |
+| F8 | 04:22 | parts 1-6 | none, 10 min | **13 movie endings, all 2 then 3, 0 stalls / errors; 4 callback stacks in all** |
+| B1-B10 | 04:33 | parts 1-6, auto Start | as A | 10 of 10 clean (B1-B10, Start at 18-77 s: decoder state 1, then 3 with the queue drained, then playing flag 0; as shipped, batch A was also 10 of 10, the skip freeze being rare) |
+| L1 | 09:54 | final (patch 36, no diagnostics), pad, card 2 | LuciDin: Start in the FMV, CONTINUE, save 2, walk, pause menus | no freeze; closed at 130 s |
+| L2 | 09:59 | the same | none: the FMV to its end, attract cycle 1, start of cycle 2 | no freeze; closed at 220 s |
+| L3 | 10:04 | the same | none (LuciDin: no Start): the FMV to its end, two full attract cycles (title back at 170 s and 270 s) | no freeze; closed at 290 s |
+| L4 | 10:10 | the same | Start early in the FMV (title from 20 s), one attract cycle (Agetec, FromSoftware logo, demo, title at 110 s) | no freeze; closed at 115 s |
+
+### 46.3 The change (patch 36, `er335_mpeg_ipu_ring.patch`; all parts default on)
+
+| Part | File | What | Switch to the original |
+|---|---|---|---|
+| 1 | `Stubs/MPEG.cpp` | `sceMpegGetPicture` calls the Nodata callbacks (type 1), then the Background ones, on the calling thread, while the video stream has not ended (`streamEnded` / ER-046's `videoEndedAtSequenceEnd` clear); the callback data's type word is the callback's own | `PS2X_MPEG_NODATA=0` |
+| 2 | `ps2_memory.cpp` / `.h` | a D4_CHCR (0x1000B400) write with STR completes at once: normal mode MADR += QWC x 16; chain mode walks the source tags from TADR (refe, cnt, next, ref, refs, call / ret with the ASR slots, end; IRQ with TIE; a 65,536-tag guard); QWC 0, CHCR.TAG = the last tag's upper half, STR clear, D_STAT CIS4, DMAC cause 4 | `PS2X_IPU_SINK=0` |
+| 3 | `Stubs/MPEG.cpp` | `sceMpegDemuxPss` / `DemuxPssRing` set their return value, then run their stream callbacks in order on the calling thread, each started from the completion of the one before (one invocation depth) | `PS2X_MPEG_SYNC_CB=0` |
+| 4 | `Stubs/MPEG.cpp` | `sceMpegCreate` clears the struct's registered callbacks | `PS2X_MPEG_CREATE_RESET=0` |
+| 5 | `Kernel/EeScheduler.cpp` | no round-robin slice between threads of equal priority (a thread runs until it waits, yields or is outranked) | `PS2X_EE_TIMESLICE=1` |
+| 6 | `Kernel/EeScheduler.cpp`, `ee_scheduler.h` | a deleted thread's invocation stacks go to a free list and are reused | `PS2X_EE_STACK_REUSE=0` |
+
+### 46.4 Not verified / Unconfirmed / Unofficial
+
+- **That the PS2 kernel never time-slices equal priorities** (part 5): the SCE kernel's documented behaviour as I know
+  it, not measured on PCSX2 in this project (Unconfirmed). Part 5 changes scheduling for the whole game: LuciDin's L1 (CONTINUE, save 2, the corridor, the pause menus) showed nothing wrong; nothing longer was played with it (cutscenes, combat, other areas: not run).
+- **The HLE model of the IPU side** (Unofficial): Nodata once per `sceMpegGetPicture` while the stream is open, and
+  an input DMA that completes at once. Real libmpeg calls Nodata when the IPU's FIFO wants data and the DMA runs at
+  the decoder's pace; what the game sees differs only in how full its ring is (emptier than on the console). The end
+  order (2 then 3) matches ER-018's PCSX2 log; the gap between them is now longer (about 160 VBlanks for the attract
+  Agetec movie, 32-42 before), since the main thread is no longer held back by a full ring (PCSX2's gap: not measured).
+- **Whether the game installs a DMAC 4 handler** (the sink raises cause 4): not looked up.
+- **R4b's FMV freeze** (Hardware, check mode, about 86 s) has this signature but no dump; the FMV's end is at 77-98 s.
+- **The R5 overshoot's path** (two callbacks interleaved by the time slice) is a reading from the code and the counts.
+- **Not changed, written down:** `EeScheduler::dispatchIrq` drops an INTC / DMAC interrupt whose cause is masked
+  (the PS2 keeps it pending until Enable); the player masks DMAC 2 and INTC 2 around each slot update, but no drop
+  was seen during playback (D1: drops only in the logo stage, where the player masks DMAC 2 on purpose).
+- **Not run:** the Hardware renderer (the cause is renderer-independent), sound (muted), `ps2x_tests`, PCSX2.
+- **ER-059** (the FMV's end time varies) is not settled here: the variation follows the host clock (spike 9.2).
+- **Unofficial labels:** the six switches, the `[er335]` log lines (diagnostic only, removed), the ring word names
+  R0-R6, "sink".
+
+### 46.5 Files
+
+- Recomp: `patches/er335_mpeg_ipu_ring.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 36, this section.
+- Outside git, `C:\rs\recomp\work_er335\`: `base\` (the six files as shipped with patch 35), `pre_diag\`,
+  `scripts\` (`er335_ipu_fix.py`, `er335_fix.py`: the patch's edits; `er335_apply.ps1`; diagnostics `er335_diag.py`,
+  `er335_sinkdiag.py`, `er335_autostart.py`), `patchgen\`, `logs\` (builds, `live\`), `readme_row_draft.txt`;
+  `C:\rs\recomp\scripts\er335_run.ps1`, `er335_trials.ps1`, `er335_trials.py`.
+- `game_build`: patch 36 applied, no diagnostics, all targets rebuilt Fri 4 Dec 04:48 (Software the default).
