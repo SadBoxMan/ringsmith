@@ -533,6 +533,10 @@ They run before the pass's raster work only when that changes no read, which the
   one pixel and loops over the tile's primitives in index order, evaluating rules 6-32 for its pixel. A pixel's frame
   and Z values can stay in registers for the whole pass, loaded at the start and stored at the end, because no other
   pixel of the pass touches those bytes (section 5.3). Writes keep their RMW masks.
+  *Built (ER-279 / ER-281 / ER-324, spikes 38, 39, 47):* one workgroup per 16 x 16 quarter of a tile, a list of primitive
+  indices per tile (not a bitmask), no fine block test. ER-324: a subgroup reads the list a subgroup-width at a time and
+  draws only the entries whose box meets its own pixels (a ballot); keeping frame / Z in registers measured slower (the
+  shader is at the compiler's 128-register cap and spills; pixels meet 1-3 primitives in a pass).
 - Per-pixel work is independent of every other pixel except through memory, and the pass rules exclude that. So the
   order of tiles and threads cannot change a result. Within one pixel, primitive order is kept.
 

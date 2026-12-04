@@ -5442,3 +5442,269 @@ as shipped in the thirty-sixth local patch `er335_mpeg_ipu_ring.patch` (six part
   `er335_sinkdiag.py`, `er335_autostart.py`), `patchgen\`, `logs\` (builds, `live\`), `readme_row_draft.txt`;
   `C:\rs\recomp\scripts\er335_run.ps1`, `er335_trials.ps1`, `er335_trials.py`.
 - `game_build`: patch 36 applied, no diagnostics, all targets rebuilt Fri 4 Dec 04:48 (Software the default).
+
+## 47. ER-324: the HF tile raster walks its list a subgroup-width at a time; Status Detail at 60 FPS; the profile's first window (ER-305 follow-up 2, ER-323 follow-ups 1 and 3) (Fri 4 Dec 2026)
+
+Written by ER-324 (Opus 5.5, high), Fri 4 Dec 2026, 10:18 to about 13:00 Eastern (paused 10:36-10:41 after six GPU
+driver resets that its own experiment caused, 47.6); LuciDin drove the live run (11:01). Question (handoff ER-324,
+spikes 43.8 and 45.9): the hardware-float (HF) tile raster is the gameplay GPU bound (167 of 240 ms over ER-305's 25
+captures): can it run faster with identical output? What holds Status Detail at 50-60 FPS in Hardware, and can it
+reach 60? And why is the first `PS2X_GS_HW_CMDPROF_EVERY` window's GS-wait figure a wrapped number?
+
+**Short answer: yes; it is at 60 now, with no margin; and found.**
+- **The raster is 21 % faster on the 25 captures** (169.9 -> 133.9 ms; GPU busy 240.3 -> 202.6 ms), with the same end
+  VRAM and frames everywhere. A subgroup now reads its tile's list a subgroup-width at a time and draws only the
+  entries whose box meets its own pixels (a ballot), instead of every invocation reading every entry: in gameplay only
+  about 7 % of the subgroup-entries ever held a pixel of the subgroup.
+- **Status Detail ran at 60 FPS in Hardware** in the live run (from its pass and draw counts: 120 of its 381-pass
+  frames per 2 s; ER-323 measured 50-60), but with the GPU 97.9 % busy. Its bound is the per-command cost of 381
+  passes a frame (240 cache-order and 140 transfer breaks, each pass a chain of small commands behind full barriers),
+  not the raster: there the raster costs 5.0 ms a frame before and after this change. So the 60 is not this card's
+  doing, and nothing is left in reserve.
+- **The wrapped wait figure**: the first profile window started during the start-up self-test, on the thread that
+  creates the renderer, whose own wait counter (about 333 ms of self-test waits) was then subtracted from the GS
+  thread's. Windows now start after the self-test and count one thread's waits; checked live.
+- **Proofs**: replay matrix 1,184 replays, 481 of 481 Hardware / Software pairs equal (ER-281's raster and the five
+  older switches 37 / 37 each); fuzzer 120,000 steps, 0 differences; HF optest 66.2 G cases, 0 mismatches; three
+  negative controls caught (one of them missed by the fuzzer); the 18 earlier shaders' SPIR-V byte-identical.
+
+The thirty-seventh local patch `er324_gs_hf_ballot.patch` works inside the Hardware renderer (a player setting of the
+port since LuciDin's ruling of Fri 4 Dec 2026; Software stays the default). Inside it the new raster is the default;
+`PS2X_GS_HW_HFRASTER=old` keeps patch 30's. Software is unchanged. Change: `tools/recomp/ER-324_gs_hf_ballot.md`.
+
+### 47.1 Where the HF raster's time goes
+
+There is no profiler on this machine (spike 39.1), so the raster was taken apart by experiment on five captures
+(ER-141 beach, ER-270 beach 6, cutscene (ship), cutscene (boat), ER-280 cutscene 1), with the per-command profile.
+Replays are noisy when the desktop shares the GPU (single replays up to 3x their minimum), so every comparison below is
+interleaved rounds (A B C A B C ...) and the minimum per capture (`scripts/exp2.sh`, `minraster.py`). Shader variants
+were loaded without a rebuild through a new diagnostic, `PS2X_GS_HW_SPVDIR`; `PS2X_GS_HW_SPVDIR_LATE=1` swaps them in
+only after the start-up self-test, for variants that are wrong on purpose (timing a part of the shader, negative
+controls).
+
+| Variant (exact unless marked: same end VRAM in every replay) | Registers / shared-memory spill | Raster ms, sum of minima |
+|---|---|---|
+| patch 30 (ER-281's `gs_tile_hf`) | 128 / 0 | 51.4-54.6 (per set of rounds) |
+| diagnostic, not exact: the list walk only (no pixel work; late) | 27 / 0 | 12.8 |
+| the pixel's frame and Z words kept in registers for the whole list (written back once) | 128 / 25.6 KB per workgroup | 60.9 |
+| an entry no lane of the subgroup draws skipped (`subgroupAny`), with 8 x 4 subgroup blocks | 128 / 0 | 53.7 |
+| 64- or 128-invocation workgroups | 96 / 8.4-16.9 KB | 60.2 |
+| plain loads and stores for 4-byte frame / Z words (each belongs to one pixel inside a pass) | 128 / 0 | 51.6 (noise) |
+| the records through a `readonly restrict` view | 128 / 0 (the same code) | - |
+| **the ballot walk** (the subgroup reads the list a subgroup-width at a time) | 127 / 0 | **41.5** (patch 30 in the same rounds: 51.4) |
+| the ballot walk with 32 x 8 strips (one tile row per subgroup) | 127 / 0 | 42.3 (rows in the same rounds: 42.1) |
+| **the ballot walk, the box taken from the lane that read it** (`subgroupShuffle`; patch 37) | 128 / 0 | **39.6** (patch 30 in the same rounds: 54.6) |
+
+What it shows:
+- **The walk was about a quarter of the raster** (12.8 of about 51 ms, even at 27 registers), nearly all of it idle.
+  A CPU count from the pass log of ER-270 beach 6 (`lanes.py`, dry run) gives 740,800 subgroup-entries walked, 52,701
+  of them with a pixel of the subgroup in the box (7.1 %), and in those 53 % of the lanes busy (ER-281's 16 x 2 rows;
+  8 x 4 blocks: 9.1 % and 41 %; 32 x 1 rows: 6.4 % and 59 %).
+- **The shader is at the compiler's register cap.** The driver gives the 256-invocation workgroup 128 registers and no
+  spill; every variant that keeps more state spills to shared memory and loses more than it gains, and smaller
+  workgroups get only 96. A pass is about 20 tiles (80 workgroups), so a dispatch is short and ends with its slowest
+  tile.
+- **The atomics are not the cost.** A pixel meets 1-3 primitives in a pass, so keeping its words in registers saves
+  little, and plain 4-byte access changed nothing measurable. Neither is in the patch.
+
+### 47.2 The change (patch 37)
+
+- **`gs_tile_hf2.glsl`** (new, with the wrappers `gs_tile_hf2_rte.comp` / `_rtz.comp`): ER-281's HF tile raster with
+  a new walk. The subgroup takes the rectangle of its own pixels (`subgroupMin` / `subgroupMax` of x and y). For each
+  chunk of the list a subgroup-width long, lane k reads entry j0 + k (its primitive and box) and tests the box against
+  that rectangle; a ballot gives the entries that meet it, and the subgroup runs ER-281's per-entry body, unchanged,
+  for those entries, lowest bit first, with the primitive and box taken from the lane that read them
+  (`subgroupShuffle`). The workgroup (a 16 x 16 quarter of a tile) and its pixel layout are ER-281's, so the deferred
+  list and `gs_tile_defer.comp` are unchanged.
+- **Host** (`gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`): pipelines `gs_tile_hf2_rte` / `_rtz`; the switch
+  `PS2X_GS_HW_HFRASTER` (unset = new, `old` = ER-281's shader); the start-up line `[er324] HF tile raster: ...,
+  workgroups per tile 4/4`. The HF tile dispatch's workgroups per tile come from the module's own LocalSize (256 -> 4,
+  128 -> 8, 64 -> 16; any other size refuses the pipeline, so a shader can never be dispatched with another shape: the
+  safeguard after 47.6). Diagnostics, off by default: `PS2X_GS_HW_SPVDIR`, `PS2X_GS_HW_SPVDIR_LATE` (47.1).
+- **Why it is exact.** An entry whose box misses the subgroup's rectangle misses every pixel of the subgroup, so in
+  ER-281's walk every invocation of the subgroup skips it: nothing drawn, nothing deferred, the subgroup's key 0 (no
+  atomicMax). Every other entry runs ER-281's body, unchanged, and for each pixel in list order. The subgroup operations
+  are in uniform control flow (the ballot and its bit loop are the same for the whole subgroup); any subgroup size
+  works (a uvec4 ballot).
+- **Unchanged**: the 18 earlier shaders compile to byte-identical SPIR-V (their headers' SHA-1 against the build
+  before, `a_spv_sha1.txt`); Software; the CPU dry runs of all 36 earlier captures equal ER-323's line for line (passes,
+  dispatches, submissions; worst submission estimate 305.0 ms).
+
+### 47.3 Status Detail (live run R1 and its capture)
+
+R1 (11:01-11:03, LuciDin drove; Hardware HF with patch 37, `PS2X_GS_HW_CMDPROF_EVERY=2`, console hidden, muted, window
+on the secondary monitor, pad on, card 2 = `p.ps2`, save 2; `C:\rs\recomp\scripts\er324_run.ps1`, log
+`work_er324\logs\live\er324_R1_stderr.txt`, shots `shots\er324_R1_*`): CONTINUE, the slot list, save 2, the pause
+menu, Status Detail for about 42 s (profile windows 19-39), F9 there (capture
+`E:\Claude\Project Ringsmith\captures\gs\er324\gs_20261204_110216_0`), back to the save room.
+
+The capture replays to its live end VRAM through Software, the new raster and ER-281's. One Status Detail frame: **381
+passes for 400 draws** (breaks: cache order 240, transfer 140), 796 CLUT loads, 572 uploads, 3,772 commands. Live,
+the Status Detail windows ran 45,300-46,300 passes and 47,300-48,700 draws per 2 s, that is 120 such frames per 2 s:
+**60 FPS** (derived from the counts; no frame counter in this build). Per frame (window 25 / 120):
+
+| Kind (command profile, a command's time includes its barrier wait) | GPU ms per frame |
+|---|---|
+| HF tile raster (381 dispatches, 1-4 primitives each) | 5.0 |
+| CLUT loads (796) | 3.5 |
+| uploads (572, 172 of them walked) | 2.7 |
+| `gs_pass_aux` (381) | 1.7 |
+| fills (scratch and other) | 1.4 |
+| copies into the pass buffer | 1.0 |
+| `gs_tile_defer` (381, empty) | 1.0 |
+| **total** | **16.3 (97.9 % of the window)**; the GS thread waits on the GPU about 1.48 s in every 2 s |
+
+ER-323's R2 (ER-281's raster, temporary counters build) had the raster at about 575 ms and the CLUT loads at about
+425 ms per 2 s at 56.8 FPS (50-60): 5.1 ms a frame of raster, the same as here, since a pass of 1-4 primitives has no
+list to walk. So patch 37 does not explain 56.8 -> 60 (R2 had the counters build; R1 had none). What bounds Status
+Detail is the number of passes and their fixed commands (about 9.9 commands, 43 us of GPU per pass), not arithmetic:
+fewer passes (the 240 cache-order breaks: a TEXFLUSH after each textured glyph, spike 43.2) would give it a margin.
+
+### 47.4 The profile's first window
+
+ER-323 (45.2) saw the first window's wait figure wrap (18446744073375.4 ms in its R2). Cause, from a replay with
+1/100 s windows: the first window starts at the first backend call that checks it, and that call is in the start-up
+self-test, on the thread that creates the renderer; `threadWaitNs()` is per thread, so the window's start figure (that
+thread's waits, about 333 ms of self-test) was later subtracted from the GS thread's smaller figure. The window also
+counted the self-test's commands. Now: no window before `resetStats()` (after the self-test), and a window remembers
+the thread its start figure belongs to; if another thread checks it, the figure is re-based onto that thread and the
+line says "(from its first call on this thread)". R1's first window: "GS thread waited for the GPU 0.8 ms (from its
+first call on this thread)", and every later window is plain.
+
+### 47.5 Proofs
+
+**Replay matrix** (11:10-11:45, the final build, one GPU job; ER-305's `matrix.sh` / `agg.py` plus one replay per
+capture with `PS2X_GS_HW_HFRASTER=old`, "hwhfold"; 37 captures, the Status Detail capture new; `matrix.txt`,
+`matrix_agg.txt`): 1,184 replays.
+
+| Result | Count |
+|---|---|
+| Hardware (HF, the new raster) / Software pairs with the same end-VRAM SHA-256 and presented-frames digest | **481 of 481** |
+| ER-281's raster / old record tracking / sync submission / SF raster / serial CLUT / ordered uploads against Software | **37 / 37** each |
+| Check-mode replays with a mismatch | 0 of 296 |
+| Settings where thread modes disagree | 0 |
+| Hardware replays not on the Hardware renderer | 0 |
+| Latch mismatches against the live run | ER-274's known set only, on every renderer |
+
+Besides the matrix: every experiment and timing replay of this card ended with the same end VRAM as patch 30's.
+
+**Fuzzer** (`er276_gs_fuzz --hw --xfer`, 11:45-12:24, `fuzz_campaign.txt`, `fuzz_jobs.txt`; ER-323's shape at a
+capped step budget):
+
+| Runs | Steps | Primitives | CLUT loads | TEXFLUSH | Transfers / clears / writes | Pixel-primitive pairs in HF / redrawn in SF after a deferral | Differences |
+|---|---|---|---|---|---|---|---|
+| 8 HF and 1 SF; `--clut`, `--runs 40 / 200`, `--big --spread`, `--mx game`, `--stack 40`, `--stack 200 --mx game`; one with `PS2X_GS_HW_HFRASTER=old`, one with `PS2X_GS_HW_CLUT=serial` (seeds 841-849) | **120,000** | 78,022 | 28,609 | 1,921 | 14,552 | 18,427,084 / 5,235,749 | **0** |
+
+**HF optest** (`er281_hf_optest --seed 3241`, 12:24, `optest_full.txt`; the per-operation HF = SF proof, unchanged
+code, run against this build): 66,244,509,696 cases in both rounding modes, **0 mismatches**.
+
+**Negative controls** (`scripts/mkplants.py`, `neg.sh`, `neg_results.txt`): planted copies of `gs_tile_hf2.glsl`,
+loaded at start (the self-test sees them) and late (only after it); captures ER-270 beach 6, cutscene (ship), Status
+Detail; fuzz seed 830 `--stack 40`, 3,000 steps:
+
+| Plant | Start-up self-test | Captures (late) | Fuzz (late) |
+|---|---|---|---|
+| none | passes | 3 of 3 = live | 0 differences |
+| N1 the subgroup's rectangle one pixel narrow on the right | passes | **caught** by cutscene (ship) | **caught**, step 9 |
+| N2 the entries that meet it in reverse order | **refuses** (Hardware does not start) | **caught** by all 3 | **caught**, step 4 |
+| N3 every other chunk of the list skipped | passes | **caught** by beach 6 and cutscene (ship) | **not caught**, also with `--stack 200` (blocks up to 123 boxes) and `--mx game` |
+
+N3 shows a fuzzer gap: in `--stack` runs about a third of the primitives are deferred by the host's flag (FTZ / DAZ),
+so nearly every pixel goes to the soft-float redraw (which walks the whole list) before entry 32. The captures catch
+it. A fuzz mode with deep lists of HF-cleared primitives only belongs to ER-326.
+
+### 47.6 GPU safety, and the 10:36 pause
+
+- **The pause.** At 10:36:00-10:36:18 six `nvlddmkm` events 153 (GPU resets), one per replay of an experiment run.
+  Cause (confirmed): a temporary experiment switch for the HF dispatch's workgroups per tile was fed from a script
+  variable named `GROUPS`, a bash built-in (the user's group ids, 197609), so every HF tile dispatch asked for 197,609
+  workgroups per tile; those past the pass's tiles read garbage lists and ran past the 2 s limit. Every replay fell
+  back to Software (ER-280's fallback). The watchdog (armed 10:24:07, proven 10:24:01) fired at 10:36:11 and killed
+  the jobs; one more replay started because the driving script was not on its kill list. The GPU was idle and normal
+  at 10:36:40; the game exe had not been rebuilt. PAUSE note written, the dispatcher told; LuciDin: "Resume" (10:41).
+- **Safeguards after it** (LuciDin's, through DISP-09): no bash built-in names for script variables; the switch
+  removed, and the workgroups per tile taken from the module's own LocalSize with any other size refused before any
+  dispatch (proven on the CPU with a module patched to 32 x 1 x 1: "workgroup size not 64, 128 or 256", Software);
+  the start-up line echoes the effective count; `exp.sh`, `chain.sh`, `neg.sh` added to the watchdog's kill list and
+  a watchdog check before every replay; the watchdog re-proven by a planted `DEVICE_LOST` line (10:41:46) and re-armed
+  (PID 60912); CPU dry runs before the GPU runs.
+- **After the resume**: one GPU job at a time, 0 driver events, 0 `DEVICE_LOST` in any log, no Software fallback; the
+  watchdog stopped at 12:27 without firing. GPU load kept low while iterating (5 captures, a few seconds per variant);
+  the long runs (matrix, fuzz) only with LuciDin's yes.
+
+### 47.7 Speed
+
+The per-command profile of ER-305's 25 gameplay / cutscene / in-game menu captures, two interleaved rounds of ER-281's
+raster ("old") and patch 37's ("new"), 12:24-12:27, the minimum per capture (`timing25.txt`); every replay ended with
+the same end VRAM:
+
+| Capture | Raster ms old -> new | GPU busy ms old -> new |
+|---|---|---|
+| ER-141 corridor | 3.91 -> 3.21 | 6.48 -> 5.79 |
+| ER-141 beach | 7.69 -> 5.72 | 11.03 -> 8.76 |
+| ER-270 beach 1 | 4.63 -> 3.69 | 7.42 -> 6.47 |
+| ER-270 beach 2 | 6.96 -> 5.23 | 10.11 -> 8.30 |
+| ER-270 beach (far cliff) | 2.77 -> 2.37 | 4.75 -> 4.36 |
+| ER-270 beach 4 | 3.28 -> 2.75 | 5.18 -> 4.63 |
+| ER-270 beach 5 | 5.35 -> 3.97 | 7.99 -> 6.54 |
+| ER-270 beach 6 | 11.13 -> 8.01 | 13.78 -> 10.66 |
+| story picture to cutscene | 11.56 -> 7.89 | 16.07 -> 11.33 |
+| cutscene (ship) | 11.70 -> 9.28 | 15.01 -> 12.60 |
+| cutscene (Cain in the boat) | 9.12 -> 6.65 | 12.60 -> 9.84 |
+| cutscene start | 9.12 -> 7.18 | 12.72 -> 10.74 |
+| cutscene (ship) 2 | 12.00 -> 9.19 | 15.38 -> 12.97 |
+| cutscene (boat) | 12.53 -> 9.48 | 15.65 -> 12.48 |
+| save room | 1.00 -> 0.90 | 2.20 -> 2.10 |
+| beach (ER-276) | 4.33 -> 3.31 | 6.71 -> 5.62 |
+| ER-142 menu 0 / 1 / 3 | 1.18 / 1.95 / 1.51 -> 1.07 / 1.75 / 1.34 | 2.95 / 3.69 / 3.22 -> 2.83 / 3.46 / 3.02 |
+| ER-142 corridor | 4.01 -> 3.22 | 7.69 -> 6.83 |
+| ER-280 cutscene 1 / 2 | 8.70 / 8.82 -> 7.05 / 7.27 | 12.27 / 11.71 -> 10.56 / 10.16 |
+| ER-280 corridor | 2.56 -> 2.17 | 4.25 -> 3.86 |
+| ER-280 cutscene (SF) | 11.29 -> 11.34 | 15.20 -> 15.30 |
+| ER-280 cutscene (serial) | 12.74 -> 9.91 | 16.24 -> 13.43 |
+| **25 captures** | **169.85 -> 133.90 (-21 %)** | **240.29 -> 202.63 (-16 %)** |
+
+The old column matches ER-305's after-figures (166.6 ms raster, 239.7 ms busy). Cutscenes and beaches gain most (deep
+tile lists); menus and the save room little; ER-280 cutscene (SF) not at all (why: not examined). Live gameplay was not
+re-timed: the game thread caps 3D at 30-60 FPS (spike 44.4), and the cutscene dips (ER-332) are their own card.
+
+### 47.8 What bounds the Hardware renderer now
+
+| Where | Bound | Reading |
+|---|---|---|
+| gameplay / cutscene GPU | the HF raster, now 134 of 203 ms over the 25 captures; the shader at 128 registers, a dispatch ending with its slowest tile | the per-pixel work itself (the walk is gone); register pressure decides what else can help |
+| per-pass fixed | the blob copy (ER-325) and the full barrier per command | design 5.2's dedup; dependency tracking (not attempted) |
+| Status Detail (and other glyph screens) | 381 passes a frame, 240 of them cache-order breaks (TEXFLUSH after each textured glyph), about 9.9 commands per pass: 16.3 ms of GPU a frame, 60 FPS with no margin | fewer passes: CLUT loads / TEXFLUSH inside a pass (ER-305's P1 design, `work_er305\NOTES.md`) |
+| movies | per-upload dispatch cost | fine live (60 FPS) |
+
+### 47.9 Files
+
+- Recomp: `patches/er324_gs_hf_ballot.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 37,
+  `tools/recomp/ER-324_gs_hf_ballot.md`, this section, a line in `docs/gs_compute_design.md` 5.2.
+- Patch 37's files (in `game_build\ps2xRuntime`): new `shaders/gs/gs_tile_hf2.glsl`, `gs_tile_hf2_rte.comp`,
+  `gs_tile_hf2_rtz.comp`; changed `CMakeLists.txt`, `src/lib/gs/gpu/gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`.
+- Outside git, `C:\rs\recomp\work_er324\`: `a\` (the files before, `a_sha1.txt`), `a_spv\` (the SPIR-V headers before,
+  `a_spv_sha1.txt`), `pre\` (the exes before), `spv\` (the variants), `neg\` (the plants), `draft\` (the experiment
+  shaders), `scripts\` (watchdog, prof, profsum, exp, exp2, minraster, cmp, pipecheck, lanes, mkbad, mkplants, neg,
+  dry_all, matrix, agg, fuzz_campaign, chain_final, make_patch37, build, build_optest, and the edit scripts), `logs\`
+  (`prof\`, `dry\`, `neg\`, `live\`, `incident_1036\`, the builds, the watchdog's output), `fuzz_logs\`, results
+  (`prof_*.txt`, `dry_new.txt`, `neg_results.txt`, `matrix.txt`, `matrix_agg.txt`, `fuzz_campaign.txt`,
+  `optest_full.txt`, `timing25.txt`), `PAUSE.md`, `NOTES_run.txt`; `C:\rs\recomp\scripts\er324_run.ps1`; capture
+  `E:\Claude\Project Ringsmith\captures\gs\er324\`.
+- `game_build`: patch 37 applied, all targets rebuilt at 11:05 (Software the default, no temporary counters); the live run R1
+  used the 11:00 build, which differs only by the start-up line's workgroup count.
+
+### 47.10 Not verified / Unconfirmed / Unofficial
+
+- **Status Detail's 60 FPS** is derived from pass and draw counts (120 frames of 381 passes / 400 draws per 2 s), not
+  from a frame counter; that every Status Detail frame has the captured frame's 381 passes is a reading.
+- **Why 56.8 -> 60** on Status Detail: not this patch (its raster time there is unchanged); R2 ran the counters build
+  (Unconfirmed as the cause).
+- **Live gameplay** was not re-timed with the new raster (replay GPU time only).
+- **The fuzzer misses N3** (47.5); the captures catch it.
+- **One GPU** (RTX 3050, driver 610.47); replays with the desktop beside them, minima of interleaved rounds.
+- **ER-323's R1 screenshots** (`shots\er323_R1_002s` to `_136s`) were overwritten by this card's R1 (its run script
+  still had ER-323's file name; fixed); ER-323's contact sheet `work_er323\R1_sheet.png` and its shots from 138 s on
+  are intact.
+- **Unofficial labels:** `PS2X_GS_HW_HFRASTER`, `PS2X_GS_HW_SPVDIR`, `PS2X_GS_HW_SPVDIR_LATE`, ballot walk, the
+  `[er324]` lines, the plant names N1-N3, the variant names of 47.1.
