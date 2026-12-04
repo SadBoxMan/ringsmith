@@ -1,0 +1,357 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-04 15:43:41.789183500 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-04 15:43:41.818399800 -0500
+@@ -385,6 +385,7 @@
+     src/lib/gs/gs_cpu_backend.cpp
+     src/lib/gs/er142_gs_capture.cpp
+     src/lib/gs/er141_gs_thread.cpp
++    src/lib/er347_fps.cpp
+     src/lib/ps2_iop_host.cpp
+     src/lib/ps2_memory.cpp
+     src/lib/ps2_pad.cpp
+diff -ruN a/ps2xRuntime/include/runtime/er347_fps.h b/ps2xRuntime/include/runtime/er347_fps.h
+--- a/ps2xRuntime/include/runtime/er347_fps.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/er347_fps.h	2026-12-04 15:43:41.910117500 -0500
+@@ -0,0 +1,61 @@
++// ER-347 local (Ringsmith): a measured live frame counter, once a wall second.
++// Title bar (default on; PS2X_FPS_TITLE=0 = off): the window title becomes
++//   Eternal Ring | <Software|Hardware> | <frames> FPS (VBlank <vb>)
++// set by the presenter loop, which runs on the window's own thread (raylib's InitWindow and the loop share the main
++// thread), and only in a window (Fullscreen / Borderless have no title bar: there it is not set).
++// Log line (PS2X_FPS_LOG=1; default off) to stderr:
++//   [fps] t=<s> frames=<n> vb=<n> latch=<n> pres=<n> game_ms=<ms> gs_ms=<ms>
++// frames  = game frames: DISPFB1 changes seen at guest VBlanks (counted on the game thread; ER-272's definition)
++// vb      = guest VBlanks
++// latch   = presenter latches of a new presentation frame (the window's picture changed tick)
++// pres    = presenter (window) loop iterations
++// game_ms = game thread CPU ms in the second (QueryThreadCycleTime); gs_ms = the GS thread's (-1 when it does not run)
++// All counts are per the printed interval, scaled to one second when the interval is not exactly one second.
++// It only reads timing and counts: nothing it does changes what the game or the renderers compute, nor the picture.
++// With both off nothing is counted or printed (one cached bool test per VBlank and per presenter iteration).
++#pragma once
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++
++namespace er347
++{
++bool logOn();   // PS2X_FPS_LOG=1
++bool titleOn(); // PS2X_FPS_TITLE unset or not "0"
++bool enabled(); // either of them
++
++namespace detail
++{
++inline std::atomic<uint64_t> vblanks{0};
++inline std::atomic<uint64_t> frames{0};
++inline std::atomic<bool> hardware{false};
++inline uint64_t lastDispfb = ~0ull; // game thread only
++void registerGameThread();
++} // namespace detail
++
++// GS frontend: the Hardware renderer started (Software otherwise, the default or the fallback).
++inline void noteRenderer(bool hardware) { detail::hardware.store(hardware, std::memory_order_relaxed); }
++
++// Game thread, at every VBlankStart.
++inline void onVBlank(uint64_t dispfb1)
++{
++    if (!enabled())
++        return;
++    static bool registered = false;
++    if (!registered)
++    {
++        detail::registerGameThread();
++        registered = true;
++    }
++    detail::vblanks.store(detail::vblanks.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
++    if (dispfb1 != detail::lastDispfb)
++    {
++        detail::lastDispfb = dispfb1;
++        detail::frames.store(detail::frames.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
++    }
++}
++
++// Presenter (main) thread, once per window loop iteration; latched = a new presentation frame was latched.
++// Returns true once a second when the title is on, with the new title text in `title`.
++bool onPresent(bool latched, char *title, std::size_t titleSize);
++} // namespace er347
+diff -ruN a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-12-04 15:43:42.159874400 -0500
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-12-04 15:43:42.191756400 -0500
+@@ -3,6 +3,7 @@
+ 
+ #include "ps2_log.h"
+ #include "ps2_runtime_macros.h"
++#include "runtime/er347_fps.h" // ER-347 local (Ringsmith)
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -1985,6 +1986,7 @@
+         break;
+     case EeEventType::VBlankStart:
+         ++m_vsyncTick;
++        er347::onVBlank(m_runtime.memory().gs().dispfb1); // ER-347 local: PS2X_FPS_LOG=1 frame counter
+         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+         if ((m_vsyncTick & 1u) != 0u)
+         {
+diff -ruN a/ps2xRuntime/src/lib/er347_fps.cpp b/ps2xRuntime/src/lib/er347_fps.cpp
+--- a/ps2xRuntime/src/lib/er347_fps.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er347_fps.cpp	2026-12-04 15:43:42.004085300 -0500
+@@ -0,0 +1,194 @@
++// ER-347 local (Ringsmith): the live frame counter's printing side (see runtime/er347_fps.h).
++#include "runtime/er347_fps.h"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++#if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <tlhelp32.h>
++#include <intrin.h>
++#endif
++
++namespace er347
++{
++bool logOn()
++{
++    static const bool on = []
++    {
++        const char *v = std::getenv("PS2X_FPS_LOG");
++        return v != nullptr && v[0] == '1' && v[1] == 0;
++    }();
++    return on;
++}
++
++bool titleOn()
++{
++    static const bool on = []
++    {
++        const char *v = std::getenv("PS2X_FPS_TITLE");
++        return !(v != nullptr && v[0] == '0' && v[1] == 0);
++    }();
++    return on;
++}
++
++bool enabled()
++{
++    static const bool on = logOn() || titleOn();
++    return on;
++}
++
++namespace
++{
++#if defined(_WIN32)
++std::atomic<HANDLE> g_gameThread{nullptr};
++
++// CPU cycles a thread has run (QueryThreadCycleTime: TSC units, kernel + user, exact; GetThreadTimes moves in
++// 15.6 ms ticks); false when the handle is unusable.
++bool threadCycles(HANDLE t, uint64_t &out)
++{
++    ULONG64 c = 0;
++    if (t == nullptr || !QueryThreadCycleTime(t, &c))
++        return false;
++    out = c;
++    return true;
++}
++
++// The ER-141 GS thread, found by its description ("GsThread"); looked up again only after it exits or while absent
++// (at most once a second, from the printing path).
++HANDLE gsThread()
++{
++    static HANDLE h = nullptr;
++    if (h != nullptr)
++    {
++        DWORD code = 0;
++        if (GetExitCodeThread(h, &code) && code == STILL_ACTIVE)
++            return h;
++        CloseHandle(h);
++        h = nullptr;
++    }
++    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
++    if (snap == INVALID_HANDLE_VALUE)
++        return nullptr;
++    THREADENTRY32 te{};
++    te.dwSize = sizeof(te);
++    const DWORD pid = GetCurrentProcessId();
++    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
++    {
++        if (te.th32OwnerProcessID != pid)
++            continue;
++        HANDLE t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
++        if (t == nullptr)
++            continue;
++        PWSTR desc = nullptr;
++        const bool match = SUCCEEDED(GetThreadDescription(t, &desc)) && desc != nullptr && std::wstring(desc) == L"GsThread";
++        if (desc != nullptr)
++            LocalFree(desc);
++        if (match)
++        {
++            h = t;
++            break;
++        }
++        CloseHandle(t);
++    }
++    CloseHandle(snap);
++    return h;
++}
++#endif
++} // namespace
++
++namespace detail
++{
++void registerGameThread()
++{
++#if defined(_WIN32)
++    HANDLE dup = nullptr;
++    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &dup,
++                        THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0))
++        g_gameThread.store(dup, std::memory_order_release);
++#endif
++}
++} // namespace detail
++
++bool onPresent(bool latched, char *title, std::size_t titleSize)
++{
++    if (!enabled())
++        return false;
++    using Clock = std::chrono::steady_clock;
++    static const Clock::time_point t0 = Clock::now();
++    static Clock::time_point tPrev = t0;
++    static uint64_t pres = 0, latches = 0, pVb = 0, pFrames = 0, pGame = 0, pGs = 0;
++#if defined(_WIN32)
++    static uint64_t pTsc = __rdtsc();
++#endif
++    static bool havePGame = false, havePGs = false;
++    ++pres;
++    if (latched)
++        ++latches;
++    const Clock::time_point now = Clock::now();
++    const double dt = std::chrono::duration<double>(now - tPrev).count();
++    if (dt < 1.0)
++        return false;
++    const bool wantTitle = titleOn() && title != nullptr && titleSize != 0u;
++    const double t = std::chrono::duration<double>(now - t0).count();
++    const uint64_t vb = detail::vblanks.load(std::memory_order_relaxed);
++    const uint64_t fr = detail::frames.load(std::memory_order_relaxed);
++    const double fps = double(fr - pFrames) / dt, vbps = double(vb - pVb) / dt;
++    if (wantTitle)
++        std::snprintf(title, titleSize, "Eternal Ring | %s | %.0f FPS (VBlank %.0f)",
++                      detail::hardware.load(std::memory_order_relaxed) ? "Hardware" : "Software", fps, vbps);
++    double gameMs = -1.0, gsMs = -1.0;
++#if defined(_WIN32)
++    if (logOn())
++    {
++        const uint64_t tsc = __rdtsc();
++        const double cyclesPerMs = double(tsc - pTsc) / (dt * 1000.0); // the TSC rate over this interval
++        pTsc = tsc;
++        uint64_t ns = 0; // cycles
++        if (threadCycles(g_gameThread.load(std::memory_order_acquire), ns))
++        {
++            if (havePGame && cyclesPerMs > 0.0)
++                gameMs = double(ns - pGame) / cyclesPerMs / dt;
++            pGame = ns;
++            havePGame = true;
++        }
++        static HANDLE pGsHandle = nullptr;
++        const HANDLE gsHandle = gsThread();
++        if (gsHandle != pGsHandle)
++            havePGs = false; // a new GS thread (or none): no delta across threads
++        pGsHandle = gsHandle;
++        if (threadCycles(gsHandle, ns))
++        {
++            if (havePGs && ns >= pGs && cyclesPerMs > 0.0)
++                gsMs = double(ns - pGs) / cyclesPerMs / dt;
++            pGs = ns;
++            havePGs = true;
++        }
++        else
++        {
++            havePGs = false;
++        }
++    }
++#endif
++    if (logOn())
++    {
++        std::fprintf(stderr, "[fps] t=%.1f frames=%.1f vb=%.1f latch=%.1f pres=%.1f game_ms=%.0f gs_ms=%.0f\n", t, fps,
++                     vbps, double(latches) / dt, double(pres) / dt, gameMs, gsMs);
++        std::fflush(stderr);
++    }
++    pVb = vb;
++    pFrames = fr;
++    pres = 0;
++    latches = 0;
++    tPrev = now;
++    return wantTitle;
++}
++} // namespace er347
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-12-04 15:43:42.347772200 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-12-04 15:43:42.383904500 -0500
+@@ -2,6 +2,7 @@
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/gs/er142_gs_capture.h"
+ #include "runtime/gs/er141_gs_thread.h"
++#include "runtime/er347_fps.h" // ER-347 local (Ringsmith)
+ #include "runtime/gs/gs_gpu_backend.h" // ER-277 local
+ #include "ps2_log.h"
+ #include "runtime/ps2_memory.h"
+@@ -187,6 +188,7 @@
+             if (hw)
+             {
+                 m_backend = std::move(hw);
++                er347::noteRenderer(true); // ER-347 local: the title bar names the renderer
+                 std::cerr << "[er277] renderer: hardware" << std::endl;
+             }
+             else
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-04 15:43:42.534213100 -0500
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-04 15:43:42.573945500 -0500
+@@ -7,6 +7,7 @@
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/er142_gs_capture.h"
+ #include "vu/er139_vu1_capture.h" // ER-257 local (Ringsmith)
++#include "runtime/er347_fps.h" // ER-347 local (Ringsmith)
+ #include "runtime/ee_scheduler.h"
+ #include "ThreadNaming.h"
+ #include "Kernel/Stubs/Audio.h"
+@@ -375,6 +376,8 @@
+     }
+ }
+ 
++static bool s_er347Latched = false; // ER-347 local: the presenter latched a new frame this iteration
++
+ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
+ {
+     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
+@@ -393,6 +396,7 @@
+     if (needsLatch)
+     {
+         rt->gs().latchHostPresentationFrame();
++        s_er347Latched = true;
+         s_lastPresentationTick = currentTick;
+         s_hasLatchedInitialFrame = true;
+     }
+@@ -2457,6 +2461,16 @@
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+         }
+         EndDrawing();
++        // ER-347 local: the frame counter (PS2X_FPS_LOG=1 log line; title bar unless PS2X_FPS_TITLE=0). The title is
++        // set here, on the window's own thread (InitWindow ran on it), and only in a window: Fullscreen and Borderless
++        // have no title bar.
++        {
++            static char er347Title[96];
++            if (er347::onPresent(s_er347Latched, er347Title, sizeof(er347Title)) && !IsWindowFullscreen() &&
++                !IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) && !IsWindowState(FLAG_WINDOW_UNDECORATED))
++                SetWindowTitle(er347Title);
++        }
++        s_er347Latched = false;
+ 
+         if (WindowShouldClose())
+         {

@@ -5708,3 +5708,122 @@ re-timed: the game thread caps 3D at 30-60 FPS (spike 44.4), and the cutscene di
   are intact.
 - **Unofficial labels:** `PS2X_GS_HW_HFRASTER`, `PS2X_GS_HW_SPVDIR`, `PS2X_GS_HW_SPVDIR_LATE`, ballot walk, the
   `[er324]` lines, the plant names N1-N3, the variant names of 47.1.
+
+## 48. ER-347: a live frame counter in the run scripts and the title bar (ER-324 follow-up 3) (Fri 4 Dec 2026)
+
+Written by ER-347 (Opus 5.5, medium), Fri 4 Dec 2026, 15:15 to about 16:00 Eastern; LuciDin drove the live runs
+(15:37 and 15:41). Question (handoff ER-347): give every run a measured FPS (presented frames and guest VBlanks per
+second, if cheap the game and GS threads' busy time), Software and Hardware, with no counters build and no measurable
+cost. Scope added during the card (LuciDin via DISP-09, after L1 had started): the same numbers in the window's title bar.
+
+**Short answer: done as patch 38.** The window title reads `Eternal Ring | Software | 60 FPS (VBlank 60)` (renderer as
+running, measured game frames, guest VBlanks), on by default in a window; `PS2X_FPS_LOG=1` adds one `[fps]` line a
+second to stderr with the threads' CPU ms. The game-frame count equals ER-272's counters frame for frame in the same
+run (3,443 against 3,440 over 58 s; 0 seconds differing by more than 2), and the live run's spots match the counters
+build's figures (spike 44). Nothing the game or the renderers compute changes (it only counts and reads clocks).
+
+### 48.1 What it counts (patch 38)
+
+| Field | Meaning | Where |
+|---|---|---|
+| title `N FPS` / log `frames` | game frames per second: DISPFB1 changes seen at guest VBlanks (ER-272's definition; a frame the game flips to) | game thread, `EeScheduler::processEvent` VBlankStart |
+| title `VBlank M` / log `vb` | guest VBlanks per second (60 while the game keeps host time, ER-029) | same |
+| `latch` | presenter latches of a new presentation frame (a new VBlank tick seen) | presenter loop (main thread) |
+| `pres` | presenter window iterations (raylib `SetTargetFPS(60)`) | same |
+| `game_ms` / `gs_ms` | the game / GS thread's CPU ms in that second: `QueryThreadCycleTime` cycles over the TSC rate measured in the same second (`GetThreadTimes`, which ER-272 used, moves in 15.6 ms steps); `-1` when the thread does not run | presenter loop, log only |
+
+- Printed once a wall second from the presenter loop; counts are scaled to one second by the measured interval.
+- **Title bar:** set with raylib `SetWindowTitle` from the presenter loop, which is the window's own thread (raylib's
+  `InitWindow` and the loop both run on the main thread), so the DISP-09 rule (no `SetWindowText` from another thread)
+  holds without a posted message. Not set in Fullscreen, Borderless or undecorated windows (no title bar; the port has
+  none of these modes yet). The renderer name comes from the GS frontend, which notes Hardware when the Hardware
+  renderer starts (a fallback to Software shows `Software`). `PS2X_FPS_TITLE=0` keeps the original title
+  (`PS2-Recomp | SLUS_200.15`; checked, h6). A launcher option is ER-345's.
+- **Defaults and cost:** title on, log off. Per guest VBlank: one cached bool test, two relaxed atomic load / stores and
+  a compare; per presenter iteration: a bool test and one `steady_clock::now()`; once a second: an `snprintf` and one
+  `SetWindowTitle` on the window's own thread (plus, with the log, two `QueryThreadCycleTime`, an `fprintf`, and a
+  toolhelp lookup of the GS thread the first time). Estimated well under 0.01 ms per second of one core (from the
+  operation counts; **not timed**: no A/B can resolve it against run-to-run noise). With both off nothing is counted.
+- Files: new `include/runtime/er347_fps.h`, `src/lib/er347_fps.cpp`; changed `CMakeLists.txt`,
+  `src/lib/Kernel/EeScheduler.cpp`, `src/lib/gs/gs_frontend.cpp`, `src/lib/ps2_runtime.cpp`. Patch 38
+  `er347_fps_log.patch` (diff -ruN, after 37; the CRLF files keep their CRLF hunks, as patch 36), applied forward and
+  in reverse to the files before / after (`make_patch38.sh`).
+
+### 48.2 Run scripts
+
+- `tools/recomp/run_live.ps1` (copy in `C:\rs\recomp\scripts`): the general live-run script, from
+  `er324_run.ps1` with the work folder as a parameter (`-Work`, default `C:\rs\recomp\work_er347`); `PS2X_FPS_LOG=1` unless
+  `-NoFps`, `-NoTitle` sets `PS2X_FPS_TITLE=0`; after the run it keeps the `[fps]` lines in
+  `<work>\logs\live\<tag>_fps.txt` and prints them with a summary. Later cards copy it (or call it with
+  their own `-Work`) instead of making another `erNNN_run.ps1`.
+- `tools/recomp/fps_summary.py <log> [--every N] [--from T] [--to T]`: the `[fps]` lines as a table and the
+  median / min / max of each field.
+- Not changed: the older per-card `erNNN_run.ps1` copies (they still work; with patch 38 they show the title, and
+  print the log line if `PS2X_FPS_LOG=1` is set before they run).
+
+### 48.3 Proof against ER-272's counters (h2, headless, Software)
+
+Patch 38 plus ER-272's temporary counters (`er347_diag.py apply`, backups in `C:\rs\recomp\work_er347\pre_diag`; removed and rebuilt
+after, no `ER272D` string in the final exe), 60 s headless (logos, FMV, title, attract; no pad). `cmp_counters.py`
+pairs each `[ER272D]` line (every 60 VBlanks) with the `[fps]` line covering the same second (the presenter's clock
+starts about 1 s before the game's first VBlank, offset 1 line):
+
+| Check | Result |
+|---|---|
+| lines | 58 `[ER272D]`, 59 `[fps]` |
+| game frames over the 58 paired seconds | ER-272: 3,443; patch 38: 3,440 (sum of per-second rates) |
+| seconds where they differ by more than 2 frames | **0** (the FMV and title transitions, 37.2 / 55.9 / 50.9 FPS, agree within 0.7) |
+| game thread CPU ms per second | equal within the old counter's 15.6 ms steps (e.g. 959 / 957, 312 / 299) |
+| GS thread CPU ms per second | equal within those steps (173 / 161, 265 / 261) |
+
+Also checked headless: the log off prints no `[fps]` line (h4); the title on and off (h5, h6) with the same picture.
+
+### 48.4 The live runs (LuciDin drove; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`, save 2)
+
+Run tables per handoff item 7. L1 used the build before the title bar was added (log line only); L2 the final build
+with the title. The GPU watchdog (`C:\rs\recomp\work_er347\scripts\watchdog.ps1`, proven first on a planted `DEVICE_LOST` line, which it
+caught at once) ran for L2: no driver event, no `DEVICE_LOST`.
+
+| Run | Start | Renderer | Route | Result |
+|---|---|---|---|---|
+| L1 | 15:37 | Software | logos, title, CONTINUE, slot list, save 2, save room, pause menu, stone corridor | 100 lines; closed by LuciDin at about 110 s |
+| L2 | 15:41 | Hardware HF (patches 35-37 defaults) | the same, then on through the cave to the beach | 80 lines; title `Eternal Ring \| Hardware \| ... FPS (VBlank 60)` on every shot; closed at about 90 s |
+
+Measured game FPS per spot (seconds read from the screenshots every 10 s), with ER-315's counters build (spike 44, A1
+Software / B1 Hardware, patch 34) beside it:
+
+| Spot | L1 Software | A1 (spike 44) | L2 Hardware | B1 (spike 44) | L2 game / GS thread ms per s |
+|---|---|---|---|---|---|
+| logos, title, FMV | 60 | 60 | 60 | 60 | 990 / 75 (the movie keeps the game thread busy) |
+| memory-card slot list | 60 | 60 | 60 | 13.3 | 30-70 / 30-50 |
+| save room | 60 | 59.6 | 60 | 51.2 | 345 / 135 |
+| stone corridor | **40.0** | 38.9 | **60** | 55.2 | 740 / 560 |
+| cave beyond the corridor | not reached | - | **30** (42-52 s, 60-64 s) | - | 490-540 / 145-440 |
+| beach | not reached | 33.1 | 60 and 30-33 by view (66-80 s) | 45.1 | about 800 / 250-640 at 60; 530 / 620 at 30 |
+
+Reading it:
+- Software matches the counters build (40.0 against 38.9 in the corridor; 60 elsewhere). Hardware now holds 60 in the
+  slot list, save room and stone corridor (patches 35-37 since B1).
+- In Hardware the cave and some beach views sit at exactly 30 with neither CPU thread full (game about 50%, GS 15-65%): most likely the GPU is the bound there (**Unconfirmed**; not profiled; follow-up).
+- VBlanks stayed at 60 throughout both runs (58.2-61.7 in single seconds).
+
+### 48.5 Files
+
+- Recomp: `patches/er347_fps_log.patch`, `patches/README.md` row 38, `tools/recomp/run_live.ps1`,
+  `tools/recomp/fps_summary.py`, this section.
+- Outside git, `C:\rs\recomp\work_er347`: `a\` (the files before, `a_sha1.txt`), `pre_diag\` (the counters' backups),
+  `scripts\` (`edit_er347.py`, `edit_cycles.py`, `edit_title.py`, `er347_diag.py`, `cmp_counters.py`,
+  `make_patch38.sh`, `build_game.bat`, `watchdog.ps1`, `docs_*.py`), `logs\live\` (h1-h6 headless, L1 / L2 live,
+  each with `_fps.txt`), `h2_cmp.txt`, `shots\`, `build*.txt`, `pipecache.bin` (ER-324's copy).
+- `game_build`: patch 38 applied, `ps2EntryRunner` rebuilt at about 15:40 (Software the default, no temporary
+  counters, title bar on, log off).
+
+### 48.6 Not verified / Unconfirmed / Unofficial
+
+- **Cost** is estimated from operation counts, not timed (48.1).
+- **The 30 FPS cave / beach views in Hardware**: GPU-bound is a reading (Unconfirmed); not profiled.
+- **Fullscreen / Borderless**: the port has no such mode yet, so "no title there" is untested.
+- **Pause menu** in L1 / L2: not told apart from the save room in the 10 s screenshots (60 throughout that stretch).
+- **Spots** were read from screenshots every 10 s, not marked live.
+- **Unofficial labels:** `PS2X_FPS_LOG`, `PS2X_FPS_TITLE`, the `[fps]` field names, the spot names (stone corridor,
+  cave), `run_live.ps1`.
