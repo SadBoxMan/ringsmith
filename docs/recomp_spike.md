@@ -5141,3 +5141,195 @@ heavier part.
 - **B2b's dips** (GPU-bound reading) are Unconfirmed.
 - **ER-288** recurred once (A2); not chased.
 - **Unofficial labels:** the scene names, `[ER272D]` counter fields (ER-272's temporary counters), "lag wait".
+
+## 45. ER-323: uploads the rectangle rule cannot prove run in parallel: the menus at 60 FPS in Hardware (ER-305 follow-up 1) (Thu 3 Dec 2026)
+
+Written by ER-323 (Opus 5.5, high), Thu 3 Dec 2026, 11:16-END_TIME Eastern; LuciDin drove every live run (12:10-16:05).
+Question (handoff ER-323, spikes 43.8 and 44.4): live, every 2D menu drops in Hardware (memory-card slot list 60 -> 13
+FPS, pause menus 11-40, pause Options 19). Is it ER-277's ordered upload path, as ER-305's replays suggested, and can
+those uploads run in parallel with Software's results bit for bit?
+
+**Short answer: yes, and yes. With the change the slot list, the pause menus and Options run at 60 FPS in Hardware,
+as in Software; the matrix, the fuzzer and a live check pass show 0 differences.**
+- **Cause confirmed live** (run R1, a per-second GPU profile): in those menus the GPU is 99.6-99.8% busy, of which
+  1.6-1.8 s in every 2 s is the one-invocation ordered upload path, and the GS thread waits on the GPU for about 1.9 s
+  in every 2.
+- **Why the uploads took that path.** They are T8 images with buffer width 1. The rectangle rule (pixel x / page width
+  below the buffer's pages per row) cannot hold there, since pages per row is 64 / 128 = 0. Yet none of their pixels
+  share a byte.
+- **The change: the slot walk.** For such an upload the host computes each pixel's slot with the shared kernel's own
+  addressing, walking backwards; a pixel whose slot a later pixel of the same call writes is skipped, and the rest run
+  one per invocation. A slot keeps its last write, so the result is the reference's. In the game no pixel is ever
+  skipped; the self-test and the fuzzer exercise the skipping.
+- **Speed.** Replay GPU per frame: pause Options 78.4 -> 7.6 ms, the live slot-list capture 72.3 -> 9.3, ER-142 menu 2
+  42.0 -> 8.9. Live: slot list 14 -> 60 FPS, pause menus 22 -> 60, Options 18 -> 60 (Software 54-60). Status Detail
+  reaches 50-53 against Software's 60; its GPU time is the HF raster and the CLUT loads, not uploads.
+
+The thirty-fifth local patch `er323_gs_upload_walk.patch` is an EX option inside the Hardware renderer, which stays
+off by default; inside it the walk is the default and `PS2X_GS_HW_UPLOAD=ordered` keeps patch 27's ordered path.
+Software is unchanged and stays the default. Change: `tools/recomp/ER-323_gs_upload_walk.md`.
+
+### 45.1 The live profile (`PS2X_GS_HW_CMDPROF_EVERY`, new)
+
+ER-305's command profile prints only at exit, and a live run ends with a kill. The new diagnostic prints a window
+every N seconds of wall time from the command buffers already finished (no wait): GPU busy, its share of the window,
+the GS thread's time blocked on the GPU, GPU ms per kind, and the backend's counters. The profile now counts uploads by
+the ordered path and by the walk as kinds of their own. Script `work_er323\scripts\timeline.py` puts each window beside
+ER-272's per-second counters (temporary, applied for these runs and removed after).
+
+### 45.2 Live runs (Thu 3 Dec 2026; console hidden, muted, window on the secondary monitor, pad on, card 2 = `p.ps2`, save 2; LuciDin's yes for each; `C:\rs\recomp\scripts\er323_run.ps1`, logs `work_er323\logs\live\`, shots `C:\rs\recomp\shots\er323_*`)
+
+| Run | Start | Setting | Route | Result |
+|---|---|---|---|---|
+| R1 | 12:10 | Hardware HF, `PS2X_GS_HW_UPLOAD=ordered` (patch 34's uploads), profile every 2 s, counters | CONTINUE, slot list, save 2, pause menus, Options | the table below |
+| R2 | 12:15 | Hardware HF with the walk, profile every 2 s, counters | the same, plus Status Detail | the table below |
+| R3 | 12:18 | Software, counters | the same | the table below |
+| R4 | 15:53 | Hardware HF walk, check mode | logos, FMV, attract loop | never reached the menus (the attract loop played on, then black); 19,800 compares, 0 mismatches |
+| R4b | 15:59 | the same | | **froze on the first FMV** (screenshots identical from about 86 s, about 1.2 cores busy, the check went on comparing presented frames at 0 mismatches); killed by PID 16:02:23. LuciDin: fix the FMV bugs next (DISP-09: ER-335). Not chased |
+| R4c | 16:03 | the same | FMV skipped, CONTINUE, slot list, save 2, corridor, Items, rings, Status Detail, Sound Settings, Options | **5,400 compares, 412 returned values, 0 mismatches** |
+
+Scene windows from the screenshots (counter seconds; FPS = DISPFB1 changes at VBlank; GPU and wait from the profile):
+
+| Scene | R1 Hardware, ordered uploads: FPS (range), GPU busy, ordered uploads per 2 s, GS thread's wait per 2 s | R2 Hardware, walk: FPS, GPU busy, wait per 2 s | R3 Software FPS |
+|---|---|---|---|
+| memory-card slot list | **14.1** (10-47), 99.8%, 1,794 ms, 1,924 ms | **60.0**, 58.0%, 7 ms | 54-60 |
+| pause menus (status, equipment, rings) | **22.1** (11-35), 99.6%, 1,614 ms, 1,896 ms | **60.0**, 53.8%, 11 ms | 60 |
+| Status Detail | (not separated) | **56.8** (50-60), 97.0%, 1,471 ms: HF raster about 575 ms and CLUT loads about 425 ms per 2 s | 60 |
+| pause Options | **18.1** (10-31), 99.7%, 1,722 ms, 1,911 ms | **60.0**, 50.0%, 11 ms | 60 |
+| movies (logos, FMV) | 60, 20-27% (uploads proven by the rectangle rule) | 60 | 60 |
+
+R3's slot list ran at 54-60 with its GS thread 73-88% busy (ER-315's A1 had 60). The first profile window of each run
+shows a nonsense wait figure (an unsigned wrap: its start reading came from another thread; Unconfirmed); the windows
+after it are not affected.
+
+### 45.3 The change (patch 35)
+
+- `uploadWalk` (gs_gpu_backend.cpp), only for an upload call the rectangle rule cannot prove. For pixel indices
+  copied + pixels - 1 down to copied: the coordinates gs_upload.comp writes the pixel at (a wide format's first pixel at
+  the transfer state's x / y, every other at its index's); slot = `gsk_maskAddr(psm, gsk_bits(...)) << 1` plus 1 for
+  an odd nibble; a bitmap of the 8 M slots (1 MiB, cleared after each walk from the list of slots it set); a slot
+  already set means a later pixel overwrites this one, so its mask bit is set.
+- `uploadRun` path 2: one pixel per invocation; when any pixel is skipped, the run's slice of the mask is staged in the
+  same reservation as the run's bytes (a staging-ring wrap waits for every recorded command, so a run's inputs stay
+  put until it has run). `gs_upload.comp`: `maskOff`, `masked`; for the 4-bit formats each nibble of a byte has its
+  own bit.
+- Start-up self-test part (c): four more uploads (CT32 and CT16 wider than their width-1 buffer, T4 taller than its
+  page rows, T4HL at an odd block base), in pieces. With the earlier aliasing uploads: 22 uploads, 9 walked, 3 of them
+  with skipped pixels (8,792 pixels).
+- Counters (`[er323] uploads` at exit, `[er323] self-test uploads`), `PS2X_GS_HW_UPLOADLOG`, the profile kinds and
+  windows (45.1).
+
+**Why it is exact.** All pixels of one call have one format; in it every write changes exactly one slot (a word, the
+low three bytes of a word, an aligned half word, a byte, a nibble; T8H / T4HL / T4HH a fixed byte / nibble of a word),
+and two slots are equal or share no bit. The walk uses the addressing the shader writes with, so equal slots mean the
+same bits. The reference writes in index order, so a slot ends with its last writer's value; the walk keeps exactly
+that writer, the kept pixels have distinct slots, every write changes only its own bits (atomic AND / OR), and
+nothing reads local memory inside the command (a full barrier before and after).
+
+**What the captures need.** Every walked upload in the 36 captures (`PS2X_GS_HW_UPLOADLOG`) is T8 (psm 0x13) with
+DBW 1: 16 x 24 and 32 x 32 images in the memory-card capture, up to 202 per menu frame; 0 skipped pixels anywhere.
+
+### 45.4 GPU safety
+
+- **Dry runs first** (CPU only) of all 36 captures, walk and ordered (`dry_walk.txt`, `dry_ordered.txt`): worst
+  submission estimate at most 305.0 ms on every capture; the ordered dry runs equal ER-305's `dry_p2.txt`. A walked
+  upload is one ordinary parallel dispatch (estimated 5 ms, measured 4.3 us mean).
+- **One GPU job at a time**: the menu replays, the live runs one by one, the matrix, the fuzzer, the negative
+  controls, the timings. Watchdog (`work_er323\scripts\watchdog.ps1`) proven by a planted `DEVICE_LOST` line at
+  11:34:03 (it fired and stopped), re-armed 11:34:12 (PID 44568), checked alive before every GPU job, stopped
+  19:02:54 without firing. 0 `nvlddmkm` events today, 0 `DEVICE_LOST` in any log, no Software fallback.
+
+### 45.5 Replay matrix (16:06-16:40, the final build, one GPU job)
+
+ER-305's `matrix.sh` / `agg.py` over all 36 readable captures (ER-315's two live captures are new), plus one
+default-settings replay per capture with `PS2X_GS_HW_UPLOAD=ordered` ("hwup"): 1,116 replays (`matrix.txt`,
+`matrix_agg.txt`):
+
+| Result | Count |
+|---|---|
+| Hardware (HF, walk) / Software pairs, same end-VRAM SHA-256 and presented-frames digest | **468 of 468** |
+| Ordered uploads / old record tracking / sync submission / SF raster / serial CLUT against Software | **36 / 36** each |
+| Check-mode replays with a mismatch | 0 of 288 |
+| Settings where thread modes disagree | 0 |
+| Software and Hardware against ER-315's matrix | 442 / 442 each |
+| Latch mismatches against the live run | ER-274's known set only, on every renderer |
+
+Besides the matrix: the six walked-upload captures (`menus1.txt`) give the same end VRAM and frames in Software,
+Hardware with the walk and Hardware with the ordered path, and so does every timing replay (45.8).
+
+### 45.6 Fuzzer
+
+`er276_gs_fuzz --hw --xfer` (`fuzz_campaign.txt`, `fuzz_jobs.txt`; ER-305's campaign shape). The fuzzer's uploads
+(buffer widths 0-10, rectangles up to 90 x 50, 300 x 200 with `--big`, at x up to 200) often overrun their buffer, so
+it exercises the skipping:
+
+| Runs | Steps | Primitives | CLUT loads | TEXFLUSH | Transfers / clears / writes | Uploads: rule / walked (pixels) / with skipped pixels (pixels skipped) / ordered | Differences |
+|---|---|---|---|---|---|---|---|
+| HF and SF; `--clut`, `--runs 40 / 200`, `--big`, `--spread`, `--mx game`; two with `PS2X_GS_HW_CLUT=serial`, one with `PS2X_GS_HW_UPLOAD=ordered` (seeds 801-810, 16:41-18:54) | **290,000** | 162,640 | 87,153 | 5,733 | 43,877 | 15,513 / 7,512 (15.9 M) / **469 (1,500,763)** / 1,047 | **0** |
+
+### 45.7 Negative controls
+
+`game_build\out\neg` (plants switched by `PS2X_ER323_PLANT`, which exists only there; the source restored right after,
+SHA-1 70342668 checked; `neg_results.txt`). Gated = switched on only after the start-up self-test. Fuzz seed 820
+`--big`, 3,000 steps, compared every 5; replay of pause Options (`gs_20261129_173814_3`):
+
+| Plant | Start-up self-test | Fuzz (gated) | Pause Options replay (gated) |
+|---|---|---|---|
+| none | passes | 0 differences (79 walked uploads, 15 with skipped pixels) | = Software |
+| P1 the skip mask dropped (overwritten pixels written too, in parallel) | **refuses** at step 8 (Hardware does not start) | **caught**, step 244 (129 bytes) | not caught (it skips no pixel) |
+| P2 the walk keeps the first writer instead of the last | **refuses** | **caught**, step 79 (5,125 bytes) | not caught (it skips no pixel) |
+
+### 45.8 Speed
+
+`scripts/timing.sh`, default settings (GS thread on), 3 replays each, 19:01-19:02, the GPU otherwise idle. Replay ms =
+median; GPU = busy time per replay (the run's total / 3). Every column ended with Software's end VRAM and frames
+(`timing.txt`).
+
+| Capture | Software ms | Hardware, ordered uploads: ms (GPU) | Hardware, walk: ms (GPU) |
+|---|---|---|---|
+| pause Options (ER-276) | 12.9 | 82.2 (78.4) | **11.4 (7.6)** |
+| slot list (ER-315 live) | 18.4 | 83.2 (72.3) | **19.9 (9.3)** |
+| pause Options (ER-315 live) | 27.2 | 98.5 (79.2) | **27.2 (8.2)** |
+| ER-142 menu 2 | 20.5 | 53.6 (42.0) | **20.3 (8.9)** |
+| ER-142 `171619_4` | 48.2 | 52.6 (13.2) | 47.2 (7.6) |
+| memory-card load (ER-276) | 9.8 | 20.2 (16.0) | **6.9 (2.7)** |
+| Agetec movie / FMV / FromSoftware logo | 339 / 407 / 395 | 306 / 377 / 243 (108 / 110 / 34) | 304 / 377 / 243 (108 / 110 / 34) |
+
+The movies and the logo are unchanged: their uploads were already proven by the rectangle rule, and their GPU time is
+22,400 upload dispatches at about 4 us each (a full barrier per command; 60 FPS live).
+
+### 45.9 What bounds the Hardware renderer now
+
+| Where | Bound | Reading |
+|---|---|---|
+| 2D menus | none at 60 FPS; Status Detail 50-60 FPS, GPU 97% (HF raster about 575 ms, CLUT loads about 425 ms per 2 s) | ER-324 (the HF raster), and the CLUT loads' share there (Unconfirmed which dominates per frame) |
+| gameplay / cutscenes | the HF raster (spike 43.8), the cutscene dips (ER-332) | unchanged by this card |
+| movies | per-upload dispatch cost (about 4 us each) | fine live (60 FPS) |
+
+### 45.10 Files
+
+- Recomp: `patches/er323_gs_upload_walk.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 35,
+  `tools/recomp/ER-323_gs_upload_walk.md`, this section, a paragraph in `docs/gs_compute_design.md` 3.3.
+- Patch 35's files (in `game_build\ps2xRuntime`): `src/lib/gs/gpu/gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`,
+  `shaders/gs/gs_upload.comp`.
+- Outside git, `C:\rs\recomp\work_er323\`: `a\` (the files before, `a_sha1.txt`), `pre\` (the exes before),
+  `scripts\` (build, build_game, build_neg, watchdog, dry_all, menus, matrix, agg, fuzz_campaign, timing, timeline,
+  er323_diag, plant, neg, make_patch, ab, sheet), `logs\` (`live\`, `dry\`, `menus\`, `neg\`, the matrix and timing
+  logs, builds, the watchdog's output), `fuzz_logs\`, results (`dry_walk.txt`, `dry_ordered.txt`, `menus1.txt`,
+  `matrix.txt`, `matrix_agg.txt`, `fuzz_campaign.txt`, `neg_results.txt`, `timing.txt`, `R*_timeline.txt`,
+  contact sheets), `pre_diag\`, `neg\`, `NOTES.md`, `NOTES_run.txt`; `C:\rs\recomp\scripts\er323_run.ps1`.
+- `game_build`: patch 35 applied; ER-272's counters were applied for R1-R4c and removed (sources SHA-1 equal to
+  before); all targets rebuilt at 19:03 (Software the default, no counters).
+
+### 45.11 Not verified / Unconfirmed / Unofficial
+
+- **No live F9 capture** in this card (R4c's presses were missed); ER-315's live slot-list and Options captures are in
+  the matrix.
+- **The skipping path in the game**: no capture skips a pixel; it is proven by the self-test, the fuzzer (469 uploads)
+  and the two plants.
+- **R4b's FMV freeze** (and R4's attract loop) are not chased here (ER-335, ER-288).
+- **Status Detail's split** between the raster and the CLUT loads per frame is Unconfirmed.
+- **Measured on one GPU** (RTX 3050, driver 610.47), the GPU otherwise idle in the replays; the live runs had the
+  desktop beside them.
+- **Unofficial labels:** `PS2X_GS_HW_UPLOAD`, `PS2X_GS_HW_UPLOADLOG`, `PS2X_GS_HW_CMDPROF_EVERY`, slot walk, the
+  `[er323]` lines, `PS2X_ER323_PLANT` (negative-control tree only), the scene names.

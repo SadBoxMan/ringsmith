@@ -1,0 +1,502 @@
+diff -ruN a/ps2xRuntime/shaders/gs/gs_upload.comp b/ps2xRuntime/shaders/gs/gs_upload.comp
+--- a/ps2xRuntime/shaders/gs/gs_upload.comp	2026-12-03 16:07:42.462416400 -0500
++++ b/ps2xRuntime/shaders/gs/gs_upload.comp	2026-12-03 16:07:42.486805400 -0500
+@@ -7,6 +7,9 @@
+ // (high nibble, only while < total), at the coordinates of their pixel index. The host checks that no two pixels of
+ // the call change the same bits (then any order gives the reference's memory); otherwise ordered = 1 and one
+ // invocation writes them in the reference's order.
++// ER-323 local: or the host's slot walk found the pixels a later pixel of the same call overwrites (masked = 1: one bit
++// per pixel of this dispatch at staging byte maskOff, bit r = run pixel r, i.e. item r for B > 0 and the nibbles 2k /
++// 2k + 1 of item k for B = 0); those are skipped and the rest, pairwise distinct slots, run one per invocation.
+ #define ER277_ATOMIC
+ #include "gs_common.glsl"
+ 
+@@ -15,8 +18,17 @@
+ {
+     uint psm, dbp, dbw, rrw, dsax, dsay, first, count, stx, sty, bytesPer, srcOff, total, ordered, stride;
+     uint i0, i1; // ER-279 local: the ordered path's item range of this dispatch
++    uint maskOff, masked; // ER-323 local: the skip mask of a walked run
+ } pc;
+ 
++// ER-323: whether run pixel r is overwritten later in its call
++bool er323_skip(uint r)
++{
++    if (pc.masked == 0u)
++        return false;
++    return ((staging[(pc.maskOff >> 2) + (r >> 5)] >> (r & 31u)) & 1u) != 0u;
++}
++
+ void writeAt(uint p, bool callFirst, uint value)
+ {
+     uint x = callFirst ? pc.stx : pc.dsax + p % pc.rrw;
+@@ -30,11 +42,14 @@
+     {
+         uint b = er277_stagingByte(pc.srcOff + k);
+         uint p = pc.first + 2u * k;
+-        writeAt(p, false, b & 0x0Fu);
+-        if (p + 1u < pc.total)
++        if (!er323_skip(2u * k))
++            writeAt(p, false, b & 0x0Fu);
++        if (p + 1u < pc.total && !er323_skip(2u * k + 1u))
+             writeAt(p + 1u, false, (b >> 4) & 0x0Fu);
+         return;
+     }
++    if (er323_skip(k))
++        return;
+     uint off = pc.srcOff + k * pc.bytesPer;
+     uint v = 0u;
+     for (uint i = 0u; i < pc.bytesPer; ++i)
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-03 16:07:42.277534600 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-03 16:07:42.301177200 -0500
+@@ -462,6 +462,12 @@
+                     m_profKind.assign(static_cast<size_t>(kProfPerSlot) * kCmdRing, 0u);
+                 }
+                 L << "[er305] command profile: " << (m_profOn ? "on" : "off (no query pool)") << "\n";
++                // ER-323 (diagnostic): a window every N seconds (live runs end by a kill, which skips the exit summary)
++                if (const char *ev = std::getenv("PS2X_GS_HW_CMDPROF_EVERY"); ev && m_profOn && std::atof(ev) > 0.0)
++                {
++                    m_profEveryMs = 1000.0 * std::atof(ev);
++                    L << "[er323] command profile window: every " << std::atof(ev) << " s\n";
++                }
+             }
+         }
+ 
+@@ -899,7 +905,8 @@
+             vkCmdPushConstants(c, m_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes, push);
+         vkCmdDispatch(c, groups, 1, 1);
+         ++m_commands;
+-        profMark(p); // ER-305 (diagnostic)
++        profMark(m_profNext != ~0u ? m_profNext : static_cast<uint32_t>(p)); // ER-305 (diagnostic); ER-323: upload kinds
++        m_profNext = ~0u;
+         // ER-278: the submission budget. Estimated cost: an ordered draw (gs_draw, one invocation) 0.25 ms per pixel of
+         // its range (PS2X_GS_HW_TIMING measured about 0.2 ms; whole primitives, i.e. lines, points and the self-test's
+         // small ones, 50 ms); any other dispatch 5 ms (the worst measured: ER-277's ordered clear 95 ms, rare; parallel
+@@ -1215,15 +1222,84 @@
+         }
+     }
+ 
++    namespace
++    {
++        // ER-305: the command profile's kinds after the pipelines (ER-323: the two upload kinds)
++        const char *kProfOtherNames[] = {"copy into the pass buffer", "copy into local memory", "copy into the readback buffer",
++                                         "copy (other)", "fill of the pass buffer", "fill of scratch", "fill (other)",
++                                         "gs_upload (ordered)", "gs_upload (walked)"};
++        double steadyMs()
++        {
++            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
++        }
++    }
++
++    // ER-323 (diagnostic): whether the profile window (PS2X_GS_HW_CMDPROF_EVERY) has run its time
++    bool VkHost::profWindowDue()
++    {
++        if (!m_profOn || m_profEveryMs <= 0.0)
++            return false;
++        const double now = steadyMs();
++        if (m_profWinT0 == 0.0)
++        {
++            m_profWinT0 = now;
++            m_profWinWaitNs = threadWaitNs();
++            return false;
++        }
++        return now - m_profWinT0 >= m_profEveryMs;
++    }
++
++    // ER-323 (diagnostic): one window of the command profile: the finished command buffers' commands (oldest first, up to
++    // the first unfinished one; no wait, so a window may miss its last buffers and the next one counts them), the wall
++    // time, the GPU busy share and the calling (GS) thread's time blocked on the GPU in the window, then a fresh window
++    void VkHost::profWindow(const std::string &extra)
++    {
++        if (!m_profOn)
++            return;
++        for (uint32_t k = 1; k <= kCmdRing; ++k)
++        {
++            const uint32_t slot = (m_cmdIndex + k) % kCmdRing;
++            if (!m_profPending[slot])
++                continue;
++            if (!done(m_cmdValue[slot]))
++                break; // submissions finish in order
++            profCollect(slot);
++        }
++        const double now = steadyMs();
++        const double wall = now - m_profWinT0;
++        const uint64_t waitNs = threadWaitNs();
++        double total = 0.0;
++        uint64_t cmds = 0u;
++        for (uint32_t k = 0; k < kProfKinds; ++k)
++        {
++            total += m_profMs[k];
++            cmds += m_profCount[k];
++        }
++        std::ostringstream s;
++        s.setf(std::ios::fixed);
++        s.precision(1);
++        s << "[er323] window " << wall << " ms: GPU " << total << " ms (" << (wall > 0.0 ? 100.0 * total / wall : 0.0)
++          << "%), " << cmds << " commands; GS thread waited for the GPU "
++          << static_cast<double>(waitNs - m_profWinWaitNs) / 1.0e6 << " ms; " << extra << "\n";
++        for (uint32_t k = 0; k < kProfKinds; ++k)
++            if (m_profCount[k] && m_profMs[k] >= 0.05)
++                s << "[er323]   " << (k < kPipeCount ? kPipeNames[k] : kProfOtherNames[k - kPipeCount]) << ": "
++                  << m_profCount[k] << ", " << m_profMs[k] << " ms\n";
++        std::fputs(s.str().c_str(), stderr);
++        std::fflush(stderr);
++        profReset();
++        m_profWinT0 = now;
++        m_profWinWaitNs = waitNs;
++    }
++
+     // ER-305: the summary, one line per kind with commands (GPU ms from the end of the command before)
+     void VkHost::printProfile()
+     {
+         if (!m_profOn)
+             return;
+         gpuMs(); // everything recorded runs and is collected
+-        static const char *kOther[kProfKinds - kPipeCount] = {"copy into the pass buffer", "copy into local memory",
+-                                                              "copy into the readback buffer", "copy (other)",
+-                                                              "fill of the pass buffer", "fill of scratch", "fill (other)"};
++        const char *const *kOther = kProfOtherNames;
++        static_assert(sizeof(kProfOtherNames) / sizeof(kProfOtherNames[0]) == kProfKinds - kPipeCount, "ER-323 kind names");
+         double total = 0.0;
+         uint64_t cmds = 0u;
+         for (uint32_t k = 0; k < kProfKinds; ++k)
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-03 16:07:42.090484100 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-03 16:07:42.111250200 -0500
+@@ -130,6 +130,18 @@
+         static uint32_t groupsFor(uint64_t items, uint32_t local = 64u, uint32_t maxGroups = 4096u);
+         void printTiming(); // ER-278: PS2X_GS_HW_TIMING summary (er277_vk.cpp)
+         void printProfile(); // ER-305: PS2X_GS_HW_CMDPROF summary (er277_vk.cpp)
++        // ER-323 (diagnostic): the next dispatch counts in the command profile as an upload by ER-277's ordered path (1)
++        // or by ER-323's walked path (2) instead of under its pipeline
++        void profNextUpload(uint32_t which)
++        {
++            m_profNext = which == 1u ? static_cast<uint32_t>(kProfUploadOrdered)
++                         : which == 2u ? static_cast<uint32_t>(kProfUploadWalked) : ~0u;
++        }
++        // ER-323 (diagnostic): PS2X_GS_HW_CMDPROF_EVERY=<s> (with PS2X_GS_HW_CMDPROF=1) prints the command profile every
++        // <s> seconds of wall time (finished command buffers only, no wait) after the caller's line `extra`, then starts
++        // a new window
++        bool profWindowDue();
++        void profWindow(const std::string &extra);
+         static bool dryRun(); // ER-278: PS2X_GS_HW_DRYRUN (no GPU work; commands written to a file)
+ 
+     private:
+@@ -199,8 +211,14 @@
+             kProfFillPass,
+             kProfFillScratch,
+             kProfFillOther,
++            kProfUploadOrdered, // ER-323: gs_upload by ER-277's one-invocation ordered path
++            kProfUploadWalked,  // ER-323: gs_upload of an upload the rectangle rule could not prove (ER-323's slot walk)
+             kProfKinds
+         };
++        uint32_t m_profNext = ~0u;    // ER-323: the next dispatch's kind (~0: its pipeline)
++        double m_profEveryMs = 0.0;   // ER-323: PS2X_GS_HW_CMDPROF_EVERY in ms (0: off)
++        double m_profWinT0 = 0.0;     // ER-323: the window's start (steady clock, ms)
++        uint64_t m_profWinWaitNs = 0; // ER-323: threadWaitNs() at the window's start
+         static constexpr uint32_t kProfPerSlot = 2048u;
+         VkQueryPool m_prof = VK_NULL_HANDLE;
+         bool m_profOn = false;
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 16:07:41.900267100 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 16:07:41.924736900 -0500
+@@ -633,8 +633,10 @@
+ 
+         void resetUnlocked();
+         void writeClutSlot(const uint16_t *entries);
++        // ER-323: path 0 = one pixel per invocation (the rectangle rule), 1 = ER-277's ordered path, 2 = one pixel per
++        // invocation after the slot walk (call pixels [mbase, ...) of m_uploadMask skipped where set, if `masked`)
+         void uploadRun(uint32_t psm, uint32_t first, uint32_t count, uint32_t stx, uint32_t sty, uint32_t bytesPer,
+-                       const uint8_t *data, uint32_t dataBytes, bool ordered);
++                       const uint8_t *data, uint32_t dataBytes, uint32_t path, bool masked, uint32_t mbase);
+         void localToLocal();
+         void localToHost();
+         void finishL2h() const;
+@@ -693,6 +695,17 @@
+         bool m_arithHf = false;           // ER-281: PS2X_GS_HW_ARITH=hf (the tile raster in hardware float)
+         bool m_zPagesZte = false;         // ER-304: PS2X_GS_HW_ZPAGES=zte (Z pages whenever ZTE is set, patch 32's rule)
+         bool m_clutPar = true;            // ER-313: CLUT loads as one workgroup (PS2X_GS_HW_CLUT=serial: ER-277's one invocation)
++        // ER-323: uploads the rectangle rule cannot prove disjoint (PS2X_GS_HW_UPLOAD=ordered: ER-277's one-invocation
++        // ordered path for them). The slot walk: every pixel's memory slot from the shared kernel's own addressing, in
++        // reverse order; a pixel whose slot a later pixel of the same call writes is skipped (the later write is the
++        // one the reference leaves), the rest run one per invocation (pairwise distinct slots).
++        bool m_uploadWalk = true;
++        bool m_uploadLog = false;            // ER-323 (diagnostic): PS2X_GS_HW_UPLOADLOG=1, one line per walked upload
++        std::vector<uint64_t> m_slotSeen;    // one bit per slot: (byte address << 1) | nibble, 8 M bits
++        std::vector<uint32_t> m_slotKeys;    // the slots set by the current walk (cleared after it)
++        std::vector<uint32_t> m_uploadMask;  // bit i: the call's pixel i is overwritten later in the call
++        std::vector<uint32_t> m_runMask;     // one run's slice of it (staged with the run's bytes)
++        uint32_t uploadWalk(uint32_t psm, uint32_t bytesPer, uint32_t copied, uint32_t pixels, uint32_t stx, uint32_t sty);
+ 
+         // ER-280: early submission (PS2X_GS_HW_SUBMIT): passes close at FINISH and the work is submitted then and every
+         // kSubmitPrims primitives; the presenter's page snapshot is recorded and submitted on the GS thread and finished
+@@ -835,12 +848,15 @@
+             uint64_t hfPasses = 0, sfPasses = 0, hfPrims = 0, hfNot = 0; // ER-281
+             uint64_t zUnused = 0, zUnusedTexOnZ = 0;                       // ER-304
+             double worstTileEst = 0.0; // ER-279
++            uint64_t uploadsWalked = 0, uploadsMasked = 0, walkPixels = 0, deadPixels = 0, orderedPixels = 0; // ER-323
+             uint64_t draws = 0, uploads = 0, uploadsOrdered = 0, copies = 0, copiesOrdered = 0, l2h = 0, clears = 0,
+                      clearsOrdered = 0, cluts = 0, clutSkips = 0, texflush = 0, pushedPages = 0, pulledPages = 0,
+                      pulls = 0, snapshots = 0, pageSnapshots = 0, engineSyncs = 0, cachePushes = 0, readVram = 0,
+                      writeVram = 0;
+         };
+         mutable Stats m_st{};
++        Stats m_winBase{}; // ER-323: m_st at the start of the command profile's window (PS2X_GS_HW_CMDPROF_EVERY)
++        std::string windowLine();
+     };
+ 
+     GSGpuBackend::~GSGpuBackend()
+@@ -955,6 +971,12 @@
+                       << " in " << m_st.pulls << " pulls, engine syncs " << m_st.engineSyncs << ", cache pushes "
+                       << m_st.cachePushes << ", snapshots " << m_st.snapshots << " full / " << m_st.pageSnapshots
+                       << " presenter, GPU submits " << m_vk.submits() << std::endl;
++        if (m_st.uploads) // ER-323
++            std::cerr << "[er323] uploads " << m_st.uploads << ": the rectangle rule proved " << (m_st.uploads - m_st.uploadsOrdered - m_st.uploadsWalked)
++                      << ", walked " << m_st.uploadsWalked << " (" << m_st.walkPixels << " pixels; with overwritten pixels "
++                      << m_st.uploadsMasked << ", " << m_st.deadPixels << " pixels skipped), ordered " << m_st.uploadsOrdered
++                      << " (" << m_st.orderedPixels << " pixels); upload path "
++                      << (m_uploadWalk ? "walk (ER-323)" : "ordered (ER-277's rule)") << std::endl;
+     }
+ 
+     // ---- coherence ----------------------------------------------------------------------------------------------------
+@@ -1140,6 +1162,25 @@
+     // direct reads of local memory), so nothing is pulled here (every GPU draw would otherwise wait for the GPU).
+     void GSGpuBackend::afterCall()
+     {
++        if (m_vk.profWindowDue()) // ER-323 (diagnostic): PS2X_GS_HW_CMDPROF_EVERY
++        {
++            m_vk.profWindow(windowLine());
++            m_winBase = m_st;
++        }
++    }
++
++    // ER-323 (diagnostic): the backend's counters over the profile window
++    std::string GSGpuBackend::windowLine()
++    {
++        const Stats &a = m_winBase, &b = m_st;
++        std::ostringstream s;
++        s << "draws " << (b.draws - a.draws) << ", passes " << (b.passes - a.passes) << ", CLUT loads " << (b.cluts - a.cluts)
++          << ", uploads " << (b.uploads - a.uploads) << " (walked " << (b.uploadsWalked - a.uploadsWalked) << " / "
++          << (b.walkPixels - a.walkPixels) << " px, skipped " << (b.deadPixels - a.deadPixels) << " px; ordered "
++          << (b.uploadsOrdered - a.uploadsOrdered) << " / " << (b.orderedPixels - a.orderedPixels) << " px), clears "
++          << (b.clears - a.clears) << ", local-to-local " << (b.copies - a.copies) << ", local-to-host " << (b.l2h - a.l2h)
++          << ", submits " << m_vk.submits();
++        return s.str();
+     }
+ 
+     void GSGpuBackend::Er278SyncHostMirror()
+@@ -1384,6 +1425,15 @@
+             m_clutPar = false;
+         log += std::string("[er313] CLUT loads: ") +
+                (m_clutPar ? "parallel (one workgroup of 256)" : "serial (ER-277's one invocation)") + "\n";
++        // ER-323: uploads the rectangle rule cannot prove (Unofficial switch name): the slot walk (default) or ordered
++        // (ER-277's one invocation); the same result, the start-up self-test runs the one chosen
++        if (const char *um = std::getenv("PS2X_GS_HW_UPLOAD"); um && std::strcmp(um, "ordered") == 0)
++            m_uploadWalk = false;
++        if (const char *ul = std::getenv("PS2X_GS_HW_UPLOADLOG"); ul && ul[0] == '1')
++            m_uploadLog = true;
++        log += std::string("[er323] uploads the rectangle rule cannot prove: ") +
++               (m_uploadWalk ? "slot walk (one pixel per invocation, overwritten pixels skipped)"
++                             : "ordered (ER-277's one invocation)") + "\n";
+         // ER-304: a primitive's Z pages (Unofficial switch name PS2X_GS_HW_ZPAGES): counted only when the kernel reads or
+         // writes Z (default), or whenever ZTE is set (`zte`: patches 29-32's rule)
+         if (const char *zp = std::getenv("PS2X_GS_HW_ZPAGES"); zp && std::strcmp(zp, "zte") == 0)
+@@ -1412,6 +1462,13 @@
+         const bool pass = VkHost::dryRun() ? (tlog = "[er278] self-test skipped (PS2X_GS_HW_DRYRUN: no GPU work)\n", true)
+                                            : selfTest(tlog);
+         log += tlog;
++        {
++            // ER-323: what the self-test's uploads exercised
++            std::ostringstream s;
++            s << "[er323] self-test uploads: " << m_st.uploads << " (walked " << m_st.uploadsWalked << ", of them with overwritten pixels "
++              << m_st.uploadsMasked << ", " << m_st.deadPixels << " pixels skipped; ordered " << m_st.uploadsOrdered << ")\n";
++            log += s.str();
++        }
+         m_st = Stats{}; // ER-278: the stats line counts the replay's or game's own commands, not the self-test's
+         if (!pass)
+         {
+@@ -2369,11 +2426,32 @@
+     }
+ 
+     void GSGpuBackend::uploadRun(uint32_t psm, uint32_t first, uint32_t count, uint32_t stx, uint32_t sty,
+-                                 uint32_t bytesPer, const uint8_t *data, uint32_t dataBytes, bool ordered)
++                                 uint32_t bytesPer, const uint8_t *data, uint32_t dataBytes, uint32_t path, bool masked,
++                                 uint32_t mbase)
+     {
+-        const VkDeviceSize off = m_vk.stage(data, dataBytes);
++        const bool ordered = path == 1u;
++        // ER-323: a walked run with overwritten pixels stages its slice of the call's mask right after its bytes, in the
++        // same reservation (a staging-ring wrap waits for every recorded command, so a run's inputs stay put until it runs)
++        const uint32_t runPixels = bytesPer != 0u ? count : 2u * count;
++        const uint32_t maskWords = masked ? (runPixels + 31u) / 32u : 0u;
++        const VkDeviceSize dataSpan = (static_cast<VkDeviceSize>(dataBytes) + 15u) & ~VkDeviceSize(15u);
++        const VkDeviceSize off = m_vk.stageReserve(dataSpan + 4u * static_cast<VkDeviceSize>(maskWords));
++        std::memcpy(m_vk.staging.map + off, data, dataBytes);
++        uint32_t maskOff = 0u;
++        if (masked)
++        {
++            m_runMask.assign(maskWords, 0u);
++            for (uint32_t i = 0u; i < runPixels; ++i)
++            {
++                const uint32_t j = mbase + i;
++                if (j / 32u < m_uploadMask.size() && ((m_uploadMask[j / 32u] >> (j % 32u)) & 1u) != 0u)
++                    m_runMask[i / 32u] |= 1u << (i % 32u);
++            }
++            maskOff = static_cast<uint32_t>(off + dataSpan);
++            std::memcpy(m_vk.staging.map + maskOff, m_runMask.data(), 4u * static_cast<size_t>(maskWords));
++        }
+         const uint32_t stride = 64u * VkHost::groupsFor(count);
+-        uint32_t pc[17] = {psm,
++        uint32_t pc[19] = {psm,
+                                  m_transfer.bitbltbuf.dbp,
+                                  std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u),
+                                  m_transfer.trxreg.rrw,
+@@ -2389,9 +2467,13 @@
+                                  ordered ? 1u : 0u,
+                                  stride,
+                                  0u,
+-                                 0xFFFFFFFFu};
++                                 0xFFFFFFFFu,
++                                 maskOff,           // ER-323
++                                 masked ? 1u : 0u}; // ER-323
+         if (!ordered)
+         {
++            if (path == 2u)
++                m_vk.profNextUpload(2u); // ER-323 (diagnostic)
+             m_vk.dispatch(kPipeUpload, pc, sizeof(pc), VkHost::groupsFor(count));
+             return;
+         }
+@@ -2400,10 +2482,70 @@
+         {
+             pc[15] = i;
+             pc[16] = std::min<uint32_t>(count, i + kOrderedXferItems);
++            m_vk.profNextUpload(1u); // ER-323 (diagnostic)
+             m_vk.dispatchEst(kPipeUpload, pc, sizeof(pc), 1u, 1.0 + kXferItemMs * (pc[16] - i));
+         }
+     }
+ 
++    // ER-323: the slot walk of one upload call (pixels copied .. copied + pixels - 1, the coordinates gs_upload.comp
++    // writes them at: a wide format's first pixel at the transfer state's x / y, every other pixel at its index's).
++    // Each pixel's slot is the shared kernel's own address (gsk_bits / gsk_maskAddr, as er277_writePixel): its masked
++    // byte address and, for the 4-bit formats, which nibble. All pixels of one call have one format, so two pixels change
++    // the same bits exactly when their slots are equal, and different bits otherwise (32-bit formats a whole word, 24-bit
++    // its low three bytes, 16-bit an aligned half word, 8-bit a byte, 4-bit a nibble; T8H / T4HL / T4HH the top byte /
++    // nibbles at a fixed offset of a word). The reference writes the pixels in index order, so a slot ends with the value
++    // of the last pixel that writes it, whatever the earlier ones wrote: skipping every pixel whose slot a later pixel of
++    // the call writes, and writing the rest in any order, leaves the reference's memory. Nothing reads local memory in
++    // between (one command, a full barrier before and after). Returns the skipped pixels (m_uploadMask, bit i = pixel
++    // copied + i).
++    uint32_t GSGpuBackend::uploadWalk(uint32_t psm, uint32_t bytesPer, uint32_t copied, uint32_t pixels, uint32_t stx,
++                                      uint32_t sty)
++    {
++        HostAddr h;
++        const uint32_t dbp = m_transfer.bitbltbuf.dbp;
++        const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
++        const uint32_t rrw = m_transfer.trxreg.rrw;
++        const uint32_t dsax = m_transfer.trxpos.dsax;
++        const uint32_t dsay = m_transfer.trxpos.dsay;
++        if (m_slotSeen.empty())
++            m_slotSeen.assign((2u * (4u << 20)) / 64u, 0ull);
++        m_slotKeys.clear();
++        m_uploadMask.assign((pixels + 31u) / 32u, 0u);
++        uint32_t dead = 0u;
++        for (uint32_t i = pixels; i-- > 0u;)
++        {
++            const uint32_t p = copied + i;
++            uint32_t x, y;
++            if (bytesPer != 0u && i == 0u)
++            {
++                x = stx;
++                y = sty;
++            }
++            else
++            {
++                x = dsax + p % rrw;
++                y = dsay + p / rrw;
++            }
++            const uint32_t bits = h.gsk_bits(psm, dbp, dbw, x, y);
++            const uint32_t key = (h.gsk_maskAddr(psm, bits) << 1) | ((bits % 8u) != 0u ? 1u : 0u);
++            uint64_t &w = m_slotSeen[key >> 6];
++            const uint64_t b = 1ull << (key & 63u);
++            if ((w & b) != 0u)
++            {
++                m_uploadMask[i / 32u] |= 1u << (i % 32u);
++                ++dead;
++            }
++            else
++            {
++                w |= b;
++                m_slotKeys.push_back(key);
++            }
++        }
++        for (const uint32_t key : m_slotKeys)
++            m_slotSeen[key >> 6] &= ~(1ull << (key & 63u));
++        return dead;
++    }
++
+     // GSCpuBackend::UploadImage (ER-253's loops and the original one write the same pixels and leave the same state)
+     void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+     {
+@@ -2464,7 +2606,23 @@
+         }
+         const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
+         const RectInfo ri = rectInfo(dpsm, m_transfer.bitbltbuf.dbp, dbw, x0, x1, y0, y1);
+-        const bool ordered = !ri.disjoint;
++        // ER-323: what the rectangle rule cannot prove goes through the slot walk (or ER-277's ordered path)
++        const uint32_t path = ri.disjoint ? 0u : m_uploadWalk ? 2u : 1u;
++        uint32_t dead = 0u;
++        if (path == 2u)
++        {
++            dead = uploadWalk(dpsm, bytesPer, copied, pixels, stx, sty);
++            ++m_st.uploadsWalked;
++            m_st.walkPixels += pixels;
++            m_st.uploadsMasked += dead != 0u ? 1u : 0u;
++            m_st.deadPixels += dead;
++            if (m_uploadLog)
++                std::fprintf(stderr, "[er323] upload psm %u dbp %u dbw %u rrw %u dsa %u,%u rect x %u-%u y %u-%u pixels %u (from %u of %u) skipped %u\n",
++                             dpsm, m_transfer.bitbltbuf.dbp, dbw, rrw, dsax, dsay, x0, x1, y0, y1, pixels, copied, total, dead);
++        }
++        else if (path == 1u)
++            m_st.orderedPixels += pixels;
++        const bool masked = dead != 0u;
+ 
+         passWrites(ri.pages, kBrTransfer); // ER-279
+         pushHostPages();
+@@ -2477,7 +2635,8 @@
+                 const uint32_t p = copied + done;
+                 const uint32_t cx = done == 0u ? stx : dsax + p % rrw;
+                 const uint32_t cy = done == 0u ? sty : dsay + p / rrw;
+-                uploadRun(dpsm, p, n, cx, cy, bytesPer, data + static_cast<size_t>(done) * bytesPer, n * bytesPer, ordered);
++                uploadRun(dpsm, p, n, cx, cy, bytesPer, data + static_cast<size_t>(done) * bytesPer, n * bytesPer, path, masked,
++                          done);
+             }
+         }
+         else
+@@ -2486,12 +2645,12 @@
+             for (uint32_t done = 0u; done < bytes; done += chunk)
+             {
+                 const uint32_t n = std::min(chunk, bytes - done);
+-                uploadRun(dpsm, copied + 2u * done, n, 0u, 0u, 0u, data + done, n, ordered);
++                uploadRun(dpsm, copied + 2u * done, n, 0u, 0u, 0u, data + done, n, path, masked, 2u * done);
+             }
+         }
+         markGpu(ri.pages);
+         ++m_st.uploads;
+-        m_st.uploadsOrdered += ordered ? 1u : 0u;
++        m_st.uploadsOrdered += path == 1u ? 1u : 0u;
+ 
+         // the transfer state as the reference leaves it
+         const uint32_t now = copied + pixels;
+@@ -3769,6 +3928,12 @@
+             upload(10000u, 2u, GS_PSM_T4HH, 0u, 0u, 64u, 8u, {256u});
+             upload(10000u, 2u, GS_PSM_T8H, 0u, 8u, 64u, 8u, {512u});
+             upload(11000u, 1u, GS_PSM_T8, 0u, 0u, 128u, 130u, {16640u});                       // bw 1: no full T8 page row, rows alias
++            // ER-323: wider than the buffer or taller than the page rows, so later pixels overwrite earlier ones (the slot
++            // walk's skipped pixels) in a wide, a 16-bit, a 4-bit and a high-nibble format, in pieces
++            upload(13000u, 1u, GS_PSM_CT32, 0u, 0u, 100u, 40u, {7001u, 8999u});                // x 64..99 lands in the next page row
++            upload(14000u, 1u, GS_PSM_CT16, 30u, 3u, 100u, 70u, {14000u});
++            upload(15000u, 1u, GS_PSM_T4, 0u, 0u, 64u, 200u, {3333u, 3067u});                  // rows y and y + 128 share slots
++            upload(16000u + 3u, 1u, GS_PSM_T4HL, 5u, 0u, 80u, 40u, {1600u});                     // odd block base
+             upload(12864u, 2u, GS_PSM_T8, 0u, 0u, 128u, 128u, {16384u});                       // the game's scrolling texture
+             // local-to-local: the game's in-place shift (DIR 3), a disjoint copy, and an overlapping forward copy
+             xfer(2u, 12864u, 2u, GS_PSM_T8, 12864u, 2u, GS_PSM_T8, 0u, 0u, 0u, 1u, 128u, 127u, 3u);

@@ -265,6 +265,11 @@ indices [copied, copied + n) with `Address` and the same store, each thread doin
 upload matters only if two of its pixels share a byte. The host checks that per upload: the destination rectangle
 lies within its buffer width (x < DBW x 64 for every pixel) and within 4 MiB, without wrap. Otherwise the kernel
 runs that upload as one ordered loop. Uploads are ordered with draws by the page tracker (section 5.3).
+ER-323 (patch 35): an upload this rectangle check cannot prove no longer takes the ordered loop. The host walks its
+pixels backwards and computes each one's slot with the same addressing the kernel writes with. A pixel whose slot a
+later pixel of the call writes is skipped, and the rest run one per invocation; the result is the reference's, since a
+slot keeps its last write. The menus' T8 uploads with DBW 1 (pages per row 0) were the case: the walk proves them
+disjoint. `PS2X_GS_HW_UPLOAD=ordered` keeps the ordered loop (spike 45).
 
 ### 3.4 Local-to-local
 
