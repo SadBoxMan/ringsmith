@@ -5711,7 +5711,7 @@ re-timed: the game thread caps 3D at 30-60 FPS (spike 44.4), and the cutscene di
 
 ## 48. ER-347: a live frame counter in the run scripts and the title bar (ER-324 follow-up 3) (Fri 4 Dec 2026)
 
-Written by ER-347 (Opus 5.5, medium), Fri 4 Dec 2026, 15:15 to about 16:00 Eastern; LuciDin drove the live runs
+Written by ER-347 (Opus 5.5, medium), Fri 4 Dec 2026, 15:15 to 15:46 Eastern; LuciDin drove the live runs
 (15:37 and 15:41). Question (handoff ER-347): give every run a measured FPS (presented frames and guest VBlanks per
 second, if cheap the game and GS threads' busy time), Software and Hardware, with no counters build and no measurable
 cost. Scope added during the card (LuciDin via DISP-09, after L1 had started): the same numbers in the window's title bar.
