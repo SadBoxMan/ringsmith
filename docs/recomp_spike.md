@@ -5144,7 +5144,7 @@ heavier part.
 
 ## 45. ER-323: uploads the rectangle rule cannot prove run in parallel: the menus at 60 FPS in Hardware (ER-305 follow-up 1) (Thu 3 Dec 2026)
 
-Written by ER-323 (Opus 5.5, high), Thu 3 Dec 2026, 11:16-END_TIME Eastern; LuciDin drove every live run (12:10-16:05).
+Written by ER-323 (Opus 5.5, high), Thu 3 Dec 2026, 11:16-19:07 Eastern; LuciDin drove every live run (12:10-16:05).
 Question (handoff ER-323, spikes 43.8 and 44.4): live, every 2D menu drops in Hardware (memory-card slot list 60 -> 13
 FPS, pause menus 11-40, pause Options 19). Is it ER-277's ordered upload path, as ER-305's replays suggested, and can
 those uploads run in parallel with Software's results bit for bit?
