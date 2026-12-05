@@ -5830,7 +5830,7 @@ Reading it:
 
 ## 49. ER-354: dip survey, where the port falls below 60 FPS and why (ER-347 follow-up 1) (Fri 4 Dec 2026)
 
-Written by ER-354 (Opus 5.5, medium, Ultracode off), Fri 4 Dec 2026, 15:50 to about 22:10 Eastern (idle between
+Written by ER-354 (Opus 5.5, medium, Ultracode off), Fri 4 Dec 2026, 15:50 to 22:00 Eastern (idle between
 15:55 and 21:36); LuciDin drove the live runs (21:36-21:55). Question (handoff ER-354): where does the port drop below
 60 FPS, Software and Hardware, and which worker binds there (game thread, GS-thread host, GPU and which GPU commands),
 so that each dip maps to the card that fixes it. No code change; `game_build` untouched (patch 38, as shipped).
