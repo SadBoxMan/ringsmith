@@ -5827,3 +5827,102 @@ Reading it:
 - **Spots** were read from screenshots every 10 s, not marked live.
 - **Unofficial labels:** `PS2X_FPS_LOG`, `PS2X_FPS_TITLE`, the `[fps]` field names, the spot names (stone corridor,
   cave), `run_live.ps1`.
+
+## 49. ER-354: dip survey, where the port falls below 60 FPS and why (ER-347 follow-up 1) (Fri 4 Dec 2026)
+
+Written by ER-354 (Opus 5.5, medium, Ultracode off), Fri 4 Dec 2026, 15:50 to about 22:10 Eastern (idle between
+15:55 and 21:36); LuciDin drove the live runs (21:36-21:55). Question (handoff ER-354): where does the port drop below
+60 FPS, Software and Hardware, and which worker binds there (game thread, GS-thread host, GPU and which GPU commands),
+so that each dip maps to the card that fixes it. No code change; `game_build` untouched (patch 38, as shipped).
+
+**Short answer: the Hardware dips are not GPU-bound.** At every spot where Hardware falls below 60 the GPU is 20-35%
+busy and the GS thread waits on it about 2-5 ms per second. The bound is CPU time per frame crossing one VBlank
+(16.7 ms): the game thread runs 15-20 ms per frame in the cave and at the beach, and at the beach the GS-thread host
+also runs about 17.5 ms per frame. The game flips on VBlank, so a frame that misses one waits for the next, which is
+why the dips sit at exactly 30 (or 40-50 when frames alternate). "Neither CPU thread full" (ER-347, 48.4) is the idle
+half of that wait, not a sign that the GPU binds (ER-347's reading, Unconfirmed there, is refuted). The water views
+(the beach sea, the waterfall) are the heaviest spots in both renderers, as LuciDin guessed; in Hardware the extra
+cost is primitives (22,000-28,000 per frame at the beach against about 15,000 in the cave tunnels), not texture
+animation (uploads and CLUT loads take 0.2-1.5 ms of GPU per frame). In Software the software GS raster binds on
+the water (GS thread 94-97% busy: waterfall 13 FPS, beach sea views 29).
+
+### 49.1 Runs (card 2 = `p.ps2`, save 2; console hidden, muted, window on the secondary monitor, pad on)
+
+Script `tools/recomp/run_live.ps1 -Work C:\rs\recomp\work_er354` (FPS log on, title on). Hardware runs with
+`-CmdProfEvery 2` (`PS2X_GS_HW_CMDPROF_EVERY=2`) and `-Capture` (F9). GPU watchdog
+(`work_er354\scripts\watchdog.ps1`, proven first on a planted `VK_ERROR_DEVICE_LOST` line, caught in 5 s) ran for
+H1-H3: no driver event, no `DEVICE_LOST`.
+
+| Run | Start | Renderer | Route | Result |
+|---|---|---|---|---|
+| S1 | 21:36 | Software | save room, stone corridor, Waterfall Cavern (the whole cave, the waterfall, the pool), pause menu, back through the corridor, the beach | 249 lines; closed at 250 s |
+| H1 | 21:44 | Hardware, **soft-float raster (my slip: `-Arith hf` left out; `PS2X_GS_HW_ARITH` unset = `sf`)** | logos, title, save 2, save room | 2.9 FPS in the save room, GPU 98-99% busy (`gs_tile` 2,050 ms per 2 s window); closed at about 115 s. Not a game fault; kept as a finding (49.4) |
+| H2 | 21:47 | Hardware HF (patches 35-38 defaults) | save room, stone corridor, Waterfall Cavern up to the waterfall; F9 x3 | 166 lines; closed at 167 s before the beach |
+| H3 | 21:53 | Hardware HF | save 2, corridor, the beach (sea, shore, cliffs); F9 x2 | 108 lines; closed at 110 s |
+
+Spot names: "Waterfall Cavern" is the game's own area name (pause menu, S1 at 200 s); "stone corridor", "first
+tunnels", "open stretch", "cave by the waterfall" are **Unofficial** labels read from the screenshots every 5 s (not
+marked live). Captures (one frame each, `E:\Claude\Project Ringsmith\captures\gs\er354\`):
+`gs_20261204_214812_0` (H2 45 s, cave first tunnels, 30 FPS), `gs_20261204_214917_1` (H2 110 s, waterfall, 40),
+`gs_20261204_214938_2` (H2 130 s, cave by the waterfall, 30), `gs_20261204_215440_0` and `_215458_1` (H3, beach, the
+same frame twice: equal op counts and bytes), `gs_20261204_214520_0` (H1, soft-float save room; not a dip spot).
+
+### 49.2 The table (means over each stretch; per-frame ms = per-second CPU ms over the FPS)
+
+| Area / spot | Software FPS (game / GS ms per frame) | Hardware FPS (game / GS ms per frame; GPU busy) | Binding worker | Card |
+|---|---|---|---|---|
+| save room | 59.3 (11.3 / 4.5) | 60 (ER-347 L2; H2 / H3 60) | none | - |
+| stone corridor | **39.2** (11.7 / **18.6**) | 56.7 (12.1 / 7.1; 19-31%) | SW: GS thread (software raster). HW: near the line (game 12 ms) | SW: none (use Hardware). HW: game thread |
+| Waterfall Cavern, dark first chamber / first tunnels | **31.3** (15.7 / 14.1) | **28.8** (**17.0** / 12.8; 18-29%) | HW: game thread over 16.7 ms. SW: both near 16 ms | ER-273, ER-254, new game-thread profile |
+| Waterfall Cavern, open stretch | 58.3 (8.1 / 13.5) | 49.5 (13.1 / 5.0; 19-31%) | HW: game thread, some frames over the line | the same |
+| Waterfall Cavern, tunnels | **30.2** (17.5 / 17.9) | **30.0** (**18.9** / 14.3; 25-35%) | HW: game thread. SW: game and GS threads both over 16.7 ms | game thread; then ER-316 (GS host 14.3 ms is next) |
+| the waterfall | **13.3** (14.7 / **70.6**) | 39.5-46.2 (14.4-14.6 / 7.5-9.9; 22-35%) | SW: GS thread (raster, water). HW: game thread at 14.5 ms with VBlank alternation | SW: none. HW: game thread |
+| cave by the waterfall | **32.7** (15.2 / 14.8) | **24.8-28.8** (**16.9-19.6** / 11.0-12.6; 17-28%) | HW: game thread | game thread |
+| the beach, sea views | **29.0** (14.4 / **32.5**) | **38.3** (15.0 / **17.3**; 22-32%) | SW: GS thread (raster, water). HW: GS-thread host and game thread both near or over 16.7 ms | ER-316 and the game thread |
+| the beach, sand / cliffs and shore | 36.8 (13.9 / 20.9) | **36.4** (15.1 / **17.8**; 22-31%) | as above | ER-316 and the game thread |
+
+Hardware GPU split at the dips (command profile, per frame): HF tile raster 4-8.6 ms, CLUT loads 0.3-1.5, copies
+into the pass buffer 0.5-1.7, uploads 0-0.2, pass_aux / defer 0.1-0.3, readback 0.1-0.3; total about 10-12 ms in a
+33 ms frame. The water views carry the most primitives (beach 1.5-1.9 M draws per 2 s, 22,000-28,000 per frame;
+cave tunnels about 15,000; waterfall 14,000-15,000 CLUT loads per 2 s, about 180 per frame against about 100 in the
+tunnels; beach uploads 5-7 per frame against 1 in the cave).
+
+Reading (**Unconfirmed**): per-frame CPU time is the cause. The game thread's per-frame ms rises with the scene's
+primitive count (VU1 vertex work; ER-272: VU1 translated compute 73-82% of the game thread) and the GS-thread host's
+with the primitives and passes it records. Not measured: whether the game thread also waits inside its frame on the GS
+thread (a FINISH / readback sync), which would make the two partly serial; the counters give CPU time, not waits.
+
+### 49.3 Levers ranked by how many dipping spots each covers (Hardware first; estimates Unconfirmed)
+
+| Rank | Lever | Hardware dip spots covered (of 7) | What 60 needs there (estimate) |
+|---|---|---|---|
+| 1 | **Game thread per frame** (ER-273 XGKICK / ring path, est. -1 to -2 ms; ER-254 LTCG; a game-thread profile of these spots first, new) | 7 (every cave spot, the waterfall, the beach) | the game thread from 17-20 ms to about 14 ms per frame in the cave (-20 to -30%); 15 to about 14 at the beach. ER-273 alone is not enough (Unconfirmed) |
+| 2 | **GS-thread host** (ER-316) | 2 binding (beach), 1 next in line (cave tunnels 14.3 ms) | the GS thread from about 17.5 to about 14 ms per frame at the beach (-20%) |
+| 3 | GPU (ER-348 HF register pressure, ER-346 glyph passes) | 0 (GPU 17-35% busy at every dip) | nothing for these spots; keeps the margin (ER-346 is Status Detail's) |
+| - | ER-295 stutter, ER-332 cutscene | not on this route (no first-compile stutter seen with the pipeline cache; no cutscene played) | - |
+| SW | Software GS raster (no card) | all Software dips (corridor 39, waterfall 13, beach 29-37) | the software raster would need 2-4x on the water views; Hardware is the answer there |
+
+### 49.4 Findings beside the table
+
+- **Hardware without HF arithmetic is unplayable**: `PS2X_GS_HW_ARITH` unset gives the soft-float raster
+  (`tile raster arithmetic: sf`), 2.9 FPS in the save room with the GPU 99% busy (H1). Since Software / Hardware is a
+  player setting (LuciDin, 4 Dec), Hardware must carry HF as its default or the launcher (ER-345) must set it.
+- Software's presenter drops with the GS thread (S1 waterfall: latch / pres 24-31 per second while the GS thread is
+  97% busy); Hardware's stays at 60 except when frames fall below 30.
+- Guest VBlanks stayed at 60 in S1, H2, H3 (46-47 only in H1, where the GPU was saturated).
+
+### 49.5 Files
+
+- Recomp: this section.
+- Outside git, `C:\rs\recomp\work_er354`: `logs\live\` (S1, H1, H2, H3: stderr, stdout, `_fps.txt`), `shots\`,
+  `S1_sheet.png`, `H2_sheet.png`, `H3_sheet.png`, `scripts\` (`watchdog.ps1`, `timeline.py`: profile windows beside the
+  FPS seconds, `spots.py`: per-spot means, `spike49.md`, the docs scripts), `pipecache.bin`, `watchdog.txt`.
+- `game_build`: untouched (patch 38, Software default, title on, log off).
+
+### 49.6 Not verified / Unconfirmed / Unofficial
+
+- **Unconfirmed**: per-frame CPU over 16.7 ms as the cause of the 30 lock; the game thread waiting on the GS thread
+  inside a frame (not measured); the estimates of what 60 needs; ER-273's share.
+- **Not verified**: LuciDin's own marks of the dips (spots read from 5 s screenshots and the log); the beach in
+  Hardware with a long walk (H3 had about 25 s there); the rest of the game beyond the beach; the cutscenes.
+- **Unofficial**: the spot labels other than "Waterfall Cavern"; "30 lock".
