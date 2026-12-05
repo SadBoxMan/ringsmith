@@ -5926,3 +5926,160 @@ thread (a FINISH / readback sync), which would make the two partly serial; the c
 - **Not verified**: LuciDin's own marks of the dips (spots read from 5 s screenshots and the log); the beach in
   Hardware with a long walk (H3 had about 25 s there); the rest of the game beyond the beach; the cutscenes.
 - **Unofficial**: the spot labels other than "Waterfall Cavern"; "30 lock".
+
+## 50. ER-357: the game thread at the Hardware dip spots (ER-354 follow-up a) (Sat 5 Dec 2026)
+
+Written by ER-357 (Opus 5.5, medium, Ultracode off), Sat 5 Dec 2026, 14:53 to about 15:50 Eastern; LuciDin drove the
+live runs (15:14 and 15:21). Question (handoff ER-357): ER-354 found the Hardware dips CPU-bound (the game thread
+15-20 ms per frame); where do those milliseconds go (recompiled code, VU1, XGKICK, the ring, waits), and does the game
+thread wait on the GS thread or the GPU inside a frame? Then re-estimate ER-273 (XGKICK) and ER-254 (LTCG) against it.
+No code change beyond temporary counters, removed after; `game_build` rebuilt as shipped.
+
+**Short answer: the game thread's own work binds at every Hardware dip.** Waits inside the frame are small: the
+StoreImage readback costs 0.3-2.2 ms per frame, and almost all of that is the Hardware backend waiting for the GPU's
+copy (the drain that waits for the GS thread is 0.04-0.4 ms); ring-full and lag waits are 0. ER-354's reading
+(per-frame CPU over 16.7 ms locks the frame to 30) is now measured: at 30 FPS the game thread is busy 17-21 ms and idle
+for the rest of the 33 ms. Of the busy time, **VU1 is about 60%** (generated code 40%, the XGKICK path 16-23%, the
+pipeline flush 3%), **VIF1 about 10%** (one function, `PS2Memory::processVIF1Data`), and **the EE side plus the IOP
+20-30% in the cave** (no single large function). The beach is bound on both sides: the game thread 24 ms, and the
+GS thread 25 ms of CPU per frame, over half of it the Hardware renderer's host binning (`submitTile`) and its
+soft-float triangle set-up. Two cheap exact fixes turned up in the XGKICK path: a byte-by-byte copy with a modulo per
+byte, and a 64 KiB clear at every MSCAL.
+
+### 50.1 Method
+
+- **Build.** `game_build` as shipped (patches 1-38, Recomp 7818945), plus ER-272's temporary counters re-made
+  (`C:\rs\recomp\work_er357\scripts\er357_stats.h`, inserted and removed by `er357_diag.py`, a copy of ER-347's), with
+  one more counter: `si_be_ms`, the backend half of the StoreImage readback (`GS::consumeLocalToHostBytes` after its
+  drain: in Hardware, `GSGpuBackend::ConsumeLocalToHostBytes` closes the pass and waits for the GPU's local-to-host copy
+  on the game thread, `finishL2h`). Removed after: the four touched sources match their MD5s from before, the rebuilt
+  exe holds no `ER272D` / `si_be_ms` string (its bytes differ from the earlier exe by link time stamp and PDB id only).
+- **Counters** (once per 60 VBlanks, `PS2X_ER272_STATS=1`): game frames, game-thread busy ms per frame = (wall - time
+  in `EeScheduler::waitForEvent`) / frames, the StoreImage drain and backend halves, ring space / lag waits, VU1 host
+  time per run, the game / GS threads' CPU time (`GetThreadTimes`, 15.6 ms steps).
+- **Sampler** (ER-104's `er104_sampler`, 250 Hz, GameThread and GsThread, 5 s windows) in a second run of the same route
+  (a stack walk suspends the thread, so FPS in that run are not valid; shares are).
+- **Combining** (`er357_table.py`, from ER-272's `er272_table.py`): counter medians from the unsampled run R1 per spot;
+  the busy time less the measured waits split by R2's sample shares in the same spot (categories by the innermost named
+  frame; heap calls counted for their caller); the GS thread's CPU ms split by its non-sleep shares. Check: the sampler's
+  VU1 parts (generated code + flush + XGKICK path) against R1's VU1 counter agree within 2-8% at every spot
+  (tunnels 12.3 / 12.1 ms, waterfall 15.8 / 14.7, beach 18.0 / 17.0).
+- **Runs** (card 2 = `p.ps2`, save 2; Hardware, `PS2X_GS_HW_ARITH=hf`; console hidden, muted, window on the secondary
+  monitor, pad on; LuciDin standing about 20 s at each spot; run tables per handoff item 7). Script
+  `work_er357\scripts\run_er357.ps1` (ER-347's `run_live.ps1` plus `-Sample`). GPU watchdog
+  (`work_er357\scripts\watchdog.ps1`, ER-354's with the sampler on its kill list; proven first on a planted
+  `VK_ERROR_DEVICE_LOST` line, caught in 5 s) ran for both runs: no driver event, no `DEVICE_LOST`.
+
+| Run | Start | Kind | Route | Result |
+|---|---|---|---|---|
+| R1 | 15:14 | counters | save room, stone corridor, Waterfall Cavern (first tunnels, open stretch, tunnels, the pool, the waterfall close up, tunnels back), the beach (sea view, cliffs) | 347 counter lines; closed by LuciDin at about 350 s |
+| R2 | 15:21 | counters + sampler | the same | 221,686 samples over 95 windows (474 s) |
+
+Spot labels other than "Waterfall Cavern" are **Unofficial**, read from 5 s screenshots (contact sheets
+`work_er357\R1_sheet_*.png`, `R2_sheet_*.png`). The waterfall here is a close-up view (24 FPS) heavier than ER-354's
+waterfall view (40-46 FPS); "the pool" is the cave beside the waterfall, most likely ER-354's "cave by the waterfall".
+
+### 50.2 The split per frame (ms per game frame; Hardware HF; medians)
+
+Game thread (busy = its own work + the waits; idle = waiting for the next VBlank):
+
+| Spot | FPS | Game busy | VU1 generated code | VU1 pipeline flush | XGKICK / GIF / ring write | VIF1 / DMA | EE code | EE memory | IOP | scheduler, HLE, heap, other | Wait: StoreImage drain | Wait: StoreImage GPU | Wait: ring | Idle |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| save room | 59.9 | **8.0** | 2.1 | 0.1 | 0.8 | 0.6 | 0.8 | 0.3 | 0.7 | 0.5 | 0.10 | 2.05 | 0 | 8.7 |
+| stone corridor | 59.9 | **13.0** | 5.4 | 0.4 | 2.3 | 1.3 | 0.9 | 0.9 | 0.7 | 0.8 | 0.06 | 0.55 | 0 | 3.8 |
+| Waterfall Cavern, dark first tunnels | 30.0 | **17.7** | 7.1 | 0.5 | 2.8 | 1.8 | 1.5 | 1.4 | 1.1 | 1.0 | 0.04 | 0.78 | 0 | 15.6 |
+| Waterfall Cavern, tunnels | 30.0 | **20.8** | 8.4 | 0.7 | 3.2 | 2.3 | 1.9 | 1.6 | 1.6 | 1.2 | 0.05 | 0.29 | 0 | 12.6 |
+| Waterfall Cavern, the pool | 33.0 | **17.4** | 6.8 | 0.6 | 3.2 | 1.8 | 1.2 | 1.0 | 1.2 | 0.9 | 0.08 | 1.01 | 0 | 12.9 |
+| the waterfall, close up | 24.0 | **26.3** | 10.4 | 0.8 | 4.6 | 2.6 | 1.8 | 1.7 | 1.2 | 1.6 | 0.12 | 2.20 | 0 | 15.4 |
+| Waterfall Cavern, tunnels on the way back | 31.0 | **17.2** | 7.4 | 0.6 | 2.9 | 1.8 | 1.2 | 1.0 | 1.1 | 1.0 | 0.07 | 0.54 | 0 | 14.5 |
+| the beach, sea view | 27.1 | **24.3** | 11.5 | 0.8 | 5.7 | 2.9 | 0.4 | 1.1 | 0.3 | 1.2 | 0.38 | 0.40 | 0 | 14.0 |
+| the beach, cliffs and sand | 58.9 | **14.2** | 6.7 | 0.4 | 2.6 | 1.8 | 0.3 | 0.7 | 0.2 | 0.8 | 0.05 | 0.84 | 0 | 2.9 |
+
+GS thread (CPU ms per frame, split by its non-sleep samples; GPU waits on this thread are under 1% of its samples):
+
+| Spot | GS thread CPU | Tile binning (`submitTile`) | Triangle set-up (soft float) | Pass close / staging (`flushPass`, `stage`) | Record / page tracker | Vulkan submit / driver | Presenter snapshot | Other |
+|---|---|---|---|---|---|---|---|---|
+| save room | 2.3 | 0.5 | 0.4 | 0.6 | 0.3 | 0.4 | 0.2 | 0.1 |
+| stone corridor | 10.5 | 4.1 | 2.0 | 2.0 | 0.6 | 1.3 | 0.2 | 0.3 |
+| dark first tunnels | 12.5 | 6.0 | 2.9 | 1.4 | 0.6 | 0.8 | 0.2 | 0.5 |
+| tunnels | **16.1** | 7.6 | 3.5 | 2.0 | 0.9 | 1.3 | 0.3 | 0.5 |
+| the pool | 9.9 | 5.0 | 1.7 | 1.8 | 0.4 | 0.6 | 0.1 | 0.4 |
+| the waterfall, close up | 11.7 | 2.0 | 0.9 | 3.1 | 0.7 | 4.0 | 0.5 | 0.4 |
+| tunnels on the way back | 9.6 | 3.8 | 1.9 | 1.4 | 0.5 | 1.5 | 0.2 | 0.4 |
+| the beach, sea view | **25.1** | 13.1 | 5.6 | 2.5 | 1.4 | 1.5 | 0.3 | 0.8 |
+| the beach, cliffs and sand | 3.5 | 0.5 | 0.1 | 0.5 | 0.4 | 1.5 | 0.2 | 0.3 |
+
+Reading it:
+
+- **Waits on the GS thread are not the cause.** The drain half of the readback is 0.04-0.4 ms, ring waits are 0. The
+  GPU half (the game thread waits on `VkHost::wait` for the GPU's copy of the 128 read-back bytes, after the frame's
+  raster up to that point) is 0.3-2.2 ms; it is largest at the waterfall (2.2) and in the save room (2.0, where the
+  frame fits anyway). It is a real, exact sync point; a lever only if the GPU's raster before it can finish sooner.
+- **VU1 generated code** (`vu1gen_1000::runT<1>` itself, with the fast-path helpers inlined) is the single largest
+  block: 7-11.5 ms at the dips, 40-47% of busy.
+- **The XGKICK path is larger than ER-272 measured** (2.8-5.7 ms, 16-23% of busy; ER-272 had 1.9-3.4, before ER-260
+  made the VU1 code around it 2-3x faster). Within it: `VU1Interpreter::progressXgkick` 51%, `GifArbiter::submit` 11%,
+  the ring `Worker::commit` 9%, the GS frontend (`writeRegisterPacked`, `vertexKick`, `buildDrawBatch`,
+  `processGIFPacket`) 14%, `GifArbiter::drain` 4%, `noteMxcsrAndTick` 3%.
+  - `progressXgkick` (called once per VU cycle by the generated code) copies each 16-byte qword **byte by byte with a
+    `%` per byte** (16 integer divisions per qword) into the packet buffer. The same bytes in the same order with one
+    wrap test per qword (or a 16-byte copy when the qword does not wrap) is an exact change.
+  - **`VU1Interpreter::resetScheduler` clears the 64 KiB packet buffer at every MSCAL** (`m_xgkick = {}`: a temporary
+    with `packet{}` zeroed, then copied; the samples show `memset` / `memmove` under it): about 0.3 ms per frame at the
+    dips. ER-104 removed the same clear from `startXgkick` with proof (no XGKICK submits bytes it did not write); the
+    same reasoning covers this one.
+- **VIF1** is 1.8-2.9 ms, 94% of it in `PS2Memory::processVIF1Data` itself (unpack and data writes).
+- **The EE side and the IOP** are 4.0-5.7 ms in the cave (recompiled code 1.2-1.9, EE memory access 1.0-1.7, IOP
+  1.1-1.6, scheduler / HLE 0.3-0.6), much less at the beach (1.0-2.2). The top EE functions are each under 0.3 ms
+  (`func_00109FD8` 10% of the EE code, `func_00104D48`, `func_001D7658`, `func_001D76D0`, `func_00122FD8` about 5%
+  each; address names, roles not read). IOP: `IopKernel::beginNextReady` / `nextWakeCycle` lead.
+- **The GS thread** is under the line at every cave spot (9.6-16.1 ms; the tunnels at 16.1 are next in line once the
+  game thread is cut) and over it at the beach sea view (25.1 ms, 27 FPS: both threads bind there). Half of it is
+  host binning into 32 x 32 tiles; the triangle set-up runs the shared kernel's soft float on the host (`gsk_triSetup`
+  with `sf32_*`, 0.9-5.6 ms). That is ER-316's area.
+- Counter cost: the temporary counters read the clock three times per VU1 run (about 2,000 runs per frame in the cave);
+  the samples put that at about 0.2 ms per frame of R1's busy time (not subtracted above).
+
+### 50.3 What 60 FPS needs per spot, and the levers re-estimated (estimates Unconfirmed)
+
+A spot holds 60 when its busy time stays under about 14 ms (the corridor at 13.0 holds 59.9; the beach cliffs at 14.2
+hold 58.9). Game-thread cut needed: dark first tunnels -3.7 ms, tunnels -6.8, the pool -3.4, tunnels on the way back
+-3.2, the waterfall close up -12.3, the beach sea view -10.3 (and the GS thread -11 there).
+
+| Rank | Lever | Attacks (ms per frame at the dips) | Estimate (Unconfirmed) | Effect |
+|---|---|---|---|---|
+| 1 | **ER-273, re-scoped: the XGKICK path, same bytes**: `progressXgkick` copying a qword at a time (one wrap test, no `%` per byte), no 64 KiB clear per MSCAL in `resetScheduler`, then fewer `GifArbiter::submit` allocations and ring copies | XGKICK path 2.8-5.7 + the clear about 0.3 | -1.5 to -3.0 ms (`progressXgkick` 3-5x faster, the clear gone, the arbiter / ring part -30%) | about half of what the first tunnels, the pool and the way back need; small and exact (replays + check mode) |
+| 2 | **ER-254: LTCG for the runtime** | cross-file calls on the hot paths: the generated VU1 code calls `progressXgkick` / `flushPipelines` in another file every cycle, the recompiled EE code calls `PS2Memory` for every load and store, `processVIF1Data` | 5-10% of busy less the waits: -0.8 to -2.5 ms (ER-145 measured 6-7% on the VU1-bound game thread before the VU1 recompiler; the generated VU1 code is its own object library and already inlines its helpers) | with rank 1, the first tunnels, the pool and the way back reach about 13-14 ms (60, marginal) |
+| 3 | **VIF1 unpack loops specialised per format** (new; the ER-253 pattern for `processVIF1Data`): the same writes in the same order | VIF1 1.8-2.9 | -0.7 to -1.5 ms | margin for ranks 1-2; part of the tunnels' gap |
+| 4 | **VU1 generated code, the next step** (new, design first): the per-cycle calls the generated code still makes (XGKICK progress, pipeline flush, scheduler bookkeeping) moved out of the per-cycle path where the timing is known at translation time, exact | VU1 generated code 7-11.5 + flush 0.4-0.8 | 1.2-1.5x on that block: -1.5 to -4 ms | needed for the tunnels (-6.8) and, with ER-316, for the waterfall close up and the beach |
+| 5 | **ER-316: the GS-thread host** (binning, the triangle set-up's soft float on the host, `flushPass`) | GS thread 16.1 (tunnels), 25.1 (beach) | binning and set-up 2x: -5 to -9 ms at the beach | the beach's GS side (-11 needed); keeps the tunnels' GS thread under the line once the game thread is cut |
+| 6 | EE side / IOP hot spots | 4.0-5.7 in the cave | under 0.3 ms per function; IOP scheduling 1.1-1.6 | no card now (as ER-272) |
+| - | The StoreImage GPU wait | 0.3-2.2 | an exact sync point; shrinks only if the GPU finishes the frame's earlier raster sooner | no card |
+
+Order: rank 1 first (small, exact, every dip spot); rank 2 is a ruling plus the replays (ER-254 as written); then
+rank 3. Together (sum of the low ends -3.0, high ends -7.0 ms) they bring the dark first tunnels (17.7), the pool
+(17.4) and the tunnels on the way back (17.2) to about 10-15 ms (60 if the estimates hold at their middle or better),
+the tunnels (20.8) to about 14-18 (30 or 60);
+the waterfall close up (26.3) and the beach sea view (24.3 + GS 25.1) stay at 30 without ranks 4 and 5.
+
+### 50.4 Files
+
+- Recomp: this section.
+- Outside git, `C:\rs\recomp\work_er357`: `scripts\` (`er357_stats.h`, `er357_diag.py` and its maker
+  `make_er357_diag.py`, `run_er357.ps1` and `make_run.py`, `watchdog.ps1`, `r_table.py`, `er357_table.py`,
+  `er357_split.py`, `topfn.py`, `sub.py`, `sheet.py`, `build_game.bat`, the docs scripts), `logs\live\` (R1, R2:
+  stderr, stdout, `_fps.txt`, R2's samples), `shots\`, `R1_sheet_*.png`, `R2_sheet_*.png`, `split_table.md`,
+  `pre_diag\`, `pre_md5.txt`, `shipped_ps2EntryRunner.exe` / `.pdb` (the exe before the counters), `build1_counters.txt`,
+  `build2_final.txt`, `watchdog.txt`.
+- `game_build`: as shipped (counters removed, sources at their earlier MD5s, rebuilt at about 15:32; patch 38, Software
+  default, title on, log off).
+
+### 50.5 Not verified / Unconfirmed / Unofficial
+
+- **Unconfirmed**: every lever estimate in 50.3 (no lever was tried); the 14 ms threshold for a steady 60 (from two
+  spots); the reason LTCG would help the generated code's calls.
+- **Not verified**: the open stretch and the beach shore of ER-354 have no sampled window here (R1: open stretch 60 FPS,
+  9 ms busy); the GS thread's share of GPU waits was read from the samples only; Software was not profiled (the card
+  is Hardware's); the rebuilt as-shipped exe was not run live (its sources match the earlier checksums); spot
+  boundaries were read from 5 s screenshots, not marked live.
+- **Unofficial**: the spot labels other than "Waterfall Cavern"; `si_be_ms`; the category names of the split.
