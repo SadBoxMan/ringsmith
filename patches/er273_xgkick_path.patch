@@ -1,0 +1,242 @@
+diff -ruN --binary a/ps2xRuntime/include/runtime/er273_xgkick.h b/ps2xRuntime/include/runtime/er273_xgkick.h
+--- a/ps2xRuntime/include/runtime/er273_xgkick.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/er273_xgkick.h	2026-12-05 15:52:28.101457200 -0500
+@@ -0,0 +1,45 @@
++#pragma once
++// ER-273 local (Ringsmith): the XGKICK / GIF write path with the same bytes in the same order.
++// PS2X_XGKICK_PATH unset or 1 = on (the new path), 0 = the original code, check = on with proof checks
++// (each copied qword compared with the original byte-by-byte copy, every submitted byte written by this kick,
++// the GIF arbiter's direct path only with an empty queue and never re-entered). Read once at start.
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace er273
++{
++inline uint64_t g_checks = 0;
++inline uint64_t g_violations = 0;
++
++inline void report()
++{
++    std::fprintf(stderr, "[er273] check: %llu checks, %llu violations\n", static_cast<unsigned long long>(g_checks),
++                 static_cast<unsigned long long>(g_violations));
++}
++
++inline int g_mode = []
++{
++    const char *v = std::getenv("PS2X_XGKICK_PATH");
++    int mode = 1;
++    if (v != nullptr && v[0] != '\0')
++        mode = std::strcmp(v, "check") == 0 ? 2 : (v[0] == '0' ? 0 : 1);
++    std::fprintf(stderr, "[er273] XGKICK path: %s\n",
++                 mode == 0 ? "original (PS2X_XGKICK_PATH=0)" : (mode == 2 ? "new, check mode" : "new"));
++    if (mode == 2)
++        std::atexit(report);
++    return mode;
++}();
++
++inline bool on() { return g_mode != 0; }
++inline bool checking() { return g_mode == 2; }
++inline void violation(const char *what)
++{
++    ++g_violations;
++    if (g_violations <= 10u || (g_violations & (g_violations - 1u)) == 0u)
++        std::fprintf(stderr, "[er273] check violation: %s (violation %llu)\n", what,
++                     static_cast<unsigned long long>(g_violations));
++}
++} // namespace er273
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+--- a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp	2026-11-17 16:07:15.031384200 -0500
++++ b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp	2026-12-05 15:55:12.544809400 -0500
+@@ -1,7 +1,25 @@
+ #include "runtime/gs/ps2_gif_arbiter.h"
++#include "runtime/er273_xgkick.h" // ER-273 local (Ringsmith): PS2X_XGKICK_PATH
+ #include <algorithm>
+ #include <cstring>
+ 
++namespace
++{
++// ER-273 local: packet buffers kept after drain and reused by the next submit on this thread, so a packet costs no
++// heap allocation and no zero fill (resize did both before the copy). Only where the bytes live changes: every
++// packet holds exactly the submitted bytes, and the queue, its order and the calls to the process function are the
++// same. At most kPoolMax buffers of at most kPoolMaxBytes each are kept.
++constexpr size_t kPoolMax = 64u;
++constexpr size_t kPoolMaxBytes = 256u * 1024u;
++thread_local std::vector<std::vector<uint8_t>> t_er273Pool;
++
++void er273Recycle(std::vector<uint8_t> &buffer)
++{
++    if (t_er273Pool.size() < kPoolMax && buffer.capacity() != 0u && buffer.capacity() <= kPoolMaxBytes)
++        t_er273Pool.push_back(std::move(buffer));
++}
++} // namespace
++
+ GifArbiter::GifArbiter(ProcessPacketFn processFn)
+     : m_processFn(std::move(processFn))
+ {
+@@ -28,8 +46,26 @@
+     pkt.pathId = pathId;
+     pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
+     pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(data, sizeBytes);
+-    pkt.data.resize(sizeBytes);
+-    std::memcpy(pkt.data.data(), data, sizeBytes);
++    if (er273::on())
++    {
++        if (!t_er273Pool.empty())
++        {
++            pkt.data = std::move(t_er273Pool.back());
++            t_er273Pool.pop_back();
++        }
++        pkt.data.assign(data, data + sizeBytes);
++        if (er273::checking())
++        {
++            ++er273::g_checks;
++            if (pkt.data.size() != sizeBytes || std::memcmp(pkt.data.data(), data, sizeBytes) != 0)
++                er273::violation("GIF arbiter packet differs from the submitted bytes");
++        }
++    }
++    else
++    {
++        pkt.data.resize(sizeBytes);
++        std::memcpy(pkt.data.data(), data, sizeBytes);
++    }
+     m_queue.push_back(std::move(pkt));
+ }
+ 
+@@ -60,6 +96,9 @@
+             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
+         }
+     }
++    if (er273::on())
++        for (auto &pkt : m_queue)
++            er273Recycle(pkt.data);
+     m_queue.clear();
+ }
+ 
+diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-12-05 15:33:07.436157700 -0500
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-12-05 20:14:16.816247800 -0500
+@@ -4,6 +4,7 @@
+ #include "runtime/ps2_memory.h"
+ #include "ps2_vu1_detail.h"
+ #include "runtime/er104_speed.h"
++#include "runtime/er273_xgkick.h" // ER-273 local (Ringsmith): XGKICK path switch (PS2X_XGKICK_PATH)
+ #include "er139_vu1_capture.h" // ER-257 local (Ringsmith): VU1 run capture (off unless PS2X_VU1_CAPTURE is set)
+ #include "ps2_vu1_exact.h"     // ER-258 local (Ringsmith): the shared exact arithmetic (design Q6: one implementation)
+ #include "ps2_vu1_recomp_detail.h" // ER-258 local (Ringsmith): VU1 recompiler dispatch (off unless PS2X_VU1_RECOMP is 1 / check)
+@@ -74,7 +75,24 @@
+     m_vfWritePipeline = {};
+     m_viWritePipeline = {};
+     m_accWritePipeline = {};
+-    m_xgkick = {};
++    if (er273::on())
++    {
++        // ER-273 local: reset every field but keep the 64 KiB packet buffer (as ER-104 did in startXgkick);
++        // progressXgkick writes each byte of a kick's packet before it reads or submits it, so the old contents
++        // are never seen (check mode: finishXgkick proves it).
++        m_xgkick.sourceAddress = 0;
++        m_xgkick.totalBytes = 0;
++        m_xgkick.copiedBytes = 0;
++        m_xgkick.currentTagEnd = 0;
++        m_xgkick.cycleCredit = 0;
++        m_xgkick.issueCycle = 0;
++        m_xgkick.active = false;
++        m_xgkick.currentTagEop = false;
++    }
++    else
++    {
++        m_xgkick = {};
++    }
+     m_nextCommitCycle = 0;
+     m_vfReady = {};
+     m_viReady = {};
+@@ -555,10 +573,42 @@
+         }
+ 
+         const uint32_t qwordOffset = m_xgkick.copiedBytes;
+-        for (uint32_t i = 0; i < 16u; ++i)
++        if (er273::on())
+         {
+-            const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
+-            m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
++            // ER-273 local: the same 16 bytes in the same order, one wrap test per qword. Byte i comes from
++            // (sourceAddress + copiedBytes + i) % size == (start + i) % size with start = (sourceAddress +
++            // copiedBytes) % size; when start + 16 <= size no byte wraps, so the qword is one 16-byte copy.
++            const uint32_t size = m_activeVuDataSize;
++            uint32_t start = m_xgkick.sourceAddress + qwordOffset;
++            if (start >= size)
++                start %= size;
++            uint8_t *const dst = m_xgkick.packet.data() + qwordOffset;
++            if (size >= 16u && start <= size - 16u)
++                std::memcpy(dst, m_activeVuData + start, 16u);
++            else
++                for (uint32_t i = 0; i < 16u; ++i)
++                    dst[i] = m_activeVuData[(start + i) % size];
++            if (er273::checking())
++            {
++                ++er273::g_checks;
++                for (uint32_t i = 0; i < 16u; ++i)
++                {
++                    const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
++                    if (dst[i] != m_activeVuData[source])
++                    {
++                        er273::violation("progressXgkick qword differs from the byte-by-byte copy");
++                        break;
++                    }
++                }
++            }
++        }
++        else
++        {
++            for (uint32_t i = 0; i < 16u; ++i)
++            {
++                const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
++                m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
++            }
+         }
+         m_xgkick.copiedBytes += 16u;
+ 
+@@ -607,6 +657,12 @@
+         return;
+     if (er104speed::checking() && m_xgkick.totalBytes > m_xgkick.copiedBytes)
+         er104speed::violation("XGKICK submits bytes this kick did not write");
++    if (er273::checking())
++    {
++        ++er273::g_checks;
++        if (m_xgkick.totalBytes > m_xgkick.copiedBytes)
++            er273::violation("XGKICK submits bytes this kick did not write");
++    }
+ 
+     // ER-258 local: check mode copies the driver's packets for the compare (tap); the shadow (and the tests) keep
+     // theirs instead of submitting them (sink).
+diff -ruN --binary a/ps2xRuntime/tools/er139_vu1_replay.cpp b/ps2xRuntime/tools/er139_vu1_replay.cpp
+--- a/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-12-05 20:15:17.943783700 -0500
++++ b/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-12-05 20:15:17.943783700 -0500
+@@ -15,6 +15,7 @@
+ #include "runtime/ps2_vu1_recomp.h" // ER-258 local
+ 
+ #include "runtime/er104_speed.h"
++#include "runtime/er273_xgkick.h" // ER-273 local
+ #include "runtime/gs/er142_gs_capture.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ps2_memory.h"
+@@ -365,6 +366,7 @@
+     std::map<uint32_t, uint64_t> entryPcs;                    // (window << 16 | pc) -> runs
+     std::vector<double> passMs;
+     const uint64_t violationsBefore = er104speed::g_violations;
++    const uint64_t er273Before = er273::g_violations; // ER-273 local
+ 
+     for (int pass = 0; pass < repeat; ++pass)
+     {
+@@ -533,5 +535,8 @@
+     std::cout << "result: " << repeat << " pass(es) x " << runs.size() << " runs, " << diffRuns
+               << " runs with differences (state " << diffState << ", data " << diffData << ", packets " << diffPackets
+               << ")\n";
+-    return (diffRuns == 0 && violations == 0 && rc.checkMismatches == 0 && rc.checkBookkeepingOnly == 0) ? 0 : 1;
++    const uint64_t er273Violations = er273::g_violations - er273Before; // ER-273 local
++    std::cout << "PS2X_XGKICK_PATH " << (er273::checking() ? "check" : (er273::on() ? "1" : "0")) << ", checks "
++              << er273::g_checks << ", violations " << er273Violations << "\n";
++    return (diffRuns == 0 && violations == 0 && er273Violations == 0 && rc.checkMismatches == 0 && rc.checkBookkeepingOnly == 0) ? 0 : 1;
+ }

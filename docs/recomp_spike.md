@@ -6083,3 +6083,113 @@ the waterfall close up (26.3) and the beach sea view (24.3 + GS 25.1) stay at 30
   is Hardware's); the rebuilt as-shipped exe was not run live (its sources match the earlier checksums); spot
   boundaries were read from 5 s screenshots, not marked live.
 - **Unofficial**: the spot labels other than "Waterfall Cavern"; `si_be_ms`; the category names of the split.
+
+## 51. ER-273: the XGKICK / GIF write path, same bytes (ER-272 follow-up a, re-scoped by ER-357) (Sat 5 Dec 2026)
+
+Written by ER-273 (Opus 5.5, medium, Ultracode off), Sat 5 Dec 2026, 15:40 to about 20:30 Eastern (LuciDin away about
+16:25-20:10); LuciDin drove the live runs (A 15:58, B 16:12, C 16:22). Question (handoff ER-273): make the XGKICK /
+ring write path cheaper with the same bytes in the same order, as-shipped path kept behind a switch; measure the
+game thread at ER-357's dip spots against ER-357's estimate of -1.5 to -3.0 ms per frame.
+
+**Short answer: the game thread's own work drops 1.0-1.8 ms per frame at the dip spots** (live A / B in one build, the
+same route, Hardware HF), every replay identical, every check 0 violations. That is the low half of the estimate:
+corrected to **-1.0 to -1.8 ms** (the tunnels -1.0, the waterfall view -1.0, the beach -1.5 / -1.8). FPS moves where a
+spot sat near a VBlank boundary (the beach sea view 36 -> 40); the tunnels stay at 30 (16.2 ms own work, still over
+the about 14 ms a steady 60 needs, spike 50.3). Patch 39 (`er273_xgkick_path.patch`), switch `PS2X_XGKICK_PATH`
+(unset or `1` = new, default; `0` = the original code; `check` = proof mode).
+
+### 51.1 The changes (patch 39)
+
+1. **`VU1Interpreter::progressXgkick`** (`vu/ps2_vu1_core.cpp`; ER-357: 51% of the path): each qword was 16 byte
+   copies with a `%` per byte. Now one wrap test per qword: `start = (sourceAddress + copiedBytes) % size` (taken only
+   when the sum reaches the size), then one 16-byte copy when `start + 16 <= size`, else the 16 bytes one by one from
+   `(start + i) % size`. Byte i is `(sourceAddress + copiedBytes + i) % size` either way (same value, same order).
+2. **`VU1Interpreter::resetScheduler`** (every MSCAL, `execute`): `m_xgkick = {}` built a zeroed 64 KiB temporary and
+   copied it. Now the eight fields are reset and the packet buffer kept, as ER-104 did in `startXgkick`: a kick writes
+   each byte before it reads (the GIF tag) or submits it (`totalBytes <= copiedBytes`). The capture / replay state and
+   the recompiler's check compare the buffer only up to `copiedBytes` (`er139_vu1_capture.h`), so the kept bytes are
+   never seen.
+3. **`GifArbiter::submit`** (`gs/ps2_gif_arbiter.cpp`; 11%): `pkt.data.resize(n)` (a heap allocation and a zero fill)
+   then `memcpy`, freed again at `drain`. Now `submit` takes a buffer from a per-thread pool and `assign`s the bytes;
+   `drain` returns the buffers after the process calls, as before then `clear`. The queue, its sort, the order of the
+   process calls and the bytes are unchanged; at most 64 buffers of at most 256 KiB are kept.
+4. Not changed, measured: **the ring commit** (`gs/er141_gs_thread.cpp`; 9%). The live counters give about 17,700 ring
+   records per game frame in the cave (530,000 a second), one per draw batch; each `commit` is one seq_cst store of the
+   publish position plus a load of the worker's sleep flag (ER-231's wake handshake), about 0.2 ms per frame. There is
+   no heap allocation and no copy beyond writing the record itself, so the only lever left is publishing fewer times
+   (batching records), which changes ER-141 / ER-231's publish-and-wake protocol: a proof job of its own (follow-up).
+   Also left: a bulk "n XGKICK cycles" member (the generated code's `xgkickCycles(n)` still calls `progressXgkick` n
+   times across files); it needs a new member in `ps2_vu1.h`, which `ps2_runtime.h` includes, so all 3,610 generated
+   EE files would rebuild: ER-365's design step is its place.
+
+The switch header `runtime/er273_xgkick.h` (read once at start, prints `[er273] XGKICK path: new / new, check mode /
+original`; in check mode the totals at exit) is included by `ps2_vu1_core.cpp`, `ps2_gif_arbiter.cpp` and
+`er139_vu1_replay.cpp` only, so no public header changes.
+
+### 51.2 Proofs
+
+| Proof | Result |
+|---|---|
+| VU1 replays (`er139_vu1_replay`, 13 captures: ER-257's 4, ER-259's 6, ER-270's 3) with `PS2X_VU1_RECOMP=1`: new path x5, original x5 | **0 differences** in every run (state, data, packets), 13 / 13 both ways |
+| The same with `PS2X_XGKICK_PATH=check` + `PS2X_SPEEDUPS=check`, generated code and interpreter (`PS2X_VU1_RECOMP` 1 and 0) | 0 differences; **0 violations** over 90,533 to 2,036,160 checks per capture (er273) and 0 (ER-104's) |
+| `PS2X_VU1_RECOMP=check` (the interpreter against the generated code at every run) with the XGKICK check | 129,559 runs compared (13 captures): **0 mismatches**, 0 bookkeeping-only |
+| Final build (counters removed), new path x3 | 13 / 13, 0 differences |
+| GS replay matrix, the Software rows (CPU only, no Vulkan device): 43 captures x `PS2X_GS_THREAD` 0 / 1 / check, defaults | 129 replays: **111 of 111 with an ER-324 reference identical** (end-VRAM SHA-256 and presented-frames digest), the 6 newer ER-354 captures equal across thread modes, check mode 0 mismatches |
+| Live check run C (`PS2X_XGKICK_PATH=check`, Hardware HF, about 300 s: save room, corridor, Waterfall Cavern) | **no violation line** (each prints when it happens); the exit total did not print because the run script's timer killed the game |
+
+The GS replay does not run any changed code (it feeds GS packets to the frontend directly; no VU1, no arbiter), so
+the Hardware half of the matrix was not run: it could not differ (the GPU stayed idle for the proofs). One GPU job
+ran at a time (the three live runs, one by one); the watchdog (`work_er273\scripts\watchdog.ps1`, ER-357's with
+`er142_gs_replay` added to its kill list) was proven first on a planted `VK_ERROR_DEVICE_LOST` line (caught in 3.4 s)
+and ran for all three: no driver event, no `DEVICE_LOST`.
+
+### 51.3 Live A / B (ms per game frame; Hardware HF; ER-357's temporary counters, removed after)
+
+Runs A (`PS2X_XGKICK_PATH=1`) and B (`=0`) in one counters build, card 2 = `p.ps2`, save 2, LuciDin walking ER-357's
+route (window on the secondary monitor, muted, console hidden). Spots matched by screenshot and by VU1 runs per frame
+(the same view gives the same count); own work = busy less the StoreImage drain and GPU wait; VU1 host = time inside
+the VU1 runs, which includes the XGKICK, arbiter, GS frontend and ring calls a run makes. Medians of the one-second
+lines (n = seconds in the spot, A / B).
+
+| Spot | VU1 runs / frame A / B | FPS A / B | Game busy A / B | Own work A / B | Own work A - B | VU1 host A / B | VU1 host A - B | n |
+|---|---|---|---|---|---|---|---|---|
+| save room | 640 / 640 | 60 / 60 | 9.0 / 6.3 | 5.6 / 5.8 | -0.3 | 2.7 / 3.0 | -0.3 | 5 / 13 |
+| Waterfall Cavern, dark first tunnels | 2043 / 2043 | 31 / 30 | 16.9 / 17.6 | 16.2 / 17.3 | **-1.0** | 9.2 / 10.0 | -0.8 | 14 / 8 |
+| Waterfall Cavern, waterfall view | 1853 / 1744 | 40 / 41 | 15.6 / 15.9 | 13.6 / 14.6 | **-1.0** | 8.1 / 9.1 | -1.0 | 14 / 13 |
+| the beach, sea view | 1902 / 1902 | 40 / 36 | 16.4 / 17.4 | 14.2 / 15.7 | **-1.5** | 9.9 / 11.3 | -1.4 | 18 / 13 |
+| the beach, cliffs and sand | 1445 / 1445 | 60 / 59 | 12.9 / 14.0 | 11.4 / 13.2 | **-1.8** | 7.9 / 9.3 | -1.4 | 40 / 13 |
+
+VU1 host time per run: 4.4-5.5 us (A) against 4.9-6.5 us (B), 8-17% less. Offline the VU1 replays (which leave out
+the arbiter and the GS) ran 8-10% faster per pass (e.g. 99.2 -> 90.4 ms for 10 frames of 1,902 runs).
+
+Also seen in run B (not part of the A / B): **a heavy spot by the brick doorway on the tunnels' way back** (B
+168-182 s): busy 32-34 ms, 20-27 FPS, VU1 host 22 ms per frame at about 2,800 runs, so each run did about twice the
+tunnels' work. LuciDin's reading (20:15): enemies sit in a cave nearby in that direction; many complex models in view
+(or in range) would explain it, and the water views are heavy for the same kind of reason (ER-354: 22,000-28,000
+primitives per frame, not texture animation). Unconfirmed; a follow-up survey. The green lines at the beach in run A
+(145 s) are the Wind Cutter spell (LuciDin).
+
+### 51.4 Files
+
+- Recomp: `patches/er273_xgkick_path.patch` (patch 39, after 38, SHA-1 f27e486c; a plain `diff -ruN` with CRLF lines;
+  applied with `patch -p1 --binary` to the before tree it reproduces the after tree byte for byte), its row in
+  `patches/README.md`, this section.
+- `game_build`: the four files of patch 39 (`include/runtime/er273_xgkick.h` new, `src/lib/vu/ps2_vu1_core.cpp`,
+  `src/lib/gs/ps2_gif_arbiter.cpp`, `tools/er139_vu1_replay.cpp`); exe rebuilt as shipped plus patch 39 (counters
+  removed: the four counter files match their pre-counter MD5s, no `ER272D` / `si_be_ms` string in the exe).
+- Outside git, `C:\rs\recomp\work_er273`: `scripts\` (`edit_vu1.py`, `edit_arbiter.py`, `fix_replay.py`,
+  `make_patch.py`, `replay_vu1.sh`, `matrix_sw.sh`, `cmp_matrix.py`, `er273_diag.py`, `run_er273.ps1`, `watchdog.ps1`,
+  `r_table.py`, `ab_table.py`, `sheet.ps1`, `build_replay.bat`, `inspect.py`, the docs scripts), `pre\` (sources
+  before), `pre_diag\`, `a\` / `b\` / `applytest1\`, `bin\` (replay exes before / after / final, the shipped exe before),
+  `logs\` (builds, replays, matrix, live A / B / C), `shots\`, `A_sheet.png`, `B_sheet.png`, `ab_table.md`,
+  `matrix_sw.txt`, `watchdog.txt`.
+
+### 51.5 Not verified / Unconfirmed / Unofficial
+
+- **Unconfirmed**: the per-spot A - B figures rest on one run each with LuciDin's camera (views matched by screenshot
+  and VU1 run counts, not exactly); the ring batching estimate (about 0.2 ms); the enemy / model reading of the
+  doorway spot.
+- **Not verified**: the arbiter check's live total (run C was killed by the timer; no violation line printed);
+  the Hardware half of the GS replay matrix (no changed code on that path); Software live; the waterfall close up of
+  ER-357 (not on this route); the final exe was not run live (its sources are the A / B build's minus the counters).
+- **Unofficial**: the spot labels other than "Waterfall Cavern"; "own work".
