@@ -6196,7 +6196,7 @@ primitives per frame, not texture animation). Unconfirmed; a follow-up survey. T
 
 ## 52. ER-358: Hardware becomes the default renderer, with HF as its default arithmetic (ER-354 follow-up b, widened by DISP-10) (Sun 6 Dec 2026)
 
-Written by ER-358 (Opus 5.5, medium, Ultracode off), Sun 6 Dec 2026, 00:12 to 01:40 and 06:37 to about 07:10 Eastern
+Written by ER-358 (Opus 5.5, medium, Ultracode off), Sun 6 Dec 2026, 00:12 to 01:40 and 06:37 to 07:02 Eastern
 (paused 01:40-06:37 on LuciDin's word); LuciDin drove the live run (L1, 06:57:51). Question (handoff ER-358; LuciDin's
 decisions "Hardware is the default renderer", Sat 5 Dec 2026, and "Rendering mode and internal resolution are
 settings, not EX", Fri 4 Dec 2026): with no `PS2X_GS_RENDERER` the port runs Hardware with `hf`; Software and `sf` stay
