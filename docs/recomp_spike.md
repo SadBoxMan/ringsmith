@@ -6193,3 +6193,79 @@ primitives per frame, not texture animation). Unconfirmed; a follow-up survey. T
   the Hardware half of the GS replay matrix (no changed code on that path); Software live; the waterfall close up of
   ER-357 (not on this route); the final exe was not run live (its sources are the A / B build's minus the counters).
 - **Unofficial**: the spot labels other than "Waterfall Cavern"; "own work".
+
+## 52. ER-358: Hardware becomes the default renderer, with HF as its default arithmetic (ER-354 follow-up b, widened by DISP-10) (Sun 6 Dec 2026)
+
+Written by ER-358 (Opus 5.5, medium, Ultracode off), Sun 6 Dec 2026, 00:12 to 01:40 and 06:37 to about 07:10 Eastern
+(paused 01:40-06:37 on LuciDin's word); LuciDin drove the live run (L1, 06:57:51). Question (handoff ER-358; LuciDin's
+decisions "Hardware is the default renderer", Sat 5 Dec 2026, and "Rendering mode and internal resolution are
+settings, not EX", Fri 4 Dec 2026): with no `PS2X_GS_RENDERER` the port runs Hardware with `hf`; Software and `sf` stay
+selectable; ER-280's fallback stays and is logged; the title bar and the start-up log name renderer and arithmetic.
+
+**Short answer: done.** With nothing set the game logs `[er277] renderer: hardware (default), tile raster arithmetic hf`
+and its title reads `Eternal Ring | Hardware (HF) | 60 FPS (VBlank 60)` (live L1, save room, median 59.9 FPS). Patch 40
+(`er358_hw_default.patch`). No change to what any renderer draws: matrix and fuzz 0 differences.
+
+### 52.1 The change (patch 40)
+
+| Where | What |
+|---|---|
+| `gs_gpu_backend.h` / `.cpp` | `er277::setDefaultRenderer` (a process default, Software until set); `rendererFromEnv(std::string *source)`: `hardware` / `Hardware` / `hw`, `software` / `Software` / `sw`, unset = the default, any other value = the default with " not known: the default" in the source text (before: every other value was Software). `PS2X_GS_HW_ARITH`: unset or `hf` = hf, `sf` = soft float, another value = hf with a note (before: only `hf` gave hf). The hf fallbacks (no float controls, hardware-float self-test difference) are unchanged and still log, now as `[er281] arithmetic hf (<source>): ...; soft float`. The `[er281] tile raster arithmetic:` line ends with its source (`default`, `PS2X_GS_HW_ARITH=sf`, ...). `createHardwareBackend(log, why, bool *arithHf)` reports the arithmetic chosen. ER-280's device-loss switch tells the title (`Software (fallback)`) |
+| `ps2_runtime.cpp` | `PS2Runtime::syncCoreSubsystems` sets Hardware as the default just before `GS::init` (only with `PS2X_GS_HARDWARE`). Only the game comes here: `er142_gs_replay` and `er276_gs_fuzz` keep Software as their default, so a tool run with nothing set starts no GPU work and Software stays the reference the proofs run against (a choice of this card, not asked: see 52.5) |
+| `gs_frontend.cpp` | the renderer is decided once per process in every case and always printed: `[er277] renderer: hardware (<source>), tile raster arithmetic hf|sf`, `[er277] renderer: software (<source>)`, or `[er277] renderer: software (<source>; the Hardware renderer did not start: <why>)` (title `Software (fallback)`). Every earlier grep for `renderer: hardware` / `renderer: software` still matches |
+| `er347_fps.h` / `.cpp` | the title's renderer is a `RendererNote`: `Software`, `Hardware (SF)`, `Hardware (HF)`, `Software (fallback)` |
+
+README (renderer settings table) and `tools/recomp/run_live.ps1` (header: no `-Renderer` = Hardware, no `-Arith` = hf;
+`-Renderer software`, `-Arith sf`) updated. No `.bat` file set or assumed a renderer.
+
+### 52.2 Proofs
+
+| Check | Result |
+|---|---|
+| CPU: `er142_gs_replay`, nothing set / `software` / `banana` | `software (default)`, `software (PS2X_GS_RENDERER=software)`, `software (PS2X_GS_RENDERER=banana not known: the default)`; all = live |
+| CPU: dry runs (`PS2X_GS_HW_DRYRUN`), Hardware with arith unset / `sf` / `hf` / `xx` | `hf (...; default)`, `sf (soft float; PS2X_GS_HW_ARITH=sf)`, `hf (...; PS2X_GS_HW_ARITH=hf)`, `hf (...; PS2X_GS_HW_ARITH=xx not known: the default)` |
+| CPU: game, `-Renderer software`, 30 s | `[er277] renderer: software (PS2X_GS_RENDERER=software)`, title `Software` |
+| CPU: game, nothing set, dry run, 20 s | `[er277] renderer: hardware (default), tile raster arithmetic hf`, title `Hardware (HF)` |
+| GPU: replay, Hardware, arith unset / `sf` | both = Software's end VRAM and presented frames |
+| GPU: forced self-test failure (`PS2X_GS_HW_FORCE_SELFTEST_FAIL=1`) | `renderer: software (PS2X_GS_RENDERER=hardware; the Hardware renderer did not start: the start-up self-test found a difference)` |
+| GPU: forced device loss in a replay (`PS2X_GS_HW_FORCE_LOST=3`) | ER-280's line `... falling back to Software from here (renderer: software) ...` (end VRAM not exact, as ER-280 documents) |
+| GPU: forced device loss in the game (`-ForceLost 600`, 40 s, nothing else set) | the loss within 5 s, ER-280's line, title `Software (fallback)` from then on |
+| GPU: capped replay matrix (`scripts/gpu_checks.sh matrix`, 06:38-06:41, `gpu_matrix.txt`): 43 captures x Software / Hardware nothing-set-arith / Hardware `sf`, GS thread 1, flip 1, exact 1 | **43 / 43 equal** to Software (end VRAM SHA-256 and presented frames) for both Hardware settings; 129 / 129 on the renderer asked; latch mismatches only ER-274's known capture (1, on every renderer) |
+| GPU: capped fuzz (`er276_gs_fuzz --hw --xfer`, 06:42-06:44, seeds 861-865: three with `PS2X_GS_HW_ARITH` unset, one `hf`, one `sf`; `--clut --runs 40 --mx game`, `--stack 40`, `--clut --big --spread`, `--clut --mx game`) | **12,000 steps**, 7,070 primitives, 3,627 CLUT loads, 190 TEXFLUSH, 1,539 transfers / clears / writes, 1,724,683 pixel-primitive pairs drawn in HF, **0 differences**; the three unset runs logged `hf (...; default)` |
+
+The matrix was first started at 01:38 and stopped at 01:40 on LuciDin's word (51 replays, 17 / 17 equal; it had been
+estimated at 13 min by mistake, 4 min is right); the full run is the one above.
+
+### 52.3 Live L1 (LuciDin drove, 06:57:51, window closed at 70 s)
+
+`tools/recomp/run_live.ps1 -Work C:\rs\recomp\work_er358 -Tag L1 -Pad -Mc1 C:\rs\captures\cards\p.ps2` (no `-Renderer`,
+no `-Arith`): `[er277] renderer: hardware (default), tile raster arithmetic hf`; the title read
+`Eternal Ring | Hardware (HF) | 60 FPS (VBlank 60)` in the save room (screenshot at 60 s); 63 `[fps]` lines, frames
+median 59.9 (the save room was 2.9 FPS under soft float in ER-354's H1); no `DEVICE_LOST`, no fallback.
+
+### 52.4 GPU safety
+
+Watchdog `C:\rs\recomp\work_er358\scripts\watchdog.ps1` (ER-324's, kill list: the replay, the fuzzer, the game,
+`gpu_checks` / `fuzz_campaign` / `run_one` bash scripts and the `run_check.ps1` / `run_live.ps1` PowerShell scripts),
+proven by a planted `VK_ERROR_DEVICE_LOST` line (01:37:29, and again 06:37:53, the armed instance itself) and re-armed;
+every GPU job checked it alive first; forced-loss logs kept outside its folders. One GPU job at a time; no value sizes
+a GPU dispatch in this card's scripts; no bash built-in names. 0 `nvlddmkm` events on 6 Dec, 0 real `DEVICE_LOST`,
+the watchdog never fired on its own; stopped 06:59.
+
+### 52.5 Files
+
+| Path | What |
+|---|---|
+| `patches/er358_hw_default.patch` | patch 40, SHA-1 550d20b8 (apply test: a/ + patch = game_build byte for byte) |
+| `C:\rs\recomp\work_er358\scripts\` | `edit_defaults.py` (the code edit), `make_patch.py`, `build.bat`, `run_check.ps1` (run_live.ps1 + `-DryRun`, `-ForceFail`, the title each step), `gpu_checks.sh`, `fuzz_campaign.sh`, `watchdog.ps1`, `docs_*.py` |
+| `C:\rs\recomp\work_er358\` | `gpu_start.txt`, `gpu_lost.txt`, `gpu_matrix.txt` (+ `_partial`), `fuzz_campaign.txt`, `logs\`, `forced\`, `forced_live\`, `shots\` (not in git) |
+
+### 52.6 Not verified / Unconfirmed / Unofficial
+
+- **Choice made without asking**: the offline tools keep Software as their default (so they never start GPU work
+  unasked); the brief speaks of the port. One call (`er277::setDefaultRenderer`) changes it if LuciDin wants otherwise.
+- **Not verified**: a machine without Vulkan 1.3 or without the float controls (the code paths are ER-277's / ER-281's,
+  unchanged, now reached with nothing set); Fullscreen / Borderless (no title bar there, by patch 38's design); the
+  pause-menu row of L1 (LuciDin said "done" with nothing odd; no screenshot shows it); the matrix's other thread / flip /
+  exact settings (unchanged renderer code: ER-324's 481 / 481 stands).
+- **Unofficial**: the switch values `sw`, `banana`, `xx` are test inputs; the source texts in the start-up line.

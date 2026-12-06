@@ -1,0 +1,295 @@
+diff -ruN --binary a/ps2xRuntime/include/runtime/er347_fps.h b/ps2xRuntime/include/runtime/er347_fps.h
+--- a/ps2xRuntime/include/runtime/er347_fps.h	2026-12-04 15:38:56.242429200 -0500
++++ b/ps2xRuntime/include/runtime/er347_fps.h	2026-12-06 01:34:40.747373300 -0500
+@@ -1,6 +1,8 @@
+ // ER-347 local (Ringsmith): a measured live frame counter, once a wall second.
+ // Title bar (default on; PS2X_FPS_TITLE=0 = off): the window title becomes
+-//   Eternal Ring | <Software|Hardware> | <frames> FPS (VBlank <vb>)
++//   Eternal Ring | <renderer> | <frames> FPS (VBlank <vb>)
++// renderer (ER-358): "Hardware (HF)", "Hardware (SF)" (the tile raster's arithmetic), "Software", or
++// "Software (fallback)" when the Hardware renderer did not start or lost its device (ER-280)
+ // set by the presenter loop, which runs on the window's own thread (raylib's InitWindow and the loop share the main
+ // thread), and only in a window (Fullscreen / Borderless have no title bar: there it is not set).
+ // Log line (PS2X_FPS_LOG=1; default off) to stderr:
+@@ -28,13 +30,20 @@
+ {
+ inline std::atomic<uint64_t> vblanks{0};
+ inline std::atomic<uint64_t> frames{0};
+-inline std::atomic<bool> hardware{false};
++inline std::atomic<int> renderer{0}; // ER-358: a RendererNote
+ inline uint64_t lastDispfb = ~0ull; // game thread only
+ void registerGameThread();
+ } // namespace detail
+ 
+-// GS frontend: the Hardware renderer started (Software otherwise, the default or the fallback).
+-inline void noteRenderer(bool hardware) { detail::hardware.store(hardware, std::memory_order_relaxed); }
++// GS frontend / Hardware backend (ER-358: with the arithmetic and the fallback): the renderer running now.
++enum class RendererNote : int
++{
++    Software = 0,
++    HardwareSf = 1,
++    HardwareHf = 2,
++    SoftwareFallback = 3,
++};
++inline void noteRenderer(RendererNote r) { detail::renderer.store(static_cast<int>(r), std::memory_order_relaxed); }
+ 
+ // Game thread, at every VBlankStart.
+ inline void onVBlank(uint64_t dispfb1)
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-11-29 19:44:56.351582700 -0500
++++ b/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-12-06 01:34:40.746367700 -0500
+@@ -9,17 +9,24 @@
+ 
+ namespace er277
+ {
+-    // PS2X_GS_RENDERER: unset or "software" = Software (GSCpuBackend, the As-Shipped reference and the default);
++    // PS2X_GS_RENDERER: "software" = Software (GSCpuBackend, the As-Shipped reference the proofs run against);
+     // "hardware" = the Vulkan compute backend (falls back to Software, with a log line, when it cannot start).
++    // Unset (ER-358): the process default, Software unless setDefaultRenderer changed it; the game (PS2Runtime) sets
++    // Hardware (LuciDin, Sat 5 Dec 2026: "Hardware will be the default"), the offline tools (replay, fuzzer) keep
++    // Software, so a tool run with no PS2X_GS_RENDERER never starts GPU work.
+     enum class Renderer : int
+     {
+         Software = 0,
+         Hardware = 1,
+     };
+-    Renderer rendererFromEnv();
++    void setDefaultRenderer(Renderer r); // ER-358
++    // `source` (optional, ER-358): what chose it, for the start-up line ("default", "PS2X_GS_RENDERER=software", ...)
++    Renderer rendererFromEnv(std::string *source = nullptr);
+     const char *rendererName(Renderer r);
+ 
+     // The Hardware backend after its start-up self-test, or nullptr with the reason (not built, no Vulkan 1.3 device,
+-    // self-test difference). `log` gets the adapter, driver, layer and self-test lines.
+-    std::unique_ptr<GSRasterBackend> createHardwareBackend(std::string &log, std::string &why);
++    // self-test difference). `log` gets the adapter, driver, layer and self-test lines. `arithHf` (optional, ER-358):
++    // whether its tile raster runs in hardware float (PS2X_GS_HW_ARITH: unset or hf = hf where the device and the
++    // self-test allow it, sf = soft float).
++    std::unique_ptr<GSRasterBackend> createHardwareBackend(std::string &log, std::string &why, bool *arithHf = nullptr);
+ }
+diff -ruN --binary a/ps2xRuntime/src/lib/er347_fps.cpp b/ps2xRuntime/src/lib/er347_fps.cpp
+--- a/ps2xRuntime/src/lib/er347_fps.cpp	2026-12-04 15:40:09.578759200 -0500
++++ b/ps2xRuntime/src/lib/er347_fps.cpp	2026-12-06 01:34:40.747373300 -0500
+@@ -143,8 +143,12 @@
+     const uint64_t fr = detail::frames.load(std::memory_order_relaxed);
+     const double fps = double(fr - pFrames) / dt, vbps = double(vb - pVb) / dt;
+     if (wantTitle)
+-        std::snprintf(title, titleSize, "Eternal Ring | %s | %.0f FPS (VBlank %.0f)",
+-                      detail::hardware.load(std::memory_order_relaxed) ? "Hardware" : "Software", fps, vbps);
++    {
++        static const char *const kNames[] = {"Software", "Hardware (SF)", "Hardware (HF)", "Software (fallback)"}; // ER-358
++        const int rn = detail::renderer.load(std::memory_order_relaxed);
++        std::snprintf(title, titleSize, "Eternal Ring | %s | %.0f FPS (VBlank %.0f)", kNames[(rn >= 0 && rn <= 3) ? rn : 0],
++                      fps, vbps);
++    }
+     double gameMs = -1.0, gsMs = -1.0;
+ #if defined(_WIN32)
+     if (logOn())
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-04 11:05:25.275214900 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-06 01:34:40.747373300 -0500
+@@ -34,6 +34,7 @@
+ // on the GPU, decided there) and set after it from the page of its last read.
+ #include "runtime/gs/gs_gpu_backend.h"
+ #include "runtime/gs/gs_cpu_backend.h"
++#include "runtime/er347_fps.h" // ER-358 local: the title bar names the renderer after a fallback
+ #include "runtime/gs/ps2_gs_common.h"
+ #include "runtime/gs/ps2_gs_memory.h"
+ #include "er277_vk.h"
+@@ -53,12 +54,32 @@
+ 
+ namespace er277
+ {
+-    Renderer rendererFromEnv()
++    namespace
+     {
++        std::atomic<int> g_defaultRenderer{static_cast<int>(Renderer::Software)}; // ER-358: the process default
++    }
++
++    void setDefaultRenderer(Renderer r) { g_defaultRenderer.store(static_cast<int>(r), std::memory_order_relaxed); }
++
++    Renderer rendererFromEnv(std::string *source)
++    {
++        const Renderer def = static_cast<Renderer>(g_defaultRenderer.load(std::memory_order_relaxed));
+         const char *v = std::getenv("PS2X_GS_RENDERER");
+-        if (v && (std::strcmp(v, "hardware") == 0 || std::strcmp(v, "Hardware") == 0 || std::strcmp(v, "hw") == 0))
++        if (!v || !*v)
++        {
++            if (source)
++                *source = "default";
++            return def;
++        }
++        if (source)
++            *source = std::string("PS2X_GS_RENDERER=") + v;
++        if (std::strcmp(v, "hardware") == 0 || std::strcmp(v, "Hardware") == 0 || std::strcmp(v, "hw") == 0)
+             return Renderer::Hardware;
+-        return Renderer::Software;
++        if (std::strcmp(v, "software") == 0 || std::strcmp(v, "Software") == 0 || std::strcmp(v, "sw") == 0)
++            return Renderer::Software;
++        if (source) // ER-358: an unknown value runs the default (before ER-358 every other value was Software)
++            *source += " not known: the default";
++        return def;
+     }
+ 
+     const char *rendererName(Renderer r) { return r == Renderer::Hardware ? "hardware" : "software"; }
+@@ -584,6 +605,7 @@
+         ~GSGpuBackend() override;
+ 
+         bool start(std::string &log, std::string &why);
++        bool arithHf() const { return m_arithHf; } // ER-358: the tile raster's arithmetic chosen at start
+ 
+         void Initialize(uint8_t *vram, uint32_t vramSize) override;
+         void Reset() override;
+@@ -692,7 +714,7 @@
+         uint64_t m_breaks[kBrCount]{};
+         uint32_t m_blockCap = kBlockCap; // ER-279
+         uint32_t m_blockCapHf = kBlockCapHf; // ER-305: hardware-float passes
+-        bool m_arithHf = false;           // ER-281: PS2X_GS_HW_ARITH=hf (the tile raster in hardware float)
++        bool m_arithHf = false;           // ER-281: the tile raster in hardware float (ER-358: PS2X_GS_HW_ARITH unset or hf)
+         // ER-324: the HF tile raster's list walk: true (default) gs_tile_hf2 (the subgroup reads the list a subgroup-width
+         // at a time and draws only the entries whose box meets its pixels); PS2X_GS_HW_HFRASTER=old: ER-281's gs_tile_hf
+         bool m_hfRaster2 = true;
+@@ -1278,6 +1300,7 @@
+             m_page[p] = kBoth; // the host's bytes are the truth from here
+         m_hostNewer = m_gpuNewer = 0u;
+         m_l2hValue = 0u;
++        er347::noteRenderer(er347::RendererNote::SoftwareFallback); // ER-358 local: the title bar says so
+         std::cerr << "[er280] Hardware renderer: VK_ERROR_DEVICE_LOST in " << m_vk.lostWhere()
+                   << ": falling back to Software from here (renderer: software); " << lostPages
+                   << " of 512 pages of GS local memory had GPU writes not yet read back and are stale on the host; CLUT "
+@@ -1406,17 +1429,27 @@
+             m_blockCapHf = static_cast<uint32_t>(std::max(1, std::min(capMax, std::atoi(bc))));
+         }
+         log += "[er305] most primitive boxes on one 8 x 8 block of a hardware-float pass: " + std::to_string(m_blockCapHf) + "\n";
+-        // ER-281: the tile raster's arithmetic (Unofficial switch name): sf (default: ER-279's soft float, the reference)
+-        // or hf (hardware float where proven, soft float for the rest, docs/gs_compute_design.md 4.2)
+-        if (const char *ar = std::getenv("PS2X_GS_HW_ARITH"); ar && std::strcmp(ar, "hf") == 0)
++        // ER-281: the tile raster's arithmetic (Unofficial switch name): hf (hardware float where proven, soft float for
++        // the rest, docs/gs_compute_design.md 4.2) or sf (ER-279's soft float). ER-358: hf is the default (unset, or an
++        // unknown value, with a note); sf stays selectable (PS2X_GS_HW_ARITH=sf). Before ER-358 sf was the default.
++        std::string arWhy = "default";
++        bool arSf = false;
++        if (const char *ar = std::getenv("PS2X_GS_HW_ARITH"); ar && *ar)
++        {
++            arSf = std::strcmp(ar, "sf") == 0;
++            arWhy = std::string("PS2X_GS_HW_ARITH=") + ar;
++            if (!arSf && std::strcmp(ar, "hf") != 0)
++                arWhy += " not known: the default";
++        }
++        if (!arSf)
+         {
+             m_arithHf = m_vk.hfSupported() || VkHost::dryRun();
+             if (!m_arithHf)
+-                log += "[er281] PS2X_GS_HW_ARITH=hf: this device lacks the float controls; soft float\n";
++                log += "[er281] arithmetic hf (" + arWhy + "): this device lacks the float controls; soft float\n";
+             if (m_arithHf && !VkHost::dryRun() && !hfSelfTest(log))
+             {
+                 m_arithHf = false;
+-                log += "[er281] PS2X_GS_HW_ARITH=hf: the hardware-float self-test found a difference; soft float\n";
++                log += "[er281] arithmetic hf (" + arWhy + "): the hardware-float self-test found a difference; soft float\n";
+             }
+         }
+         // ER-324: the HF tile raster's walk (Unofficial switch name): new (default) or old (ER-281's shader); the same
+@@ -1428,7 +1461,7 @@
+                std::to_string(m_vk.tileHfGroups(m_hfRaster2 ? kPipeTileHf2Rte : kPipeTileHfRte)) + "/" +
+                std::to_string(m_vk.tileHfGroups(m_hfRaster2 ? kPipeTileHf2Rtz : kPipeTileHfRtz)) + "\n"; // ER-324: the effective dispatch shape
+         log += std::string("[er281] tile raster arithmetic: ") +
+-               (m_arithHf ? "hf (hardware float where proven, soft float for the rest)" : "sf (soft float)") + "\n";
++               (m_arithHf ? "hf (hardware float where proven, soft float for the rest; " : "sf (soft float; ") + arWhy + ")\n";
+         m_vk.fill(m_vk.scratch, static_cast<VkDeviceSize>(kHfDeferWord + 2u) * 4u, 8u, 1u); // ER-281: indirect y = z = 1
+         // ER-313: CLUT loads (Unofficial switch name): parallel (default: gs_clut_par.comp, one workgroup) or serial
+         // (ER-277's gs_clut.comp, one invocation); the same result, the start-up self-test runs the one chosen
+@@ -4110,11 +4143,13 @@
+         return pass;
+     }
+ 
+-    std::unique_ptr<GSRasterBackend> createHardwareBackend(std::string &log, std::string &why)
++    std::unique_ptr<GSRasterBackend> createHardwareBackend(std::string &log, std::string &why, bool *arithHf)
+     {
+         auto be = std::make_unique<GSGpuBackend>();
+         if (!be->start(log, why))
+             return nullptr;
++        if (arithHf)
++            *arithHf = be->arithHf(); // ER-358
+         return be;
+     }
+ }
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-12-05 20:14:16.814236200 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-12-06 01:34:40.748828500 -0500
+@@ -174,25 +174,38 @@
+     if (!m_backend)
+         m_backend = std::make_unique<GSCpuBackend>();
+ #ifdef PS2X_GS_HARDWARE
+-    // ER-277 local: PS2X_GS_RENDERER=hardware chooses the Hardware renderer (Software stays the default); tried once
+-    // per process, and if it cannot start (no Vulkan 1.3 device, a self-test difference) Software runs, with the reason.
++    // ER-277 local: PS2X_GS_RENDERER chooses the renderer (ER-358: unset = the process default, Hardware in the game,
++    // Software in the offline tools); tried once per process, and if Hardware cannot start (no Vulkan 1.3 device, a
++    // self-test difference) Software runs, with the reason. ER-358: the start-up line names the renderer, what chose
++    // it and (Hardware) the tile raster's arithmetic, in every case.
+     {
+         static int er277Tried = 0;
+-        if (!er277Tried && er277::rendererFromEnv() == er277::Renderer::Hardware &&
+-            dynamic_cast<GSCpuBackend *>(m_backend.get()) != nullptr)
++        if (!er277Tried && dynamic_cast<GSCpuBackend *>(m_backend.get()) != nullptr)
+         {
+             er277Tried = 1;
+-            std::string log, why;
+-            std::unique_ptr<GSRasterBackend> hw = er277::createHardwareBackend(log, why);
+-            std::cerr << log;
+-            if (hw)
++            std::string source;
++            if (er277::rendererFromEnv(&source) == er277::Renderer::Hardware)
+             {
+-                m_backend = std::move(hw);
+-                er347::noteRenderer(true); // ER-347 local: the title bar names the renderer
+-                std::cerr << "[er277] renderer: hardware" << std::endl;
++                std::string log, why;
++                bool arithHf = false;
++                std::unique_ptr<GSRasterBackend> hw = er277::createHardwareBackend(log, why, &arithHf);
++                std::cerr << log;
++                if (hw)
++                {
++                    m_backend = std::move(hw);
++                    er347::noteRenderer(arithHf ? er347::RendererNote::HardwareHf : er347::RendererNote::HardwareSf);
++                    std::cerr << "[er277] renderer: hardware (" << source << "), tile raster arithmetic "
++                              << (arithHf ? "hf" : "sf") << std::endl;
++                }
++                else
++                {
++                    er347::noteRenderer(er347::RendererNote::SoftwareFallback);
++                    std::cerr << "[er277] renderer: software (" << source << "; the Hardware renderer did not start: " << why
++                              << ")" << std::endl;
++                }
+             }
+             else
+-                std::cerr << "[er277] renderer: software (the Hardware renderer did not start: " << why << ")" << std::endl;
++                std::cerr << "[er277] renderer: software (" << source << ")" << std::endl;
+         }
+     }
+ #endif
+diff -ruN --binary a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-04 15:40:15.065284000 -0500
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-06 01:34:40.748828500 -0500
+@@ -8,6 +8,9 @@
+ #include "runtime/gs/er142_gs_capture.h"
+ #include "vu/er139_vu1_capture.h" // ER-257 local (Ringsmith)
+ #include "runtime/er347_fps.h" // ER-347 local (Ringsmith)
++#ifdef PS2X_GS_HARDWARE
++#include "runtime/gs/gs_gpu_backend.h" // ER-358 local (Ringsmith): the game's default renderer
++#endif
+ #include "runtime/ee_scheduler.h"
+ #include "ThreadNaming.h"
+ #include "Kernel/Stubs/Audio.h"
+@@ -670,6 +673,11 @@
+         return true;
+     }
+ 
++#ifdef PS2X_GS_HARDWARE
++    // ER-358 local: the game's default renderer is Hardware (LuciDin, Sat 5 Dec 2026); PS2X_GS_RENDERER=software runs
++    // Software. The offline tools never come here and keep Software as their default.
++    er277::setDefaultRenderer(er277::Renderer::Hardware);
++#endif
+     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
+     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
+                                     { m_gs.processGIFPacket(data, size); });

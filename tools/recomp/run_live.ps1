@@ -5,7 +5,9 @@
 # presenter's new-frame latches and window iterations; game_ms / gs_ms = game / GS thread CPU ms in that second).
 # The window's title bar shows "Eternal Ring | <renderer> | N FPS (VBlank M)" once a second unless -NoTitle
 # (PS2X_FPS_TITLE=0; patch 38's default is on). After the run the [fps] lines are kept in <log dir>\<tag>_fps.txt and printed with a summary (tools/recomp/fps_summary.py).
-# Switches as er324_run.ps1: -Renderer <software|hardware> (PS2X_GS_RENDERER), -Arith, -Clut, -Submit, -Upload,
+# ER-358 (Sun 6 Dec 2026): with no -Renderer the game runs its default, Hardware, and with no -Arith Hardware's
+# default arithmetic, hf (patch 40); -Renderer software runs Software, -Arith sf the soft-float tile raster.
+# Switches as er324_run.ps1: -Renderer <software|hardware> (PS2X_GS_RENDERER), -Arith <hf|sf>, -Clut, -Submit, -Upload,
 # -HfRaster, -CmdProfEvery, -ForceLost, -HostTime, -Stats (ER-272's counters, only in a counters build), -GsThread,
 # -Mc0 / -Mc1 <card> (PS2X_MC*_IMPORT), -Pad keeps host pad input on, -Sound (PS2X_AUDIO=1), -Capture <folder> (F9).
 # Muted, window forced onto the secondary monitor (x >= 1920), console hidden, no error dialogs, a screenshot of the

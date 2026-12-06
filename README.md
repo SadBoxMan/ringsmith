@@ -70,6 +70,25 @@ spaces). Steps: `docs/recomp_spike.md` section 6 (run the Python steps from this
 decomp paths above), then the patches in order (`patches/README.md`). Native Windows: Visual Studio 2022 (MSVC
 14.41) with its bundled CMake and Ninja, MSYS2 for `patch`.
 
+## Renderer settings (ER-358, Sun 6 Dec 2026)
+
+The renderer is a player setting of the as-shipped port, not an EX option. With nothing set the game runs the
+**Hardware** renderer (an exact Vulkan compute-shader GS renderer, `docs/gs_compute_design.md`) with its
+hardware-float tile raster (`hf`); both are proven bit-identical to Software (replay matrix and fuzzer, `docs/recomp_spike.md`).
+
+| Environment variable | Value | Effect |
+|---|---|---|
+| `PS2X_GS_RENDERER` | unset or `hardware` | Hardware (the game's default) |
+| | `software` | Software, the CPU renderer the proofs run against |
+| `PS2X_GS_HW_ARITH` (Hardware only) | unset or `hf` | hardware float where proven, soft float for the rest (the default) |
+| | `sf` | soft float throughout (much slower) |
+
+If the Hardware renderer cannot start (no Vulkan 1.3 device, a start-up self-test difference) or loses its device
+during the run, the game falls back to Software and says so in its log. The start-up log line `[er277] renderer: ...`
+and the window title (`Eternal Ring | Hardware (HF) | 60 FPS (VBlank 60)`) name the renderer and arithmetic in use.
+The offline tools (`er142_gs_replay`, `er276_gs_fuzz`) keep Software as their default, so they never start GPU work
+unless asked. The live-run script `tools/recomp/run_live.ps1` takes `-Renderer software` and `-Arith sf`.
+
 ## Licence
 
 GPL-3.0 (see `LICENSE`), the licence of PS2Recomp, whose runtime the port links and patches (decided by the project
