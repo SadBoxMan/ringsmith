@@ -42,6 +42,9 @@ listings are game data and stay in `C:\rs\recomp\work_er139\out\`. Code citation
   - The live check mode over a named set of runs.
   - Byte-identical `PATH1` packets in the same order, which make the GS input, and so the frames, identical.
 - **Built (ER-259, spike 31).** The generator translates the two programs the game runs; every replay and live compare gives 0 differences, live VU1 is 3.3-3.5x faster (save room 27 -> 56-60 FPS, corridor 12 -> 30, beach 8-10 -> 20), and it is on by default (LuciDin, Q8).
+- **The next step (ER-365, Sun 6 Dec 2026): section 11.** Where the generated code's 7-11.5 ms per frame at the
+  Hardware dips goes, what more can be settled at translation time with every result and all the bookkeeping exact,
+  three build cards with estimates and proofs. Design only.
 - **Speed (estimate written before the build).** The profile shows that about 42% of the interpreter's time is its exact arithmetic,
   which the generated code must still do. About 52% is the cycle model, which goes away. Expected gain: about
   **4-6x** for VU1 with the helpers as transcribed, and about **8-10x** with proven faster flag paths (an optional
@@ -505,3 +508,361 @@ batch is not worth it here.
 - That nothing reachable from `submitGifPacket` touches VU1 state during a run was read, not traced, through the
   GIF arbiter and GS frontend.
 - `ps2x_tests` not run.
+
+## 11. ER-365: the generated code's next step (design; Sun 6 Dec 2026)
+
+Written by ER-365 (Opus 5.5, high, Ultracode off), Sun 6 Dec 2026, from 07:06 Eastern. **Design only: nothing is
+built or run, no runtime or generator file changed, no game run, no GPU work.** Read: this document, spike sections
+31 (ER-259), 34 (ER-260), 50 (ER-357) and 51 (ER-273), `tools/recomp/ER-139_vu1_recomp.md`, the generator
+(`tools/recomp/vu1recomp/`), the runtime (`game_build` `include/runtime/ps2_vu1.h`, `ps2_vu1_recomp.h`,
+`src/lib/vu/ps2_vu1_core.cpp`, `ps2_vu1_recomp.cpp`, `ps2_vu1_exact.h`, `ps2_vu1_fast.h`) and the generated
+program 0x1000 (`src/runner_vu1/vu1gen_1000.cpp`). One measurement was taken, read-only: the compiled object of the
+generated program as the current build holds it (`out\game\...\ps2_runner_vu1.dir\src\runner_vu1\vu1gen_1000.cpp.obj`,
+compiled Sun 29 Nov 2026 23:09, after its source and the VU headers it includes last changed) was copied to a scratch folder and disassembled with `dumpbin /disasm`; the listing is game-derived
+and stays outside git (this session's scratchpad, not kept). Names introduced here (the tight path, `runTight`,
+`PS2X_VU1_TIGHT`, `PS2X_VU1_BULK`, `xgkickBulk`, `finishBulk`, value homes) are **Unofficial**.
+
+### 11.0 Short answer
+
+- **The premise needs one correction.** The generated vertex loop makes **no runtime call at all**. The per-cycle
+  calls into the runtime happen only after the loop: the epilogue catches the first packet's transfer up in chunks
+  (`Ctx::xgkickCycles(n)`, about 11 call sites on a run's path, each running `progressXgkick` n times, once per VU cycle),
+  and the E end calls `Ctx::flush()`, which is `flushPipelines`: one `advanceOneCycle` per VU cycle (a full
+  `pipelinesPending` scan of about 50 queue slots, a commit check and a `progressXgkick`) until the vertex packet's
+  transfer ends. That is ER-357's "pipeline flush" (0.4-0.8 ms per frame) plus part of the XGKICK path.
+- **The 7-11.5 ms block is the generated code's own body.** Program 0x1000's vertex loop compiles to about 3,800-3,950
+  instructions per pass of 27 pairs (about 140 per pair); 86 of them are packed arithmetic. The rest is overhead the
+  translator can remove with every result exact:
+  - **33-70 calls per pass to helpers MSVC did not inline** (`reverseNibbles`, `normalizeOperand`, `statusAfterFmac`,
+    `lsuAddress`, `clipFlags`, `clipShift`): `runT<1>` is about 40,000 instructions, past MSVC's inlining budget, so
+    small `inline` / `constexpr` helpers stay calls (the `__forceinline` `vu1f` helpers themselves were inlined);
+  - **double constants rebuilt at run time** (a float constant loaded, converted and duplicated at every FMAC site):
+    `#pragma fenv_access (on)` forbids folding the conversions;
+  - **guest state kept in memory**: every commit writes `s.vf` lane by lane (four 4-byte stores, then a 16-byte
+    load by the next reader: a store-forwarding stall on current Intel cores, **Unconfirmed** as a cost here), `s.mac` / `s.status` / `s.acc` at every commit, and every
+    VU data store goes through a `uint8_t *`, which may alias anything, so the compiler reloads state after it; 439-583
+    stack references per pass;
+  - **about 100 bookkeeping stores per pass** (ready cycles and latest-write marks, per lane, at every loop
+    back-edge), although only their values at the loop's exit or at a bail-out can ever be read.
+- **Design: three build cards, all exact (ER-259's rule), each behind its own switch with the current path kept.**
+  1. **Bulk XGKICK and a bulk run end** in the runtime (`Ctx::xgkickCycles` loops over qwords, not cycles; `Ctx::flush`
+     with only the XGKICK pending copies the rest and sets the exact end cycle). No generator change. This is also
+     ER-273's "n XGKICK cycles" member, and it needs **no new member in `ps2_vu1.h`**: `vu1rc::Access` is already a
+     friend of `VU1Interpreter`, so the 3,610 generated EE files do not rebuild. Estimate **-0.3 to -0.8 ms** per
+     frame at the dips.
+  2. **The tight path, part 1**: a third generated function per program (`runTight`), the same ops as ER-260's
+     `runT<true>` but with every helper force-inlined and the double constants as bit patterns. Estimate **1.1-1.25x**
+     on the generated-code block.
+  3. **The tight path, part 2**: guest state in C++ locals (`__m128` per VF register, plain integers for VI, flags,
+     Q, P), written to `m_state` only where other code can see it (bail-outs, the run end); the bookkeeping sunk out of
+     the loop to its exits; MAC computed only where it can be read. Estimate **1.15-1.4x** on what is left.
+  - Cards 2 and 3 together: **1.25-1.75x on the block, -1.4 to -4.9 ms** per frame at the dips; with card 1,
+    **-1.7 to -5.7 ms** (planning figure about -3.5 ms). All **Unconfirmed**; ER-357 had 1.2-1.5x, -1.5 to -4 ms.
+- **Proof** for every card: the 13 VU1 captures replayed with the new path on, off and in check mode (0 differences,
+  every run translated), forced bail-outs at random pair boundaries (the stubs now materialise from locals), budget
+  stops (the sunk bookkeeping), ER-260's random and exhaustive helper tests with MXCSR bits for any new helper form,
+  a disassembly comparison showing `runT<0>` / `runT<1>` compile to the same code as before (the original paths kept),
+  a live check run and a live A / B at the dip spots. The GS replay matrix cannot see any of these changes (it feeds
+  GS packets directly) and is not needed; the packets are compared byte for byte by the replays and check mode.
+
+### 11.1 Where the time goes now
+
+**What runs per VU1 run** (program 0x1000, `MSCNT` entry, the common case; the report's block names):
+
+| Part | Runtime calls | Work |
+|---|---|---|
+| `VU1Interpreter::run` + `beforeLoop` + `dispatch` | `fegetround` / `fesetround` twice, the registry walk, `canonical()` (about 150 ready cycles and about 50 queue slots scanned), `Ctx` set-up | per run, fixed |
+| `runT<1>` prologue | `Ctx::book()`, `Ctx::cycle()` | per run |
+| `E1528` + `L1140_1` (2 + 35 pairs) | none | straight-line |
+| `L1258_*` vertex loop (27 pairs per pass; three copies, the flag-queue slots rotate) | **none** | about 3,800-3,950 instructions per pass |
+| `L1330_*` epilogue (63 pairs, two XGKICKs) | `xgkickScan` x2, `xgkickStart` x2, `setCycle`, about 11 `xgkickCycles(n)` catch-ups before stores that commit while the first packet is in flight | about 5,460 instructions plus the copies |
+| E end | `Ctx::flush()` = `flushPipelines`: per VU cycle `pipelinesPending` (about 50 slots), `commitReadyPipelines` (ER-104's hint skips it), `progressXgkick` | 2 cycles per qword of the vertex packet still to send |
+
+**The vertex loop in the compiled object** (`dumpbin /disasm` of the current object; counts per pass of 27 pairs):
+
+| Specialisation | Instructions | Calls (not inlined) | Stores | Loads | Stack references | Packed FP arithmetic |
+|---|---|---|---|---|---|---|
+| `L1258_0` | 3,950 | 70: `statusAfterFmac` 18, `reverseNibbles` 18, `normalizeOperand` 15, `lsuAddress` 8, `clipFlags` 3, `clipShift` 3, other 5 | 362 | 594 | 439 | 86 |
+| `L1258_1` | 3,831 | 33: `normalizeOperand` 15, `reverseNibbles` 13, `clipFlags` 3, other 2 | 324 | 669 | 572 | 86 |
+| `L1258_2` | 3,800 | 38: `reverseNibbles` 18, `normalizeOperand` 15, `clipFlags` 3, other 2 | 326 | 678 | 583 | 86 |
+| `L1330_1` (epilogue) | 5,457 | 110: `reverseNibbles` 28, `statusAfterFmac` 26, `normalizeOperand` 22, `lsuAddress` 12, other 22 | 337 | 710 | 430 | 126 |
+
+Over all of `runT<1>` (about 40,000 instructions): 687 calls, 1,210 `cvtps2pd`, 378 `unpcklpd` (most of them the
+run-time rebuilding of double constants), 1,784 scalar `movss` to or from memory (lane-by-lane state copies). MSVC
+inlined differently in each copy of the loop (`statusAfterFmac` and `lsuAddress` are calls in `L1258_0` only): the
+inliner's budget runs out as the function grows. The pass does about 18 FMACs, 4 MAX / MINI, 2 FTOI, 3 CLIP, a DIV
+and 27 lower ops; written out with the helpers inlined and the state in registers, that is about 1,700-2,000
+instructions (a count from the helpers' bodies, **Unconfirmed**), so about half of the pass is overhead.
+
+**ER-357's split, re-read with this:** "VU1 generated code" (7-11.5 ms) is the body above, prologue to E end,
+including the helper calls; "VU1 pipeline flush" (0.4-0.8 ms) is the E end's per-cycle loop; the XGKICK path
+(2.8-5.7 ms, `progressXgkick` 51% of it) was cut by ER-273 (-1.0 to -1.8 ms; the qword copy), but the per-cycle
+calls remain.
+
+### 11.2 The rule, and what may move to translation time
+
+ER-259's rule stays: **every guest-visible result and every timing-dependent effect unchanged, and the bookkeeping
+exact** (check mode compares every interpreter field; "bookkeeping only" differences count). What can be observed
+of a VU1 run (section 4.1): the end state, VU1 data memory, the PATH1 packets (bytes and order), `vpu_stat`'s D / T
+bits, and, for the next run or a bail-out, every scheduler field. Inside a run, the generated code hands control to
+other code only:
+
+1. at a **bail-out** (the interpreter's `runLoop` continues from the materialised state);
+2. at the **run end** (`Ctx::flush`, then `run`'s tail, check mode's compare, the capture);
+3. at **runtime calls during the run**: `xgkickScan` (reads VU1 data memory), `xgkickStart` (reads `m_cycle`),
+   `xgkickCycles` (reads `m_xgkick`, VU1 data memory; at a packet's end `finishXgkick` hands the packet bytes to the
+   GIF arbiter, the capture or check mode's sink / tap), `setCycle`.
+
+Nothing in 3 reads a VU register, MAC, status, clip, Q, P, I, R or a bookkeeping field: `progressXgkick` /
+`finishXgkick` read `m_xgkick` and data memory only, and the runtime's VU1 object (`PS2Runtime::m_vu1`) is touched
+only by the `MSCAL` / `MSCNT` callbacks around a run (`ps2_runtime.cpp`, grep: `vu1()` has no caller, `m_vu1` no
+other user). Section 10 marked the GIF side "read, not traced"; this grep narrows it, and check mode settles it.
+
+So the strong invariant of section 5.1 ("`m_state` equals the interpreter's at **every pair boundary**") is more
+than the rule needs. The tight path keeps a weaker, still exact one:
+
+- **At every exit (a bail-out stub, the run end) the interpreter's whole state is exactly the interpreter's**:
+  `m_state`, data memory, `m_cycle`, `m_xgkick`, every queue slot, every bookkeeping field.
+- **At every runtime call during the run, data memory, `m_cycle` and `m_xgkick` are exact** (stores still commit to
+  memory at their exact cycle; the XGKICK catch-up before each store stays).
+- Between those points the generated code may hold any of it in locals.
+
+The `--debug-bail` build turns every pair boundary into a possible exit, so it still proves the state at every pair
+boundary, as ER-259 did.
+
+What this lets the translator settle statically, by item:
+
+| Per-cycle or per-pair work today | Known at translation time? | Tight path |
+|---|---|---|
+| VF / VI / ACC commits into `m_state` | Yes: the commit cycle and the lanes the entry still owns (the latest-write rule) are static | the commit becomes a register move between locals; `m_state` written at exits only |
+| `s.mac` at every FMAC commit, `s.status` chain | Yes: which commits are overwritten before any read or exit | status kept in a local (the chain stays, in a register); MAC computed and written only where an exit or a flag read can see it |
+| Bookkeeping per segment (ready cycles, latest marks, branch backup, last upper word, write sequence) | Yes, relative to the segment base (`cyc`, `seq`) | written at the loop's exits and in the stubs, with the offsets of the last write; not at every back-edge |
+| Double constants (`FLT_MAX`, `FLT_MIN` as doubles, masks) | Yes: constants | bit-pattern constants (no FP operation, so `fenv_access` has nothing to forbid) |
+| Helper calls | Yes: the op is fixed per site | force-inlined |
+| XGKICK progress, one call per VU cycle | The cycle count is static between catch-ups; the bytes are run-time | one call per catch-up that loops over qwords |
+| E-end flush, one `advanceOneCycle` per VU cycle | Yes: with only the XGKICK pending (the generator knows this statically for both programs) the end cycle follows from the packet size | one bulk copy, end cycle set exactly |
+| Packet bytes, loop trip counts, the second XGKICK's wait | No (data) | unchanged: run time |
+
+### 11.3 The steps
+
+#### Step 1: bulk XGKICK cycles and a bulk run end (build card 1)
+
+**What.** Two runtime changes inside `ps2_vu1_recomp.cpp` (the `vu1rc::Access` friend), behind a new switch
+`PS2X_VU1_BULK` (unset or `1` = bulk after LuciDin's yes, unset = off until then; `0` = today's per-cycle calls;
+`check` is not needed: `PS2X_VU1_RECOMP=check` already runs the interpreter as driver and the generated code with
+the bulk calls as the shadow, and compares every field and packet). The generated code does not change: it already
+calls `Ctx::xgkickCycles(n)` and `Ctx::flush()`.
+
+- `Access::xgkickBulk(v, n)` (behind `Ctx::xgkickCycles`): the same result as n `progressXgkick` calls, one loop
+  iteration per qword instead of one call per cycle. Exact because `progressXgkick` keeps `cycleCredit` at 0 or 1
+  between calls (it starts at 1 at issue): the next qword needs `2 - cycleCredit` cycles; after the packet ends the
+  remaining calls change nothing. Per qword it does exactly `progressXgkick`'s body: ER-273's one-wrap-test copy
+  (or the byte copy when `PS2X_XGKICK_PATH=0`), the buffer-limit stop, the GIF tag parse through
+  `vu1x::gifTagBytes`, `finishXgkick` at EOP, and `reportReservedInstruction` with the same codes at the same qword.
+- `Access::finishBulk(v)` (behind `Ctx::flush`): if no queue slot is valid and no FDIV / EFU result is pending, the
+  only thing `flushPipelines` would do is advance cycle by cycle until the transfer ends; so copy the rest (the loop
+  above), add the cycles it took to `m_cycle`, set `m_state.cycles`, and set ER-104's hint exactly as the skipped
+  `commitReadyPipelines` passes would have left it (`~0` if any of those cycles reached the hint, or always when
+  ER-104's speed-ups are off; unchanged otherwise; the generated code writes `~0` after the flush anyway). Anything
+  else pending: `flushPipelines` as today.
+- **ER-273's member.** ER-273 wrote that a bulk member needs a new `VU1Interpreter` member in `ps2_vu1.h`, which
+  `ps2_runtime.h` includes, so all 3,610 generated EE files would rebuild. It does not: `ps2_vu1.h` already declares
+  `friend struct vu1rc::Access;` (ER-258), and `Access` is defined in `ps2_vu1_recomp.cpp`, so a new static member
+  of `Access` reaches every private field with no header change. Only `ps2_vu1_recomp.cpp` (and the switch's
+  reader) recompile; no step in this design touches `ps2_vu1.h`.
+- The cost: `progressXgkick`'s per-qword body exists twice (the interpreter's and the bulk loop). Check mode and the
+  replays catch a drift; the patch's header comment names the pair so a PS2Recomp update reviews both.
+- **Measure in the same card (no change unless it pays):** the per-run fixed cost (the rounding-mode calls, the
+  dispatch walk and `canonical()`'s scan; about 1,500-2,800 runs per frame at the dips). Build a trim only if the
+  replay timing shows at least 0.15 ms per frame, as its own switch.
+
+**Estimate (Unconfirmed):** -0.3 to -0.8 ms per frame at the dips (the flush's 0.4-0.8 ms mostly goes; the
+epilogue's catch-ups get cheaper; ER-273's qword copy already took the copy cost itself). Offline: the replay passes
+5-12% faster.
+
+**Proof:** the 13 captures through `er139_vu1_replay` with `PS2X_VU1_BULK` 0 / 1, `PS2X_VU1_RECOMP` 1 and check
+(0 differences, 0 mismatches, 0 bookkeeping-only; every run translated and ended), with `PS2X_XGKICK_PATH=check` and
+`PS2X_SPEEDUPS=check` on (0 violations); `--budget` stops in check mode (a budget stop inside the transfer); a forced
+bail-out run (bail-outs before and after the second XGKICK); mutated captures with a packet that the interpreter
+stops on (the `er177_gs_diff mutate` pattern) in check mode; a live check run and a live A / B (ER-357's counters,
+LuciDin drives, Hardware HF, GPU watchdog).
+
+#### Step 2: the tight path, part 1: one more generated function, helpers inlined, constants folded (build card 2)
+
+**What.**
+
+- The generator emits a third function per program, `runTight` (Unofficial), beside `runT<false>` (ER-259's
+  original path) and `runT<true>` (ER-260's fast paths), and `run()` picks it by a new switch `PS2X_VU1_TIGHT`
+  (unset or `1` = the tight path after LuciDin's yes, unset = off until then; `0` = `runT<kFast>` as today, which
+  `PS2X_VU1_FAST` still picks). `runT<false>` and `runT<true>` are emitted byte for byte as now (a `diff` of the
+  generated files with the tight function removed).
+- In card 2 `runTight`'s body is `runT<true>`'s, with two changes:
+  - **every helper force-inlined.** Preferred: `[[msvc::forceinline_calls]]` on the call statements, so the
+    helpers stay single (`vu1x` / `vu1f` as the interpreter and `runT` use them); the card first checks that MSVC
+    14.41 accepts the attribute and honours it in a function this size (**Unconfirmed**; `[[msvc::flatten]]` on
+    `runTight` is the other form to try). Fallback: a new header `src/lib/vu/ps2_vu1_tight.h` with `__forceinline`
+    copies of the small integer helpers (`statusAfterFmac`, `statusAfterQ`, `lsuAddress`, `clipShift`, `clipFlags`,
+    `fcand`, `viCommit`, ...) and of `vu1f`'s inner `reverseNibbles` / scalar `normalizeOperand`, each tested equal to
+    the original exhaustively (all of them have domains of at most 2^32). `ps2_vu1_exact.h` and `ps2_vu1_fast.h`
+    stay unchanged, so the interpreter and `runT` compile as before.
+  - **double constants as bit patterns** (`_mm_castsi128_pd(_mm_set1_epi64x(...))` in place of a float constant
+    converted at run time). Exact: the same value, and the conversion of a finite float to double is exact and
+    raises no MXCSR flag, so dropping it changes no result and no host exception bit (ER-260 compares those).
+  - Not `/Ob3` for the whole object library: it would change the code of `runT<false>` / `runT<true>` too; kept as a
+    fallback only if the attributes fail, with the disassembly proof below then run on the old paths' behaviour
+    (replays) instead.
+
+**Estimate (Unconfirmed):** 1.1-1.25x on the generated-code block (33-70 calls per pass and the constant rebuilds
+go): -0.6 to -2.3 ms per frame at the dips.
+
+**Proof:** ER-260's tests (R always, X with `ER260_EXHAUSTIVE=1`) extended to any copied helper (exhaustive
+equality, MXCSR bits); the 13 captures with `PS2X_VU1_TIGHT` 0 / 1, `PS2X_VU1_RECOMP` 1 and check, `PS2X_VU1_FAST`
+0 / 1 under `TIGHT=0` (the old paths unchanged); forced bail-outs (`--debug-bail`, 5 seeds); **disassembly identity**:
+`dumpbin /disasm` of `runT<0>` and `runT<1>` before and after, compared with addresses, label numbers and
+relocation targets normalised (shows the original and ER-260 paths compile to the same code); the disassembly of
+`runTight` shows no call left except the runtime calls of 11.1; replay timing per capture; a live check run; a live
+A / B.
+
+#### Step 3: the tight path, part 2: state in locals, bookkeeping at the exits, MAC where it is read (build card 3)
+
+**What** (generator work in `gen.py`, `runTight` only):
+
+- **Value homes.** At entry (canonical: nothing pending) the generator loads the guest state the program reads into
+  locals: one `__m128` per VF register it uses, ACC, `int32_t` per VI, Q, P, I, R, MAC, status, clip, the working
+  clip. Every commit becomes a local-to-local move (a partial-lane commit a mask merge, as `vu1f::storeDest` does);
+  every operand read reads the local. The pending queue values stay in slot locals as now (a bail-out still fills
+  the very same slots).
+- **By-value helper forms.** `vu1f` gets forms taking and returning `__m128` (the same IEEE operations; today's
+  pointer forms load and store around them). They live in the tight header so `ps2_vu1_fast.h` stays unchanged;
+  tested equal to the pointer forms on ER-260's domains (exhaustive and random, MXCSR bits).
+- **Write-back at the exits.** Each bail-out stub and the E end first store every local home to `m_state` (then the
+  stub fills the queues and the bookkeeping as today). Data memory stores stay at their exact commit cycle (the
+  XGKICK reads memory), and `cyc` / `m_cycle` stay exact at every runtime call.
+- **Bookkeeping sunk to the exits.** The walk carries the bookkeeping not yet written as a static map (register,
+  lane) -> (ready, sequence) relative to the segment base. At a loop head the map must be a fixed point, so the
+  entries the loop never rewrites are written once on the loop's entry edge; the loop's own entries are written at
+  its exit edges and in its stubs, with the last pass's offsets. The branch backup, last upper word and EFU resource
+  the same way. In the vertex loop that removes about 100 stores per pass.
+- **MAC liveness.** An FMAC's MAC word is needed only if its flag entry is still pending at an exit (materialised in
+  the slot) or it is the last MAC committed before an exit or a flag read (`FM*`: none in these programs). Elsewhere
+  `runTight` computes only the four status bits (straight from the lane masks: no nibble reversal) and the sticky
+  bits. The status chain stays complete (sticky bits are an OR over every FMAC). A `vu1f` template flag (`kMac`)
+  selects it; tested equal on the status bits.
+- What does not change: the schedule, the static walk, the specialisations, the budget checks, the XGKICK pre-scan,
+  catch-up and overlap rule, the slot layout, the E-end sequence, every refusal.
+
+**Estimate (Unconfirmed):** 1.15-1.4x on what card 2 leaves (the lane-by-lane state copies, the store-forwarding
+stalls, the reloads after VU data stores and the loop's bookkeeping stores go; MSVC still spills some of the 32 VF
+homes, but to stack slots no `uint8_t *` store can alias): with card 2, 1.25-1.75x on the block, -1.4 to -4.9 ms per
+frame at the dips.
+
+**Proof:** as card 2, with more weight on the exits: forced bail-outs at random pair boundaries with at least 8
+seeds over all 13 captures (every boundary of both programs hit, 0 differences); the `--budget` list of ER-259
+(budget stops at every loop pass position) in check mode with **0 bookkeeping-only** results (the sunk bookkeeping);
+the generator's report lists, per loop, the entries written on the entry edge and at the exits; the by-value forms'
+tests; the disassembly shows the loop's stack references and `s.vf` lane stores gone (counts in the spike section);
+a live check run over section 6.2's route; a live A / B at the dip spots; LuciDin's yes for default on.
+
+#### What is not proposed
+
+- Dropping or approximating any flag, bookkeeping field or cycle (section 9, Q9): every saving above is exact.
+- AVX2 / SSE4.1 forms (`blendps`, `pshufb`, wider registers): the runtime builds for SSE2 (ER-145); a change of ISA
+  level needs LuciDin's ruling and ER-145's proof first.
+- LTCG for the cross-file calls: ER-254's card. After card 1 the generated code's remaining runtime calls are a
+  few per run, so LTCG matters less here.
+- Translating programs 0x0000 / 0x3000 (never seen run, Q2).
+
+### 11.4 Estimates (all **Unconfirmed**; ms per frame of the game thread at ER-357's Hardware dip spots)
+
+| Step | Attacks | Factor on its part | ms per frame |
+|---|---|---|---|
+| 1 Bulk XGKICK + bulk run end | flush 0.4-0.8, the epilogue's per-cycle catch-up calls | flush mostly gone | -0.3 to -0.8 |
+| 2 Tight path: inlined helpers, folded constants | generated code 7-11.5 | 1.1-1.25x | -0.6 to -2.3 |
+| 3 Tight path: state in locals, bookkeeping at the exits, MAC liveness | what step 2 leaves | 1.15-1.4x | -0.8 to -2.6 |
+| Together | | 1.25-1.75x on the block | **-1.7 to -5.7** (planning figure about -3.5) |
+
+What that would mean, with ER-273's measured own work (spike 51.3) and the other queued levers (ER-364 VIF1 -0.7 to
+-1.5, ER-254 LTCG -0.8 to -2.5; all Unconfirmed): the dark first tunnels (16.2 ms), the waterfall view (13.6) and the
+beach cliffs (11.4) land well under the about 14 ms a steady 60 needs; the tunnels (20.8 in spike 50; about 19.8
+with ER-273's -1.0, an estimate: ER-273 did not stand there) reach about 10-16 (60 at the middle of the ranges); the waterfall close up (26.3 before ER-273) and the beach sea view
+(14.2 own work, but the GS thread at 25 ms) still need ER-316 on the GS side. The enemy-dense spot by the brick
+doorway (VU1 host 22 ms per frame, spike 51.3) gains most from steps 2-3, since its VU1 work per run doubled.
+
+How each figure was reached: step 1 from ER-357's flush share; steps 2-3 from the instruction counts of 11.1 (about
+half of each pass is overhead) with a discount because an out-of-order core hides part of it. Each card measures its
+step offline (replay timing, quiet machine) and live (A / B) and reports before the next card starts: a go / no-go
+point after each.
+
+### 11.5 Proofs by card
+
+| Proof | Card 1 | Card 2 | Card 3 |
+|---|---|---|---|
+| 13 VU1 captures (ER-257's 4, ER-259's 6, ER-270's 3), `PS2X_VU1_RECOMP` 1 and check, the new switch 0 / 1: 0 differences, 0 mismatches, 0 bookkeeping-only, every run translated | yes | yes | yes |
+| The same with the old paths (`PS2X_VU1_FAST` 0 / 1 under the new switch 0) | yes | yes | yes |
+| `PS2X_XGKICK_PATH=check`, `PS2X_SPEEDUPS=check`: 0 violations | yes | - | - |
+| Forced bail-outs (`--debug-bail`), seeds x captures | 1 seed (around the XGKICKs) | 5 seeds | at least 8 seeds, every boundary hit |
+| `--budget` stops in check mode | yes (inside the transfer) | yes | yes, every loop position; 0 bookkeeping-only |
+| Mutated captures (a packet the interpreter stops on) | yes | - | - |
+| ER-260's helper tests, R and X with MXCSR bits, extended to new helper forms | - | if copies are used | yes (by-value forms, `kMac`) |
+| Disassembly identity of `runT<0>` / `runT<1>` (original paths kept) | - (generated code unchanged) | yes | yes |
+| Replay timing per capture (5 passes, median) | yes | yes | yes |
+| Live check run (Hardware HF, GPU watchdog; LuciDin drives; run tables) | yes | yes | yes, section 6.2's route |
+| Live A / B at ER-357's dip spots (temporary counters, removed after) | yes | yes | yes |
+| GS replay matrix | not needed: the GS replay feeds GS packets directly, runs none of this code, and the packets are compared byte for byte above | same | same |
+| LuciDin's yes for default on | yes | yes | yes |
+
+### 11.6 Build cards
+
+One recomp card at a time (each touches `game_build`), after ER-364 frees the build slot. No card changes
+`ps2_vu1.h`, so none rebuilds the 3,610 generated EE files: card 1 recompiles `ps2_vu1_recomp.cpp` (and the switch
+reader), cards 2-3 the generated VU1 files and the replay tool. No fan-out: one generator, two programs.
+
+| Order | Card | Model / effort | Files | Done when |
+|---|---|---|---|---|
+| 1 | **Bulk XGKICK cycles and a bulk run end** (this design's step 1, ER-273's member) | Opus, medium (Ultracode off) | `game_build` `src/lib/vu/ps2_vu1_recomp.cpp` (`Access::xgkickBulk`, `Access::finishBulk`, behind `Ctx::xgkickCycles` / `Ctx::flush`), a switch header (`PS2X_VU1_BULK`), `tools/er139_vu1_replay.cpp` (prints the switch); new patch + `patches/README.md` row; spike section | the proofs of 11.5's card 1 column; offline and live ms written down; the per-run fixed cost measured (trim only if at least 0.15 ms per frame, own switch); LuciDin's yes for default on |
+| 2 | **The tight path, part 1** (step 2) | Opus, high (Ultracode off) | `tools/recomp/vu1recomp/gen.py`, `__main__.py` (the third function, the switch call), `tools/recomp/ER-139_vu1_recomp.md`; `game_build` the switch (`PS2X_VU1_TIGHT` in `ps2_vu1_recomp.h` / `.cpp`), `src/lib/vu/ps2_vu1_tight.h` if copies are needed, `ps2xTest/src/ps2_vu1_fast_tests.cpp` (copied helpers), the replay tool; new patch + README row; spike section | 11.5's card 2 column; `runTight` has no helper call left; old paths' disassembly identical; ms written down; LuciDin's yes |
+| 3 | **The tight path, part 2** (step 3) | Opus, high (Ultracode off; xhigh only if a stub or bookkeeping difference resists a round) | `gen.py` (value homes, exit write-back, sunk bookkeeping, MAC liveness, report lines), `ps2_vu1_tight.h` (by-value `vu1f` forms, `kMac`), the tests; new patch + README row; spike section; this document (section 5.1's invariant: the tight path's form) | 11.5's card 3 column; the loop's per-pass instruction, call and stack counts written down against 11.1; ms written down; LuciDin's yes |
+
+Cards 2 and 3 could be one card; they are split so card 2's measured gain (and whether MSVC's attributes work)
+decides card 3's shape before the large generator change starts.
+
+### 11.7 Risks, highest first
+
+1. **A stub materialises a wrong value** (card 3: the value is in a local, the stub writes it back). Forced
+   bail-outs at every boundary and check mode catch it at once; during development compare at every block
+   boundary, as ER-259 did.
+2. **Sunk bookkeeping off by a pass** (card 3): the budget-stop list puts stubs at every loop position; check mode's
+   bookkeeping-only counter must stay 0 on every run.
+3. **MSVC does not keep the locals in registers, or ignores the inlining attributes** (cards 2-3): the gain is
+   short. Each card measures first (disassembly counts, replay timing) and reports a go / no-go; fallbacks are the
+   copied `__forceinline` helpers and, last, splitting `runTight` into one function per block with the homes passed
+   by reference (more calls: only if measured better).
+4. **The bulk XGKICK loop drifts from `progressXgkick`** (card 1, a second copy of its per-qword body): check mode,
+   the XGKICK check and the mutated captures; the patch names the pair for every PS2Recomp update.
+5. **The compiler changes FP bits** (new helper forms, more inlining): the same IEEE operations under
+   `fenv_access (on)`, `/fp:precise`, SSE2; ER-260's tests compare values and MXCSR bits; LTCG / AVX2 builds stay
+   ER-254's (rerun the VU1 tests there before LTCG goes on).
+6. **Code size and compile time**: a third function per program (about +40,000 instructions for 0x1000) and longer
+   compiles of the generated files (**Unconfirmed**, about +50%); only one path runs, so the instruction cache sees
+   one.
+7. **The estimates miss**: they are judgements from instruction counts and ER-357's shares; each card's offline and
+   live numbers correct them before the next card.
+
+### 11.8 Questions for LuciDin
+
+| # | Question | Settled by |
+|---|---|---|
+| Q11 | A third generated path (`runTight`) beside `runT<false>` / `runT<true>`, rather than changing `runT<true>` in place? (The design assumes yes: the as-shipped-first rule keeps every earlier path switchable.) | LuciDin; card 2 |
+| Q12 | Default on for each new switch (`PS2X_VU1_BULK`, `PS2X_VU1_TIGHT`) after its proofs, as Q8 / ER-260 were? | LuciDin, per card |
+
+### 11.9 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: nothing was built or run; the disassembly is of program 0x1000 only (0x2000, about 7% of runs,
+  has the same structure in the generator's report; its compiled code was not read); the object was the one in the
+  build tree (compiled 29 Nov 23:09), and its match to the current generated source was checked by file times only.
+- **Unconfirmed**: every factor and ms figure in 11.0, 11.3 and 11.4; that about half of each pass is overhead (the
+  1,700-2,000 essential instructions are a count from the helpers' bodies, not a build); that MSVC 14.41 accepts and
+  honours `[[msvc::forceinline_calls]]` / `[[msvc::flatten]]` in a function this size; the compile-time growth; that
+  nothing reached from `finishXgkick` reads VU1 registers (a grep, settled by check mode).
+- **Unofficial**: the tight path, `runTight`, `PS2X_VU1_TIGHT`, `PS2X_VU1_BULK`, `xgkickBulk`, `finishBulk`, value
+  homes, `kMac`, and the block labels quoted from the generator's report.
