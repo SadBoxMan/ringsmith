@@ -6086,7 +6086,7 @@ the waterfall close up (26.3) and the beach sea view (24.3 + GS 25.1) stay at 30
 
 ## 51. ER-273: the XGKICK / GIF write path, same bytes (ER-272 follow-up a, re-scoped by ER-357) (Sat 5 Dec 2026)
 
-Written by ER-273 (Opus 5.5, medium, Ultracode off), Sat 5 Dec 2026, 15:40 to about 20:30 Eastern (LuciDin away about
+Written by ER-273 (Opus 5.5, medium, Ultracode off), Sat 5 Dec 2026, 15:40 to 20:18 Eastern (LuciDin away about
 16:25-20:10); LuciDin drove the live runs (A 15:58, B 16:12, C 16:22). Question (handoff ER-273): make the XGKICK /
 ring write path cheaper with the same bytes in the same order, as-shipped path kept behind a switch; measure the
 game thread at ER-357's dip spots against ER-357's estimate of -1.5 to -3.0 ms per frame.
