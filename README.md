@@ -82,6 +82,8 @@ hardware-float tile raster (`hf`); both are proven bit-identical to Software (re
 | | `software` | Software, the CPU renderer the proofs run against |
 | `PS2X_GS_HW_ARITH` (Hardware only) | unset or `hf` | hardware float where proven, soft float for the rest (the default) |
 | | `sf` | soft float throughout (much slower) |
+| `PS2X_GS_HW_HOST` (Hardware only) | unset or `new` | the GS thread's faster host code (the default, ER-316) |
+| | `old` | the original host code, the same picture |
 
 If the Hardware renderer cannot start (no Vulkan 1.3 device, a start-up self-test difference) or loses its device
 during the run, the game falls back to Software and says so in its log. The start-up log line `[er277] renderer: ...`

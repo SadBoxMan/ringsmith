@@ -1,0 +1,1462 @@
+diff -ruN --binary a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-07 00:43:15.368959300 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-07 00:43:15.408707500 -0500
+@@ -696,6 +696,11 @@
+     endif()
+ endif()
+ 
++# ER-316 local (Ringsmith): the Hardware renderer's host triangle set-up against the shared kernel's, all MXCSR modes
++# (CPU only). Not built by default: cmake --build <dir> --target er316_setup_test
++add_executable(er316_setup_test EXCLUDE_FROM_ALL tools/er316_setup_test.cpp)
++target_include_directories(er316_setup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gpu)
++
+ # ER-257 local (Ringsmith): VU1 run replay (ER-139's capture; links the same ps2_runtime as the game). Not built by
+ # default: cmake --build <dir> --target er139_vu1_replay
+ add_executable(er139_vu1_replay EXCLUDE_FROM_ALL tools/er139_vu1_replay.cpp)
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/er141_gs_thread.h b/ps2xRuntime/include/runtime/gs/er141_gs_thread.h
+--- a/ps2xRuntime/include/runtime/gs/er141_gs_thread.h	2026-12-07 00:43:15.402604400 -0500
++++ b/ps2xRuntime/include/runtime/gs/er141_gs_thread.h	2026-12-07 00:43:15.444738300 -0500
+@@ -45,6 +45,9 @@
+     const char *modeName(Mode mode);
+     // PS2X_GS_THREAD_LAG (1 to 120 VBlanks), read once; default 8.
+     uint32_t lagFromEnv();
++    // ER-316 local: how much must be queued before a sleeping worker is woken (besides a VBlank tick or a waiter):
++    // PS2X_GS_THREAD_WAKE=<KiB> (1 to 4096), else 16 KiB with Software, 256 KiB with Hardware. Returns the KiB chosen.
++    uint32_t setWakeThreshold(bool hardware);
+ 
+     // Ring commands. 0 to 15 are the worker's own; the rest are passed to the executor.
+     enum Cmd : uint32_t
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp
+--- a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp	2026-12-07 00:43:15.397916200 -0500
++++ b/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp	2026-12-07 00:43:15.439587300 -0500
+@@ -44,6 +44,11 @@
+         // when any thread waits for it (waitConsumed); 0 would wake it on every commit, as ER-141 did. Chosen by
+         // in-run A/B (spike 24): same FPS, GS thread CPU about -40 to -60%, process CPU about -20%.
+         constexpr uint64_t kWakeBytes = 16u << 10;
++        // ER-316 local: with the Hardware renderer the GS thread now runs ahead of the game thread, so it empties the ring
++        // and sleeps often (about 150 times a frame at the beach), and the game thread pays for each wake: 256 KiB there
++        // (in-run A / B, spike 54: game thread -0.3 to -0.4 ms per frame, GS thread about -2). Software keeps 16 KiB.
++        constexpr uint64_t kWakeBytesHardware = 256u << 10;
++        std::atomic<uint64_t> g_wakeBytes{kWakeBytes};
+ 
+         inline uint32_t readMxcsrControl()
+         {
+@@ -122,6 +127,19 @@
+         return s_lag;
+     }
+ 
++    // ER-316 local
++    uint32_t setWakeThreshold(bool hardware)
++    {
++        static const long s_env = []() -> long {
++            const char *v = std::getenv("PS2X_GS_THREAD_WAKE");
++            const long n = v ? std::strtol(v, nullptr, 10) : 0;
++            return (n >= 1 && n <= 4096) ? n : 0;
++        }();
++        const uint64_t bytes = s_env ? static_cast<uint64_t>(s_env) << 10 : hardware ? kWakeBytesHardware : kWakeBytes;
++        g_wakeBytes.store(bytes, std::memory_order_relaxed);
++        return static_cast<uint32_t>(bytes >> 10);
++    }
++
+     Worker::~Worker()
+     {
+         stop();
+@@ -254,7 +272,7 @@
+         // ER-231 local: a sleeping worker is woken once enough is queued, at a VBlank tick, or by a waiter
+         // (waitConsumed); in between it sleeps on. Only when it runs changes, never what it runs or in which order.
+         if (m_workerSleeping.load(std::memory_order_seq_cst) &&
+-            (m_pendingUrgent || m_write - m_read.load(std::memory_order_acquire) >= kWakeBytes))
++            (m_pendingUrgent || m_write - m_read.load(std::memory_order_acquire) >= g_wakeBytes.load(std::memory_order_relaxed)))
+         {
+             std::lock_guard<std::mutex> lock(m_waitMutex);
+             if (m_pendingUrgent)
+@@ -354,7 +372,7 @@
+                             w = m_published.load(std::memory_order_seq_cst);
+                             if (m_quit.load(std::memory_order_seq_cst))
+                                 break;
+-                            if (w != r && (w - r >= kWakeBytes || m_kick.load(std::memory_order_seq_cst) ||
++                            if (w != r && (w - r >= g_wakeBytes.load(std::memory_order_relaxed) || m_kick.load(std::memory_order_seq_cst) ||
+                                            m_wakeUrgent.exchange(false, std::memory_order_seq_cst)))
+                                 break;
+                             m_dataCv.wait(lock);
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-07 00:43:15.383883800 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-07 00:43:15.426836100 -0500
+@@ -1486,6 +1486,22 @@
+     {
+         const VkDeviceSize off = stageReserve(bytes);
+         std::memcpy(staging.map + off, data, static_cast<size_t>(bytes));
++        noteStaged(off, bytes); // ER-316 (diagnostic)
+         return off;
+     }
++
++    void VkHost::noteStaged(VkDeviceSize off, VkDeviceSize bytes)
++    {
++        static const bool on = [] {
++            const char *v = std::getenv("PS2X_GS_HW_DRYHASH");
++            return v && v[0] == '1' && dryRun();
++        }();
++        if (!on)
++            return;
++        uint64_t h = 0xCBF29CE484222325ull; // FNV-1a, 64 bits
++        for (VkDeviceSize i = 0; i < bytes; ++i)
++            h = (h ^ staging.map[off + i]) * 0x100000001B3ull;
++        std::fprintf(dryFile(), "H %llu %llu %016llx\n", static_cast<unsigned long long>(off), static_cast<unsigned long long>(bytes),
++                     static_cast<unsigned long long>(h));
++    }
+ }
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-07 00:43:15.379363200 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-07 00:43:15.420270500 -0500
+@@ -132,6 +132,8 @@
+         // queued is finished first and the ring starts again.
+         VkDeviceSize stage(const void *data, VkDeviceSize bytes);
+         VkDeviceSize stageReserve(VkDeviceSize bytes); // aligned to 16
++        // ER-316 (diagnostic): PS2X_GS_HW_DRYHASH=1 in a dry run writes a hash of the bytes staged at `off` to its file
++        void noteStaged(VkDeviceSize off, VkDeviceSize bytes);
+         static uint32_t groupsFor(uint64_t items, uint32_t local = 64u, uint32_t maxGroups = 4096u);
+         void printTiming(); // ER-278: PS2X_GS_HW_TIMING summary (er277_vk.cpp)
+         void printProfile(); // ER-305: PS2X_GS_HW_CMDPROF summary (er277_vk.cpp)
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gpu/er316_host.h b/ps2xRuntime/src/lib/gs/gpu/er316_host.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er316_host.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er316_host.h	2026-12-07 00:43:15.444738300 -0500
+@@ -0,0 +1,143 @@
++// ER-316 local (Ringsmith): cheaper host work for the Hardware GS renderer's GS thread, the same results
++// (docs/recomp_spike.md section 54). Used by gs_gpu_backend.cpp and tools/er316_setup_test.cpp.
++//
++// PS2X_GS_HW_HOST (Unofficial switch name): unset or `new` (default), `old` (the original host code), `check` (the new
++// code, with every result also computed by the original code and compared; the first mismatches are printed).
++#ifndef ER316_HOST_H
++#define ER316_HOST_H
++
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <emmintrin.h>
++#include <smmintrin.h>
++
++namespace er316
++{
++    using Pages = std::array<uint64_t, 8>; // one bit per 8 KiB page of local memory
++
++    inline __m128i ld(const uint64_t *p) { return _mm_loadu_si128(reinterpret_cast<const __m128i *>(p)); }
++    inline void st(uint64_t *p, __m128i v) { _mm_storeu_si128(reinterpret_cast<__m128i *>(p), v); }
++
++    inline bool anyAnd(const Pages &a, const Pages &b)
++    {
++        __m128i o = _mm_and_si128(ld(&a[0]), ld(&b[0]));
++        o = _mm_or_si128(o, _mm_and_si128(ld(&a[2]), ld(&b[2])));
++        o = _mm_or_si128(o, _mm_and_si128(ld(&a[4]), ld(&b[4])));
++        o = _mm_or_si128(o, _mm_and_si128(ld(&a[6]), ld(&b[6])));
++        return _mm_testz_si128(o, o) == 0;
++    }
++    inline void orInto(Pages &d, const Pages &s)
++    {
++        for (size_t i = 0; i < 8u; i += 2u)
++            st(&d[i], _mm_or_si128(ld(&d[i]), ld(&s[i])));
++    }
++
++    // ---- the triangle set-up (gs_exact_kernel.h's gsk_triSetup) with the host CPU's own SSE arithmetic ---------------
++    //
++    // gsk_triSetup computes every step in gs_softfloat.h, which reproduces x86 SSE scalar arithmetic under the
++    // primitive's MXCSR bit for bit (ER-276: 13.19 G cases against the host CPU in every mode). On the GS thread the
++    // MXCSR is the primitive's own (the record takes it from this thread), so the SSE instructions themselves give the
++    // same bits. Returns false, with nothing decided, when that does not hold and the caller must use gsk_triSetup:
++    // this thread's rounding mode, FTZ or DAZ is not the record's, an exception is unmasked, or a NaN appears anywhere
++    // (every coordinate reaches the denominator, so a NaN shows there): a NaN's payload depends on the operand order,
++    // which the compiler may pick for a commutative operation.
++    inline __m128 f32(uint32_t bits) { return _mm_castsi128_ps(_mm_cvtsi32_si128(static_cast<int>(bits))); }
++    inline uint32_t b32(__m128 v) { return static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_castps_si128(v))); }
++    inline bool lt(__m128 a, __m128 b) { return (_mm_movemask_ps(_mm_cmplt_ss(a, b)) & 1) != 0; }
++    inline int32_t clampInt(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : (v > hi ? hi : v); }
++    inline bool eq64(uint64_t a, uint64_t b)
++    {
++        const __m128d x = _mm_castsi128_pd(_mm_cvtsi64_si128(static_cast<long long>(a)));
++        const __m128d y = _mm_castsi128_pd(_mm_cvtsi64_si128(static_cast<long long>(b)));
++        return (_mm_movemask_pd(_mm_cmpeq_sd(x, y)) & 1) != 0;
++    }
++
++    template <class Tri, class State, class Vtx>
++    inline bool triSetup(const State &S, const Vtx &v0, const Vtx &v1, const Vtx &v2, Tri &T)
++    {
++        const uint32_t csr = _mm_getcsr();
++        if (((csr ^ S.mx) & 0xE040u) != 0u || (csr & 0x1F80u) != 0x1F80u)
++            return false;
++        const __m128 ofx = _mm_cvtsi32_ss(_mm_setzero_ps(), S.ofx);
++        const __m128 ofy = _mm_cvtsi32_ss(_mm_setzero_ps(), S.ofy);
++        const __m128 fx0 = _mm_sub_ss(f32(v0.x), ofx), fy0 = _mm_sub_ss(f32(v0.y), ofy);
++        const __m128 fx1 = _mm_sub_ss(f32(v1.x), ofx), fy1 = _mm_sub_ss(f32(v1.y), ofy);
++        const __m128 fx2 = _mm_sub_ss(f32(v2.x), ofx), fy2 = _mm_sub_ss(f32(v2.y), ofy);
++        const __m128 e0x = _mm_sub_ss(fy1, fy2), e0y = _mm_sub_ss(fx2, fx1);
++        const __m128 e1x = _mm_sub_ss(fy2, fy0), e1y = _mm_sub_ss(fx0, fx2);
++        const __m128 denom = _mm_add_ss(_mm_mul_ss(_mm_sub_ss(fy0, fy2), e0y), _mm_mul_ss(e1y, e0x));
++        if ((_mm_movemask_ps(_mm_cmpunord_ss(denom, denom)) & 1) != 0)
++            return false;
++        const __m128 z = _mm_setzero_ps();
++        const __m128 mnx = _mm_min_ss(fx2, _mm_min_ss(fx1, fx0)), mxx = _mm_max_ss(fx2, _mm_max_ss(fx1, fx0));
++        const __m128 mny = _mm_min_ss(fy2, _mm_min_ss(fy1, fy0)), mxy = _mm_max_ss(fy2, _mm_max_ss(fy1, fy0));
++        T.minX = clampInt(_mm_cvttss_si32(_mm_floor_ss(z, mnx)), S.scX0, S.scX1);
++        T.maxX = clampInt(_mm_cvttss_si32(_mm_ceil_ss(z, mxx)), S.scX0, S.scX1);
++        T.minY = clampInt(_mm_cvttss_si32(_mm_floor_ss(z, mny)), S.scY0, S.scY1);
++        T.maxY = clampInt(_mm_cvttss_si32(_mm_ceil_ss(z, mxy)), S.scY0, S.scY1);
++        T.fx2 = b32(fx2);
++        T.fy2 = b32(fy2);
++        T.e0x = b32(e0x);
++        T.e0y = b32(e0y);
++        T.e1x = b32(e1x);
++        T.e1y = b32(e1y);
++        const __m128 absDenom = f32(b32(denom) & 0x7FFFFFFFu);
++        T.valid = lt(absDenom, f32(0x3A83126Fu)) ? 0u : 1u;                 // GSK_F_MIN_DENOM
++        T.winding = lt(denom, z) ? 0xBF800000u : 0x3F800000u;               // GSK_F_MONE / GSK_F_ONE
++        T.inv = b32(_mm_div_ss(f32(0x3F800000u), absDenom));
++        const bool ex = S.er270 != 0u;
++        T.exR = (ex && v0.r == v1.r && v1.r == v2.r) ? 1u : 0u;
++        T.exG = (ex && v0.g == v1.g && v1.g == v2.g) ? 1u : 0u;
++        T.exB = (ex && v0.b == v1.b && v1.b == v2.b) ? 1u : 0u;
++        T.exA = (ex && v0.a == v1.a && v1.a == v2.a) ? 1u : 0u;
++        T.exF = (ex && v0.fog == v1.fog && v1.fog == v2.fog) ? 1u : 0u;
++        T.exZ = (ex && eq64(v0.z, v1.z) && eq64(v1.z, v2.z)) ? 1u : 0u;
++        return true;
++    }
++
++    // ---- the 8 x 8 block counters of a pass (uint16, at most the block cap, far below 32,768) ------------------------
++    // The caller's array has 8 entries of padding after the last row (eight counters are read and written at a time,
++    // those outside the row's range unchanged).
++    inline __m128i laneMask(uint32_t n) // the first n (0..8) of eight 16-bit lanes
++    {
++        alignas(16) static const uint16_t t[16] = {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0, 0, 0, 0, 0};
++        return _mm_loadu_si128(reinterpret_cast<const __m128i *>(t + 8u - n));
++    }
++    // any counter of [p, p + n) at or above `cap`?
++    inline bool rowReaches(const uint16_t *p, uint32_t n, uint32_t cap)
++    {
++        const __m128i lim = _mm_set1_epi16(static_cast<short>(cap - 1u));
++        for (; n != 0u; p += 8)
++        {
++            const uint32_t k = n < 8u ? n : 8u;
++            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
++            if (_mm_movemask_epi8(_mm_and_si128(_mm_cmpgt_epi16(v, lim), laneMask(k))) != 0)
++                return true;
++            n -= k;
++        }
++        return false;
++    }
++    // adds one to every counter of [p, p + n); `mx` keeps the largest lane values seen
++    inline void rowAdd(uint16_t *p, uint32_t n, __m128i &mx)
++    {
++        for (; n != 0u; p += 8)
++        {
++            const uint32_t k = n < 8u ? n : 8u;
++            const __m128i m = laneMask(k);
++            const __m128i v = _mm_sub_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p)), m); // - (-1)
++            _mm_storeu_si128(reinterpret_cast<__m128i *>(p), v);
++            mx = _mm_max_epi16(mx, _mm_and_si128(v, m));
++            n -= k;
++        }
++    }
++    inline uint32_t maxLane(__m128i v)
++    {
++        v = _mm_max_epi16(v, _mm_srli_si128(v, 8));
++        v = _mm_max_epi16(v, _mm_srli_si128(v, 4));
++        v = _mm_max_epi16(v, _mm_srli_si128(v, 2));
++        return static_cast<uint32_t>(_mm_extract_epi16(v, 0));
++    }
++}
++
++#endif
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-07 00:43:15.374357700 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-07 00:43:15.414238600 -0500
+@@ -38,11 +38,13 @@
+ #include "runtime/gs/ps2_gs_common.h"
+ #include "runtime/gs/ps2_gs_memory.h"
+ #include "er277_vk.h"
++#include "er316_host.h" // ER-316 local: cheaper host work on the GS thread
+ #include "gs_softfloat.h"
+ 
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <bit>
+ #include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+@@ -51,6 +53,11 @@
+ #include <sstream>
+ #include <string>
+ #include <vector>
++#if defined(_MSC_VER)
++#include <intrin.h>
++#else
++#include <x86intrin.h>
++#endif
+ 
+ namespace er277
+ {
+@@ -319,6 +326,64 @@
+             return r;
+         }
+ 
++        // ER-316: rectInfo for a valid psm, with the last answer kept: the answer depends only on the format, the base,
++        // the width and the page cells the rectangle spans, and consecutive primitives mostly span the same cells. In a
++        // row of cells the pages are one run (each cell's page and, when the base is not page aligned, the next).
++        struct RectMemo
++        {
++            uint64_t k0 = ~0ull, k1 = ~0ull;
++            RectInfo r{};
++            const RectInfo &get(uint32_t psm, uint32_t block, uint32_t bw, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1)
++            {
++                HostAddr h;
++                const uint32_t sw = h.gsk_pageW(psm) == 128u ? 7u : 6u;
++                const uint32_t ph = h.gsk_pageH(psm);
++                const uint32_t sh = ph == 128u ? 7u : ph == 64u ? 6u : 5u;
++                const uint32_t px0 = x0 >> sw, px1 = x1 >> sw, py0 = y0 >> sh, py1 = y1 >> sh;
++                if (((px0 | px1 | py0 | py1) >> 16) != 0u || psm > 0xFFu || bw > 0xFFFFFFu)
++                {
++                    k0 = k1 = ~0ull;
++                    r = rectInfo(psm, block, bw, x0, x1, y0, y1);
++                    return r;
++                }
++                const uint64_t a = psm | (static_cast<uint64_t>(block) << 8) | (static_cast<uint64_t>(bw) << 40);
++                const uint64_t b = px0 | (static_cast<uint64_t>(px1) << 16) | (static_cast<uint64_t>(py0) << 32) |
++                                   (static_cast<uint64_t>(py1) << 48);
++                if (a == k0 && b == k1)
++                    return r;
++                k0 = a;
++                k1 = b;
++                const uint64_t perRow = (static_cast<uint64_t>(bw * 64u)) >> sw;
++                const uint64_t base = block / 32u;
++                const uint64_t pMin = base + py0 * perRow + px0, pMax = base + py1 * perRow + px1;
++                r.disjoint = px1 < perRow && (pMax - pMin + 1u) <= kPages;
++                r.pMin = static_cast<int64_t>(pMin);
++                r.pMax = static_cast<int64_t>(pMax);
++                if (static_cast<uint64_t>(py1 - py0 + 1u) * (px1 - px0 + 1u) >= kPages)
++                {
++                    r.pages.fill(~0ull);
++                    return r;
++                }
++                r.pages.fill(0ull);
++                const uint32_t len = px1 - px0 + (((block % 32u) == 0u && alignedNoSpill()) ? 1u : 2u);
++                for (uint64_t row = pMin; row <= base + py1 * perRow + px0; row += perRow)
++                {
++                    for (uint32_t i = 0; i < len; ++i)
++                    {
++                        const uint32_t p = static_cast<uint32_t>((row + i) % kPages);
++                        r.pages[p >> 6] |= 1ull << (p & 63u);
++                    }
++                    if (perRow == 0u)
++                        break;
++                }
++                return r;
++            }
++        };
++        bool sameRect(const RectInfo &a, const RectInfo &b)
++        {
++            return a.disjoint == b.disjoint && a.pages == b.pages && a.pMin == b.pMin && a.pMax == b.pMax;
++        }
++
+         // ER-278: the largest coordinate wrapTextureCoordinate can return (gsk_wrap), or UINT32_MAX for any
+         uint32_t texMax(int32_t size, uint32_t mode, uint32_t rmin, uint32_t rmax)
+         {
+@@ -487,32 +552,56 @@
+             kHtSnap,     // the presenter's page snapshot (on the GS thread)
+             kHtPresent,  // its completion (on the presenter's thread: the wait and the copy out)
+             kHtOther,    // Initialize, Reset, ReadVram / WriteVram, SnapshotVram, capture state, the host mirror sync
++            // ER-316: the rest of a draw and of a pass, split (kHtDraw / kHtPass keep what is left)
++            kHtPages,    // of a draw: the frame / Z / texture page sets
++            kHtTrack,    // of a draw: the pass tests, the admission, the record copy, the page states (markGpu)
++            kHtBin,      // of a draw: the tile lists and the 8 x 8 block counters
++            kHtStage,    // of a pass: the blob built and staged
++            kHtSubmit,   // of a pass / FINISH: vkQueueSubmit
+             kHtCount
+         };
+         const char *const kHtNames[kHtCount] = {"draw",  "record", "setup", "pass",  "clut",     "upload",  "copy",
+-                                                "l2h",   "consume", "clear", "flush", "snapshot", "present", "other"};
+-        bool hostTimeOn()
+-        {
+-            static const bool on = [] {
+-                const char *v = std::getenv("PS2X_GS_HW_HOSTTIME");
+-                return v && v[0] == '1';
++                                                "l2h",   "consume", "clear", "flush", "snapshot", "present", "other",
++                                                "pages", "track", "bin", "stage", "submit"};
++        // ER-316: read once at program start (a function-local static costs a guard test per call)
++        const bool g_hostTimeOn = [] {
++            const char *v = std::getenv("PS2X_GS_HW_HOSTTIME");
++            return v && v[0] == '1';
++        }();
++        inline bool hostTimeOn() { return g_hostTimeOn; }
++        // ER-316 (diagnostic): PS2X_GS_HW_HOSTTIME_EVERY=<s> (with PS2X_GS_HW_HOSTTIME=1) prints an [er316] line with the
++        // GS thread's host time by kind every <s> seconds, at a FINISH (closing the window skips the line at shutdown)
++        double hostTimeEvery()
++        {
++            static const double s = [] {
++                const char *v = std::getenv("PS2X_GS_HW_HOSTTIME_EVERY");
++                return v ? std::atof(v) : 0.0;
+             }();
+-            return on;
++            return s;
+         }
+         struct HostTimes
+         {
+-            std::atomic<uint64_t> ns[kHtCount]{}, waitNs[kHtCount]{}, calls[kHtCount]{};
++            std::atomic<uint64_t> ns[kHtCount]{}, waitNs[kHtCount]{}, calls[kHtCount]{}; // ER-316: ns holds TSC ticks
+         };
+         HostTimes &hostTimes()
+         {
+             static HostTimes t;
+             return t;
+         }
+-        uint64_t htNow()
++        // ER-316: the time stamp counter (a few ns per read, against about 25 for the steady clock: with the split there
++        // are ten reads per primitive); htMsPerTick converts, from both clocks' advance since program start
++        uint64_t htNow() { return __rdtsc(); }
++        uint64_t htSteadyNs()
+         {
+             return static_cast<uint64_t>(
+                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+         }
++        const uint64_t g_htTick0 = __rdtsc(), g_htNs0 = htSteadyNs();
++        double htMsPerTick()
++        {
++            const double ticks = static_cast<double>(__rdtsc() - g_htTick0), ns = static_cast<double>(htSteadyNs() - g_htNs0);
++            return ticks > 0.0 ? ns / ticks / 1.0e6 : 0.0;
++        }
+         struct HtFrame
+         {
+             uint32_t cat;
+@@ -570,6 +659,21 @@
+             bool m_on;
+         };
+ 
++        // ER-316 (diagnostic): what ran since the enclosing call's last mark counts for `cat`
++        inline void htLap(uint32_t cat)
++        {
++            if (!hostTimeOn() || t_htDepth <= 0 || t_htDepth > kHtDepth)
++                return;
++            const uint64_t now = htNow(), w = VkHost::threadWaitNs();
++            HtFrame &f = t_ht[t_htDepth - 1];
++            HostTimes &T = hostTimes();
++            T.ns[cat].fetch_add(now - f.t0, std::memory_order_relaxed);
++            T.waitNs[cat].fetch_add(w - f.w0, std::memory_order_relaxed);
++            T.calls[cat].fetch_add(1u, std::memory_order_relaxed);
++            f.t0 = now;
++            f.w0 = w;
++        }
++
+         // ER-280: PS2X_GS_HW_SUBMIT (Unofficial switch name): `early` (default) or `sync` (ER-279's: passes close only at
+         // sync points, the presenter's page snapshot waits for the GPU on the GS thread)
+         bool submitEarlyFromEnv()
+@@ -704,9 +808,28 @@
+             std::vector<uint32_t> touched;            // tiles with a list
+             std::vector<uint16_t> blocks;             // per 8 x 8 block: primitives whose box overlaps it
+             std::vector<uint32_t> touchedBlocks;
++            uint32_t bkX0 = ~0u, bkX1 = 0, bkY0 = ~0u, bkY1 = 0; // ER-316: the blocks submitTri counted lie in this rectangle
+         };
+         PassState m_pass;
+         void submitTile(const uint32_t *rec96);
++        // ER-316: PS2X_GS_HW_HOST (Unofficial): the GS thread's host code
++        enum class HostCode : uint8_t
++        {
++            Old,   // the original (patches 27-41)
++            New,   // ER-316's (default)
++            Check, // ER-316's, each result also computed by the original code and compared
++        };
++        HostCode m_hostCode = HostCode::New;
++        bool m_passLog = false;
++        RectMemo m_memoF, m_memoZ, m_memoT;
++        uint64_t m_chkTri = 0, m_chkRect = 0, m_chkBlock = 0, m_chkMark = 0, m_chkBlob = 0, m_chkBad = 0, m_softSetups = 0;
++        bool submitTri(uint32_t *rec128);          // a triangle into the open pass; false: nothing done, submitTile takes it
++        void clearBlocks();                        // the block counters of the pass that ends
++        void fillBlob(uint32_t *out, uint32_t n);  // a pass's blob, every word written once
++        void hostCheck(bool same, const char *what);
++        void hostTimeWindow();                     // the periodic host-time line
++        uint64_t m_htWinNs = 0;
++        uint64_t m_htWinTicks[kHtCount]{}, m_htWinWait[kHtCount]{};
+         void flushPass(uint32_t reason);
+         void passWrites(const std::array<uint64_t, 8> &pages, uint32_t reason); // a transfer / clear inside a pass
+         void passEvent(bool clut, const std::array<uint64_t, 8> &pages);       // a CLUT load / TEXFLUSH inside a pass
+@@ -881,6 +1004,8 @@
+         };
+         mutable Stats m_st{};
+         Stats m_winBase{}; // ER-323: m_st at the start of the command profile's window (PS2X_GS_HW_CMDPROF_EVERY)
++        Stats m_htWinBase{}; // ER-316: m_st at the start of the host-time window
++        uint64_t m_htWinFinish = 0, m_finishes = 0;
+         std::string windowLine();
+     };
+ 
+@@ -900,7 +1025,7 @@
+             double total = 0.0;
+             for (uint32_t c = 0; c < kHtCount; ++c)
+             {
+-                const double ms = static_cast<double>(T.ns[c].load()) / 1.0e6;
++                const double ms = static_cast<double>(T.ns[c].load()) * htMsPerTick(); // ER-316
+                 total += ms;
+                 if (T.calls[c].load() != 0u)
+                     s << " " << kHtNames[c] << " " << ms << " [" << static_cast<double>(T.waitNs[c].load()) / 1.0e6 << "] "
+@@ -909,6 +1034,10 @@
+             s << " total " << total;
+             std::cerr << s.str() << std::endl;
+         }
++        if (m_hostCode == HostCode::Check) // ER-316
++            std::cerr << "[er316] check: triangle set-ups " << m_chkTri << " (soft float instead " << m_softSetups << "), page sets "
++                      << m_chkRect << ", block counters " << m_chkBlock << ", page states " << m_chkMark << ", pass blobs " << m_chkBlob
++                      << "; mismatches " << m_chkBad << std::endl;
+         if (m_fallback || m_vk.lost())
+         {
+             // ER-280: nothing is read back from a lost device
+@@ -1099,6 +1228,44 @@
+     void GSGpuBackend::markGpu(const std::array<uint64_t, 8> &pages)
+     {
+         recNoteWrite(pages); // ER-278
++        if (m_hostCode != HostCode::Old)
++        {
++            // ER-316: only the pages set (the loop below tests all 512 for every primitive)
++            std::array<uint8_t, kPages> page0;
++            uint32_t host0 = 0u, gpu0 = 0u;
++            if (m_hostCode == HostCode::Check)
++            {
++                page0 = m_page;
++                host0 = m_hostNewer;
++                gpu0 = m_gpuNewer;
++            }
++            for (uint32_t i = 0; i < 8u; ++i)
++                for (uint64_t w = pages[i]; w != 0u; w &= w - 1u)
++                {
++                    const uint32_t p = 64u * i + static_cast<uint32_t>(std::countr_zero(w));
++                    if (m_page[p] == kHostNewer)
++                        --m_hostNewer;
++                    if (m_page[p] != kGpuNewer)
++                        ++m_gpuNewer;
++                    m_page[p] = kGpuNewer;
++                }
++            if (m_hostCode == HostCode::Check)
++            {
++                for (uint32_t p = 0; p < kPages; ++p)
++                    if ((pages[p >> 6] >> (p & 63u)) & 1ull)
++                    {
++                        if (page0[p] == kHostNewer)
++                            --host0;
++                        if (page0[p] == kGpuNewer)
++                            --gpu0;
++                        ++gpu0;
++                        page0[p] = kGpuNewer;
++                    }
++                ++m_chkMark;
++                hostCheck(page0 == m_page && host0 == m_hostNewer && gpu0 == m_gpuNewer, "page states (markGpu)");
++            }
++            return;
++        }
+         for (uint32_t p = 0; p < kPages; ++p)
+             if ((pages[p >> 6] >> (p & 63u)) & 1ull)
+             {
+@@ -1113,6 +1280,44 @@
+     void GSGpuBackend::markHost(const std::array<uint64_t, 8> &pages)
+     {
+         recNoteWrite(pages); // ER-278
++        if (m_hostCode != HostCode::Old)
++        {
++            // ER-316: only the pages set (the loop below tests all 512 for every primitive)
++            std::array<uint8_t, kPages> page0;
++            uint32_t host0 = 0u, gpu0 = 0u;
++            if (m_hostCode == HostCode::Check)
++            {
++                page0 = m_page;
++                host0 = m_hostNewer;
++                gpu0 = m_gpuNewer;
++            }
++            for (uint32_t i = 0; i < 8u; ++i)
++                for (uint64_t w = pages[i]; w != 0u; w &= w - 1u)
++                {
++                    const uint32_t p = 64u * i + static_cast<uint32_t>(std::countr_zero(w));
++                    if (m_page[p] == kGpuNewer)
++                        --m_gpuNewer;
++                    if (m_page[p] != kHostNewer)
++                        ++m_hostNewer;
++                    m_page[p] = kHostNewer;
++                }
++            if (m_hostCode == HostCode::Check)
++            {
++                for (uint32_t p = 0; p < kPages; ++p)
++                    if ((pages[p >> 6] >> (p & 63u)) & 1ull)
++                    {
++                        if (page0[p] == kHostNewer)
++                            --host0;
++                        if (page0[p] == kGpuNewer)
++                            --gpu0;
++                        ++host0;
++                        page0[p] = kHostNewer;
++                    }
++                ++m_chkMark;
++                hostCheck(page0 == m_page && host0 == m_hostNewer && gpu0 == m_gpuNewer, "page states (markHost)");
++            }
++            return;
++        }
+         for (uint32_t p = 0; p < kPages; ++p)
+             if ((pages[p >> 6] >> (p & 63u)) & 1ull)
+             {
+@@ -1245,9 +1450,7 @@
+             Q.tileArea[ti] = 0u;
+         }
+         Q.touched.clear();
+-        for (uint32_t b : Q.touchedBlocks)
+-            Q.blocks[b] = 0u;
+-        Q.touchedBlocks.clear();
++        clearBlocks(); // ER-316: submitTile's list of blocks, or submitTri's rectangle
+         Q.recs.clear();
+         Q.cands.clear();
+         Q.candPix.clear();
+@@ -1498,6 +1701,15 @@
+                                 "snapshot is waited for on the presenter's thread)"
+                               : "sync (ER-279: passes close at sync points only; the presenter's snapshot waits on the GS thread)") +
+                "\n";
++        // ER-316: the GS thread's host code (Unofficial switch name PS2X_GS_HW_HOST)
++        if (const char *hc = std::getenv("PS2X_GS_HW_HOST"))
++            m_hostCode = std::strcmp(hc, "old") == 0 ? HostCode::Old : std::strcmp(hc, "check") == 0 ? HostCode::Check : HostCode::New;
++        m_passLog = passLog();
++        log += std::string("[er316] GS-thread host code: ") +
++               (m_hostCode == HostCode::Old   ? "original (PS2X_GS_HW_HOST=old)"
++                : m_hostCode == HostCode::New ? "new"
++                                              : "new, check mode (each result compared with the original code's)") +
++               "\n";
+         m_engine = std::make_unique<GSCpuBackend>();
+         m_engine->Er276SetMode(GSCpuBackend::Er276Mode::Kernel);
+         m_engine->Er277SetDirtyPages(&m_engineDirty);
+@@ -1637,7 +1849,7 @@
+             return;
+         }
+         // ER-278: on the GPU, from the same record the CPU kernel draws (this thread's MXCSR)
+-        uint32_t rec[96];
++        alignas(16) uint32_t rec[kPrimWords]; // ER-316: room for the whole pass record (the original used 96 words)
+         {
+             HtScope htr(kHtRecord); // ER-280
+             m_engine->Er278Record(batch, rec);
+@@ -1645,7 +1857,10 @@
+         pushHostPages();
+         ensureGpuCache();
+         if (m_drawMode == DrawMode::Gpu)
+-            submitTile(rec); // ER-279: into the open pass, or ER-278's per-primitive path
++        {
++            if (m_hostCode == HostCode::Old || !submitTri(rec)) // ER-316
++                submitTile(rec); // ER-279: into the open pass, or ER-278's per-primitive path
++        }
+         else
+             markGpu(recordDraw(rec, m_drawMode == DrawMode::Ordered));
+         if (batch.state.prim.tme)
+@@ -1960,6 +2175,7 @@
+         std::array<uint64_t, 8> written{};
+         for (size_t i = 0; i < 8u; ++i)
+             written[i] = rf.pages[i] | rz.pages[i];
++        htLap(kHtPages); // ER-316 (diagnostic)
+         if (!boxOk || !fOk || !zOk || !disjoint || anyBit(rf.pages, rz.pages) || (texReads && anyBit(tp, written)))
+         {
+             // ER-278's per-primitive path: the ordered path, or one pixel per invocation where it proves that
+@@ -2088,7 +2304,7 @@
+             {
+                 Q.lists.resize(kTiles);
+                 Q.tileArea.assign(kTiles, 0u);
+-                Q.blocks.assign(static_cast<size_t>(kBlocksX) * kBlocksX, 0u);
++                Q.blocks.assign(static_cast<size_t>(kBlocksX) * kBlocksX + 8u, 0u); // ER-316: + 8 (er316::rowAdd)
+             }
+             Q.open = true;
+             Q.k0 = k0;
+@@ -2156,12 +2372,15 @@
+         w[119] = static_cast<uint32_t>(y0);
+         w[120] = static_cast<uint32_t>(y1);
+         w[121] = hfCls; // ER-281
++        if (VkHost::dryRun())
++            w[0] &= ~0x3Fu; // ER-316 (diagnostic): MXCSR's status flags, which nothing reads, out of the compared stream
+         if (m_arithHf)
+         {
+             if (Q.hfMode == 0u)
+                 Q.hfMode = hfModeCls;
+             ++(hfCls != 0u ? m_st.hfPrims : m_st.hfNot);
+         }
++        htLap(kHtTrack); // ER-316 (diagnostic)
+         for (uint32_t ty = ty0; ty <= ty1; ++ty)
+             for (uint32_t tx = tx0; tx <= tx1; ++tx)
+             {
+@@ -2188,7 +2407,402 @@
+         Q.entries += nTiles;
+         Q.boxPixels += boxPix;
+         ++m_st.tilePrims;
++        htLap(kHtBin); // ER-316 (diagnostic)
+         markGpu(written); // the pages it may write (and the record's freshness for what follows)
++        htLap(kHtTrack); // ER-316 (diagnostic)
++    }
++
++    // ---- ER-316: the same work for a triangle, cheaper ----------------------------------------------------------------
++
++    void GSGpuBackend::hostCheck(bool same, const char *what)
++    {
++        if (!same && m_chkBad++ < 20u)
++            std::cerr << "[er316] MISMATCH: " << what << " (draw " << m_st.draws << ", pass " << m_st.passes << ")" << std::endl;
++    }
++
++    // submitTile's triangle case, decision by decision the same: the set-up by the CPU's own arithmetic
++    // (er316::triSetup), the page sets from RectMemo, the page-set tests two words at a time, the block counters eight
++    // at a time (and their bound only tested when the pass's largest counter says some block could be over it), the
++    // record built in the caller's buffer and copied once. Whatever submitTile would not put into a pass, and everything
++    // with the pass log on, returns false before anything changes.
++    bool GSGpuBackend::submitTri(uint32_t *rec)
++    {
++        static_assert(alignof(HostAddr::GskVtx) <= 8u && (54u * 4u) % 8u == 0u, "the record's vertices are aligned in place");
++        const HostAddr::GskState &S = *reinterpret_cast<const HostAddr::GskState *>(rec);
++        const HostAddr::GskVtx *V = reinterpret_cast<const HostAddr::GskVtx *>(rec + 54u);
++        const uint32_t t = S.primType;
++        if ((t != GS_PRIM_TRIANGLE && t != GS_PRIM_TRISTRIP && t != GS_PRIM_TRIFAN) || m_passLog)
++            return false;
++        const bool check = m_hostCode == HostCode::Check;
++        HostAddr h;
++        HostAddr::GskTri T;
++        htLap(kHtDraw);
++        if (!er316::triSetup(S, V[0], V[1], V[2], T))
++        {
++            T = h.gsk_triSetup(S, V[0], V[1], V[2]);
++            ++m_softSetups;
++        }
++        else if (check)
++        {
++            const HostAddr::GskTri T0 = h.gsk_triSetup(S, V[0], V[1], V[2]);
++            ++m_chkTri;
++            hostCheck(std::memcmp(&T0, &T, sizeof(T)) == 0, "triangle set-up");
++        }
++        htLap(kHtSetup);
++        if (T.valid == 0u || T.maxX < T.minX || T.maxY < T.minY)
++        {
++            ++m_st.drawsEmpty;
++            return true;
++        }
++        const int32_t x0 = T.minX, x1 = T.maxX, y0 = T.minY, y1 = T.maxY;
++        const uint32_t ux0 = static_cast<uint32_t>(x0), ux1 = static_cast<uint32_t>(x1);
++        const uint32_t uy0 = static_cast<uint32_t>(y0), uy1 = static_cast<uint32_t>(y1);
++        const bool zte = ((S.test >> 16) & 1u) != 0u;
++        const uint32_t ztest = zte ? ((S.test >> 17) & 3u) : 1u;
++        const bool zUsed = ztest >= 2u || (zte && S.zmask == 0u);
++        const bool zPages = m_zPagesZte ? zte : zUsed;
++        const bool fOk = S.fpsm == GS_PSM_CT32 || S.fpsm == GS_PSM_CT24 || S.fpsm == GS_PSM_CT16 || S.fpsm == GS_PSM_CT16S;
++        const bool zOk = !zte || S.zpsm == GS_PSM_Z32 || S.zpsm == GS_PSM_Z24 || S.zpsm == GS_PSM_Z16 || S.zpsm == GS_PSM_Z16S;
++        if (x0 < 0 || y0 < 0 || x1 >= 2048 || y1 >= 2048 || !fOk || !zOk)
++            return false;
++        static const RectInfo none{};
++        const RectInfo &rf = m_memoF.get(S.fpsm, S.fbp, S.fbw, ux0, ux1, uy0, uy1);
++        const RectInfo &rz = zPages ? m_memoZ.get(S.zpsm, S.zbp, S.fbw, ux0, ux1, uy0, uy1) : none;
++        if (!rf.disjoint || (zPages && !rz.disjoint))
++            return false;
++        const bool texReads = S.tme != 0u && h.gsk_psmValid(S.tpsm);
++        static const er316::Pages all = [] {
++            er316::Pages p;
++            p.fill(~0ull);
++            return p;
++        }();
++        const er316::Pages *tpp = &none.pages;
++        if (texReads)
++        {
++            const uint32_t um = texMax(S.texW, S.wrapU, S.minU, S.maxU);
++            const uint32_t vm = texMax(S.texH, S.wrapV, S.minV, S.maxV);
++            tpp = (um == UINT32_MAX || vm == UINT32_MAX) ? &all : &m_memoT.get(S.tpsm, S.tbp0, S.tbw, 0u, um, 0u, vm).pages;
++            if (check && tpp != &all)
++            {
++                ++m_chkRect;
++                hostCheck(sameRect(m_memoT.r, rectInfo(S.tpsm, S.tbp0, S.tbw, 0u, um, 0u, vm)), "texture page set");
++            }
++        }
++        const er316::Pages &tp = *tpp;
++        if (check)
++        {
++            m_chkRect += 1u + (zPages ? 1u : 0u);
++            hostCheck(sameRect(rf, rectInfo(S.fpsm, S.fbp, S.fbw, ux0, ux1, uy0, uy1)), "frame page set");
++            hostCheck(!zPages || sameRect(rz, rectInfo(S.zpsm, S.zbp, S.fbw, ux0, ux1, uy0, uy1)), "Z page set");
++        }
++        er316::Pages written = rf.pages;
++        er316::orInto(written, rz.pages);
++        if (er316::anyAnd(rf.pages, rz.pages) || (texReads && er316::anyAnd(tp, written)))
++            return false;
++        htLap(kHtPages);
++
++        // the set-up's 19 words and a zero (submitTile's setup[20])
++        static_assert(sizeof(T) == 19u * 4u, "GskTri is 19 words (gs_common.glsl er279_tri)");
++        std::memcpy(rec + 96u, &T, sizeof(T));
++        rec[115] = 0u;
++        const uint32_t *setup = rec + 96u;
++        uint32_t hfCls = 0u, hfModeCls = 0u; // ER-281's rule, as in submitTile
++        if (m_arithHf)
++        {
++            const uint32_t rc = (S.mx >> 13) & 3u;
++            if ((S.mx & 0x8040u) == 0u && (rc == 0u || rc == 3u))
++                hfModeCls = rc == 0u ? 1u : 2u;
++            auto in32 = [](uint32_t b) {
++                const uint32_t e = (b >> 23) & 0xFFu;
++                return (b & 0x7FFFFFFFu) == 0u || (e >= 27u && e <= 227u);
++            };
++            auto in64 = [](uint64_t b) {
++                const uint32_t e = static_cast<uint32_t>(b >> 52) & 0x7FFu;
++                return (b & 0x7FFFFFFFFFFFFFFFull) == 0u || (e >= 123u && e <= 1923u);
++            };
++            bool in = hfModeCls != 0u;
++            for (uint32_t k = 0u; k <= 7u; ++k) // fx2, fy2, e0x, e0y, e1x, e1y, winding, inv
++                in = in && in32(setup[k]);
++            if (S.tme != 0u && S.fst == 0u)
++                for (uint32_t i = 0; i < 3u; ++i)
++                    in = in && in32(V[i].s) && in32(V[i].t) && in32(V[i].q);
++            if (setup[13] != 0u) // ER-270's equal z
++                in = in && in64(V[0].z);
++            else
++                for (uint32_t i = 0; i < 3u; ++i)
++                    in = in && in64(V[i].z);
++            hfCls = in ? hfModeCls : 0u;
++        }
++        if (zte && !zPages) // ER-304's counters
++        {
++            ++m_st.zUnused;
++            if (texReads && er316::anyAnd(tp, m_memoZ.get(S.zpsm, S.zbp, S.fbw, ux0, ux1, uy0, uy1).pages))
++                ++m_st.zUnusedTexOnZ;
++        }
++
++        PassState &Q = m_pass;
++        const uint64_t k0 = static_cast<uint64_t>(S.fbp) | (static_cast<uint64_t>(S.fbw) << 24) | (static_cast<uint64_t>(S.fpsm) << 40);
++        const uint64_t k1 = zUsed ? (static_cast<uint64_t>(S.zbp) | (static_cast<uint64_t>(S.zpsm) << 24)) : ~0ull;
++        const uint32_t tx0 = ux0 >> kTileShift, tx1 = ux1 >> kTileShift, ty0 = uy0 >> kTileShift, ty1 = uy1 >> kTileShift;
++        const uint32_t bx0 = ux0 >> 3u, bx1 = ux1 >> 3u, by0 = uy0 >> 3u, by1 = uy1 >> 3u;
++        const uint64_t nTiles = static_cast<uint64_t>(tx1 - tx0 + 1u) * (ty1 - ty0 + 1u);
++        const uint64_t boxPix = (static_cast<uint64_t>(x1 - x0) + 1u) * (static_cast<uint64_t>(y1 - y0) + 1u);
++        if (Q.open)
++        {
++            uint32_t why = kBrCount;
++            if (k0 != Q.k0 || k1 != Q.k1)
++                why = kBrTarget;
++            else if (hfModeCls != 0u && Q.hfMode != 0u && hfModeCls != Q.hfMode)
++                why = kBrArith;
++            else if (texReads && er316::anyAnd(tp, Q.W))
++                why = kBrRaw;
++            else if (er316::anyAnd(written, Q.R))
++                why = kBrWar;
++            else if (er316::anyAnd(rf.pages, Q.Z) || er316::anyAnd(rz.pages, Q.F) ||
++                     (Q.hasF && std::max(Q.fMax, rf.pMax) - std::min(Q.fMin, rf.pMin) + 1 > static_cast<int64_t>(kPages)) ||
++                     (zPages && Q.hasZ && std::max(Q.zMax, rz.pMax) - std::min(Q.zMin, rz.pMin) + 1 > static_cast<int64_t>(kPages)))
++                why = kBrAlias;
++            else
++            {
++                const uint64_t recWords = static_cast<uint64_t>(Q.n + 1u) * kPrimWords;
++                const uint64_t blob = recWords + 4u * kTiles + Q.entries + nTiles + 2u * (Q.n + 1u) + 16u;
++                bool over = Q.n + 1u > kPassMaxPrims || blob > kPassBlobMaxWords || Q.clutLoads >= kPassMaxCluts ||
++                            (texReads && Q.candTotal + boxPix > kLeadMaxPix);
++                const uint32_t cap = (m_arithHf && (Q.hfMode != 0u || hfModeCls != 0u)) ? m_blockCapHf : m_blockCap;
++                if (Q.maxBlock + 1u > cap) // else no block of the pass can be over the bound
++                    for (uint32_t by = by0; by <= by1 && !over; ++by)
++                        over = er316::rowReaches(Q.blocks.data() + by * kBlocksX + bx0, bx1 - bx0 + 1u, cap);
++                if (check)
++                {
++                    bool o0 = Q.n + 1u > kPassMaxPrims || blob > kPassBlobMaxWords || Q.clutLoads >= kPassMaxCluts ||
++                              (texReads && Q.candTotal + boxPix > kLeadMaxPix);
++                    for (uint32_t by = by0; by <= by1 && !o0; ++by)
++                        for (uint32_t bx = bx0; bx <= bx1 && !o0; ++bx)
++                            o0 = Q.blocks[by * kBlocksX + bx] + 1u > cap;
++                    hostCheck(o0 == over, "the block bound");
++                }
++                if (over)
++                    why = kBrBudget;
++            }
++            if (why != kBrCount)
++                flushPass(why);
++        }
++        if (!Q.open)
++        {
++            if (Q.lists.empty())
++            {
++                Q.lists.resize(kTiles);
++                Q.tileArea.assign(kTiles, 0u);
++                Q.blocks.assign(static_cast<size_t>(kBlocksX) * kBlocksX + 8u, 0u);
++            }
++            Q.open = true;
++            Q.k0 = k0;
++            Q.k1 = k1;
++            Q.R.fill(0ull);
++            Q.W.fill(0ull);
++            Q.F.fill(0ull);
++            Q.Z.fill(0ull);
++            Q.leadSet.fill(0ull);
++            Q.hasF = Q.hasZ = Q.lead = false;
++            Q.n = Q.lowerBound = Q.clutLoads = Q.maxBlock = 0u;
++            Q.hfMode = 0u;
++            Q.entries = Q.boxPixels = Q.candTotal = 0u;
++            Q.recs.clear();
++            Q.cands.clear();
++            Q.candPix.clear();
++            ++m_st.passes;
++        }
++        // admit it
++        const uint32_t idx = Q.n++;
++        if (texReads)
++        {
++            if (recMaybeStale(tp))
++            {
++                Q.lead = true;
++                ++m_st.leadPrims;
++            }
++            er316::orInto(Q.R, tp);
++            er316::orInto(Q.leadSet, tp);
++            Q.cands.push_back(idx);
++            Q.candPix.push_back(boxPix);
++            Q.candTotal += boxPix;
++            er316::orInto(m_recPages, tp); // recAddPages
++            er316::orInto(m_recPagesOld, tp);
++        }
++        er316::orInto(Q.W, written);
++        er316::orInto(Q.F, rf.pages);
++        er316::orInto(Q.Z, rz.pages);
++        Q.fMin = Q.hasF ? std::min(Q.fMin, rf.pMin) : rf.pMin;
++        Q.fMax = Q.hasF ? std::max(Q.fMax, rf.pMax) : rf.pMax;
++        Q.hasF = true;
++        if (zPages)
++        {
++            Q.zMin = Q.hasZ ? std::min(Q.zMin, rz.pMin) : rz.pMin;
++            Q.zMax = Q.hasZ ? std::max(Q.zMax, rz.pMax) : rz.pMax;
++            Q.hasZ = true;
++        }
++        rec[116] = m_clutSlot;
++        rec[117] = ux0;
++        rec[118] = ux1;
++        rec[119] = uy0;
++        rec[120] = uy1;
++        rec[121] = hfCls;
++        for (uint32_t i = 122u; i < kPrimWords; ++i)
++            rec[i] = 0u;
++        if (VkHost::dryRun())
++            rec[0] &= ~0x3Fu; // as in submitTile (diagnostic)
++        Q.recs.insert(Q.recs.end(), rec, rec + kPrimWords);
++        if (m_arithHf)
++        {
++            if (Q.hfMode == 0u)
++                Q.hfMode = hfModeCls;
++            ++(hfCls != 0u ? m_st.hfPrims : m_st.hfNot);
++        }
++        htLap(kHtTrack);
++
++        for (uint32_t ty = ty0; ty <= ty1; ++ty)
++        {
++            const int32_t oy = static_cast<int32_t>(ty << kTileShift);
++            const uint32_t hgt = static_cast<uint32_t>(std::min(y1, oy + 31) - std::max(y0, oy) + 1);
++            for (uint32_t tx = tx0; tx <= tx1; ++tx)
++            {
++                const int32_t ox = static_cast<int32_t>(tx << kTileShift);
++                const uint32_t ti = ty * kTilesX + tx;
++                std::vector<uint32_t> &L = Q.lists[ti];
++                if (L.empty())
++                    Q.touched.push_back(ti);
++                L.push_back(idx);
++                Q.tileArea[ti] += static_cast<uint64_t>(std::min(x1, ox + 31) - std::max(x0, ox) + 1) * hgt;
++            }
++        }
++        uint32_t want = 0u;
++        if (check)
++        {
++            want = Q.maxBlock;
++            for (uint32_t by = by0; by <= by1; ++by)
++                for (uint32_t bx = bx0; bx <= bx1; ++bx)
++                    want = std::max<uint32_t>(want, Q.blocks[by * kBlocksX + bx] + 1u);
++        }
++        __m128i mx = _mm_setzero_si128();
++        for (uint32_t by = by0; by <= by1; ++by)
++            er316::rowAdd(Q.blocks.data() + by * kBlocksX + bx0, bx1 - bx0 + 1u, mx);
++        Q.maxBlock = std::max(Q.maxBlock, er316::maxLane(mx));
++        Q.bkX0 = std::min(Q.bkX0, bx0);
++        Q.bkX1 = std::max(Q.bkX1, bx1);
++        Q.bkY0 = std::min(Q.bkY0, by0);
++        Q.bkY1 = std::max(Q.bkY1, by1);
++        if (check)
++        {
++            ++m_chkBlock;
++            hostCheck(want == Q.maxBlock, "the largest block counter");
++        }
++        Q.entries += nTiles;
++        Q.boxPixels += boxPix;
++        ++m_st.tilePrims;
++        htLap(kHtBin);
++        markGpu(written);
++        htLap(kHtTrack);
++        return true;
++    }
++
++    void GSGpuBackend::clearBlocks()
++    {
++        PassState &Q = m_pass;
++        for (uint32_t b : Q.touchedBlocks) // submitTile's
++            Q.blocks[b] = 0u;
++        Q.touchedBlocks.clear();
++        if (Q.bkY0 <= Q.bkY1) // submitTri's
++            for (uint32_t by = Q.bkY0; by <= Q.bkY1; ++by)
++                std::memset(Q.blocks.data() + by * kBlocksX + Q.bkX0, 0, (Q.bkX1 - Q.bkX0 + 1u) * sizeof(uint16_t));
++        Q.bkX0 = Q.bkY0 = ~0u;
++        Q.bkX1 = Q.bkY1 = 0u;
++        if (m_hostCode == HostCode::Check)
++        {
++            ++m_chkBlock;
++            bool zero = true;
++            for (uint16_t c : Q.blocks)
++                zero = zero && c == 0u;
++            hostCheck(zero, "the block counters after a pass");
++        }
++    }
++
++    // flushPass's blob (records, tile headers, lists, candidate table, texture page set, last-read keys, lead keys), every
++    // word written once and in order
++    void GSGpuBackend::fillBlob(uint32_t *out, uint32_t n)
++    {
++        const PassState &Q = m_pass;
++        std::memcpy(out, Q.recs.data(), static_cast<size_t>(n) * kPrimWords * 4u);
++        const uint32_t T = static_cast<uint32_t>(Q.touched.size());
++        uint32_t *hd = out + static_cast<size_t>(n) * kPrimWords;
++        uint32_t lw = n * kPrimWords + 4u * T;
++        for (uint32_t k = 0; k < T; ++k, hd += 4)
++        {
++            const uint32_t ti = Q.touched[k];
++            const std::vector<uint32_t> &L = Q.lists[ti];
++            hd[0] = ((ti % kTilesX) << kTileShift) | (((ti / kTilesX) << kTileShift) << 16);
++            hd[1] = lw;
++            hd[2] = static_cast<uint32_t>(L.size());
++            hd[3] = 0u;
++            std::memcpy(out + lw, L.data(), L.size() * 4u);
++            lw += static_cast<uint32_t>(L.size());
++        }
++        uint32_t *c = out + lw;
++        uint64_t total = 0u;
++        for (size_t k = 0; k < Q.cands.size(); ++k)
++        {
++            *c++ = Q.cands[k];
++            *c++ = static_cast<uint32_t>(total);
++            total += Q.candPix[k];
++        }
++        std::memcpy(c, Q.leadSet.data(), 64u);
++        c += 16;
++        std::memset(c, 0, static_cast<size_t>(n) * 4u);
++        std::memset(c + n, 0xFF, static_cast<size_t>(n) * 4u);
++    }
++
++    // ER-316 (diagnostic): the GS thread's host time by kind since the last line (PS2X_GS_HW_HOSTTIME_EVERY)
++    void GSGpuBackend::hostTimeWindow()
++    {
++        const uint64_t now = htSteadyNs();
++        HostTimes &T = hostTimes();
++        const bool first = m_htWinNs == 0u;
++        if (!first && static_cast<double>(now - m_htWinNs) < hostTimeEvery() * 1.0e9)
++            return;
++        if (!first)
++        {
++            const double k = htMsPerTick();
++            std::ostringstream s;
++            s.setf(std::ios::fixed);
++            s.precision(2);
++            s << "[er316] host " << static_cast<double>(now - m_htWinNs) / 1.0e9 << " s: finish " << (m_finishes - m_htWinFinish)
++              << " draws " << (m_st.draws - m_htWinBase.draws) << " passes " << (m_st.passes - m_htWinBase.passes) << " bins "
++              << (m_st.bins - m_htWinBase.bins) << " ms:";
++            double total = 0.0;
++            for (uint32_t c = 0; c < kHtCount; ++c)
++            {
++                const double ms = static_cast<double>(T.ns[c].load() - m_htWinTicks[c]) * k;
++                const double wait = static_cast<double>(T.waitNs[c].load() - m_htWinWait[c]) / 1.0e6;
++                if (c != kHtConsume && c != kHtPresent) // the game thread's and the presenter's
++                    total += ms;
++                if (ms >= 0.005)
++                {
++                    s << " " << kHtNames[c] << " " << ms;
++                    if (wait >= 0.005)
++                        s << " [" << wait << "]";
++                }
++            }
++            s << " total " << total << "\n";
++            std::fputs(s.str().c_str(), stderr);
++            std::fflush(stderr);
++        }
++        m_htWinNs = now;
++        m_htWinBase = m_st;
++        m_htWinFinish = m_finishes;
++        for (uint32_t c = 0; c < kHtCount; ++c)
++        {
++            m_htWinTicks[c] = T.ns[c].load();
++            m_htWinWait[c] = T.waitNs[c].load();
++        }
+     }
+ 
+     // A pass's raster work into GPU commands (the pass closes).
+@@ -2219,36 +2833,59 @@
+         const uint32_t lastWord = blobWords;
+         const uint32_t leadKeyWord = blobWords + n;
+         const uint32_t copyWords = blobWords + 2u * n;
+-        static thread_local std::vector<uint32_t> blob;
+-        blob.assign(copyWords, 0u);
+-        std::fill(blob.begin() + leadKeyWord, blob.end(), 0xFFFFFFFFu);
+-        std::memcpy(blob.data(), Q.recs.data(), static_cast<size_t>(n) * kPrimWords * 4u);
+-        uint32_t lw = listWord;
+-        for (uint32_t k = 0; k < T; ++k)
+-        {
+-            const uint32_t ti = Q.touched[k];
+-            std::vector<uint32_t> &L = Q.lists[ti];
+-            uint32_t *hd = blob.data() + hdrWord + 4u * k;
+-            hd[0] = ((ti % kTilesX) << kTileShift) | (((ti / kTilesX) << kTileShift) << 16);
+-            hd[1] = lw;
+-            hd[2] = static_cast<uint32_t>(L.size());
+-            std::memcpy(blob.data() + lw, L.data(), L.size() * 4u);
+-            lw += static_cast<uint32_t>(L.size());
+-        }
+         uint64_t candTotal = 0u;
+-        for (uint32_t k = 0; k < candCount; ++k)
+-        {
+-            blob[candWord + 2u * k] = Q.cands[k];
+-            blob[candWord + 2u * k + 1u] = static_cast<uint32_t>(candTotal);
+-            candTotal += Q.candPix[k];
+-        }
+-        for (uint32_t k = 0; k < 8u; ++k)
++        VkDeviceSize off = 0u;
++        if (m_hostCode != HostCode::Old)
+         {
+-            blob[setWord + 2u * k] = static_cast<uint32_t>(Q.leadSet[k]);
+-            blob[setWord + 2u * k + 1u] = static_cast<uint32_t>(Q.leadSet[k] >> 32);
++            // ER-316: written straight into the staging ring (the original zeroes a vector, fills it and copies it)
++            off = m_vk.stageReserve(static_cast<VkDeviceSize>(copyWords) * 4u);
++            fillBlob(reinterpret_cast<uint32_t *>(m_vk.staging.map + off), n);
++            m_vk.noteStaged(off, static_cast<VkDeviceSize>(copyWords) * 4u);
++            for (uint64_t c : Q.candPix)
++                candTotal += c;
++        }
++        if (m_hostCode != HostCode::New)
++        {
++            static thread_local std::vector<uint32_t> blob;
++            blob.assign(copyWords, 0u);
++            std::fill(blob.begin() + leadKeyWord, blob.end(), 0xFFFFFFFFu);
++            std::memcpy(blob.data(), Q.recs.data(), static_cast<size_t>(n) * kPrimWords * 4u);
++            uint32_t lw = listWord;
++            for (uint32_t k = 0; k < T; ++k)
++            {
++                const uint32_t ti = Q.touched[k];
++                std::vector<uint32_t> &L = Q.lists[ti];
++                uint32_t *hd = blob.data() + hdrWord + 4u * k;
++                hd[0] = ((ti % kTilesX) << kTileShift) | (((ti / kTilesX) << kTileShift) << 16);
++                hd[1] = lw;
++                hd[2] = static_cast<uint32_t>(L.size());
++                std::memcpy(blob.data() + lw, L.data(), L.size() * 4u);
++                lw += static_cast<uint32_t>(L.size());
++            }
++            const uint64_t candTotal316 = candTotal;
++            candTotal = 0u;
++            for (uint32_t k = 0; k < candCount; ++k)
++            {
++                blob[candWord + 2u * k] = Q.cands[k];
++                blob[candWord + 2u * k + 1u] = static_cast<uint32_t>(candTotal);
++                candTotal += Q.candPix[k];
++            }
++            for (uint32_t k = 0; k < 8u; ++k)
++            {
++                blob[setWord + 2u * k] = static_cast<uint32_t>(Q.leadSet[k]);
++                blob[setWord + 2u * k + 1u] = static_cast<uint32_t>(Q.leadSet[k] >> 32);
++            }
++            if (m_hostCode == HostCode::Old)
++                off = m_vk.stage(blob.data(), static_cast<VkDeviceSize>(copyWords) * 4u);
++            else
++            {
++                ++m_chkBlob;
++                hostCheck(candTotal316 == candTotal && std::memcmp(blob.data(), m_vk.staging.map + off, static_cast<size_t>(copyWords) * 4u) == 0,
++                          "the pass blob");
++            }
+         }
+-        const VkDeviceSize off = m_vk.stage(blob.data(), static_cast<VkDeviceSize>(copyWords) * 4u);
+         m_vk.copy(m_vk.staging, off, m_vk.pass, 0, static_cast<VkDeviceSize>(copyWords) * 4u);
++        htLap(kHtStage); // ER-316 (diagnostic)
+         const bool lead = Q.lead && candCount != 0u;
+         if (lead)
+         {
+@@ -2329,14 +2966,13 @@
+             Q.tileArea[ti] = 0u;
+         }
+         Q.touched.clear();
+-        for (uint32_t b : Q.touchedBlocks)
+-            Q.blocks[b] = 0u;
+-        Q.touchedBlocks.clear();
++        clearBlocks(); // ER-316: submitTile's list of blocks, or submitTri's rectangle
+         // ER-280: early submission: the GPU starts on the recorded passes once enough primitives are waiting (only when
+         // the work runs changes, not what or in which order: one queue, a full barrier before every command)
+         m_primsSinceSubmit += n;
+         if (m_submitEarly && m_primsSinceSubmit >= kSubmitPrims)
+         {
++            HtScope hts(kHtSubmit); // ER-316 (diagnostic)
+             m_vk.submit();
+             m_primsSinceSubmit = 0u;
+             ++m_earlySubmits;
+@@ -2912,8 +3548,14 @@
+         // FINISH instead of at the next readback (exact either way: a pass break only splits the work, design 5.1)
+         if (m_submitEarly)
+             flushPass(kBrFlush);
+-        m_vk.submit(); // the GPU starts on what is recorded; readbacks wait on their own timeline values
++        {
++            HtScope hts(kHtSubmit); // ER-316 (diagnostic)
++            m_vk.submit(); // the GPU starts on what is recorded; readbacks wait on their own timeline values
++        }
+         m_primsSinceSubmit = 0u;
++        ++m_finishes;
++        if (hostTimeOn() && hostTimeEvery() > 0.0)
++            hostTimeWindow(); // ER-316 (diagnostic)
+     }
+ 
+     void GSGpuBackend::TextureFlush()
+@@ -3854,7 +4496,10 @@
+             for (uint32_t p = 0; p < n; ++p)
+             {
+                 const uint32_t *w = &eprims[static_cast<size_t>(p) * 96u];
+-                submitTile(w);
++                alignas(16) uint32_t rec316[kPrimWords]; // ER-316: the host code chosen
++                std::memcpy(rec316, w, 96u * 4u);
++                if (m_hostCode == HostCode::Old || !submitTri(rec316))
++                    submitTile(w);
+                 HostKernel::GskState S;
+                 std::memcpy(&S, w, sizeof(S));
+                 HostKernel::GskVtx V[3];
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-12-07 00:43:15.391087600 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-12-07 00:43:15.434461500 -0500
+@@ -2356,6 +2356,18 @@
+         break;
+     case kEr141Submit:
+     {
++        // ER-316 local: the batch read where it lies in the ring (records are 16-byte aligned and stay until this returns);
++        // PS2X_GS_HW_HOST=old keeps ER-141's copy
++        static const bool s_er316Copy = [] {
++            const char *v = std::getenv("PS2X_GS_HW_HOST");
++            return v && std::strcmp(v, "old") == 0;
++        }();
++        static_assert(alignof(GSPrimitiveBatch) <= 16u, "ring payloads are 16-byte aligned");
++        if (!s_er316Copy)
++        {
++            be->Submit(*reinterpret_cast<const GSPrimitiveBatch *>(p));
++            break;
++        }
+         GSPrimitiveBatch batch;
+         er141Get(p, batch);
+         be->Submit(batch);
+@@ -2435,6 +2447,8 @@
+     const GSCpuBackend::Er143Mode er143Mode = GSCpuBackend::Er143ModeFromEnv();
+     if (er143Mode == GSCpuBackend::Er143Mode::Check)
+         mode = er141::Mode::Check;
++    // ER-316 local: the wake threshold, by renderer
++    const uint32_t er316WakeKiB = er141::setWakeThreshold(m_backend && dynamic_cast<GSCpuBackend *>(m_backend.get()) == nullptr);
+     static bool s_announced = false;
+     const bool supported = m_backend && m_backend->SupportsWorkerThread() && m_localMemoryStorage && m_localMemorySize;
+     if (!s_announced)
+@@ -2449,7 +2463,7 @@
+             std::cerr << "; not supported by this raster backend, single thread";
+         else if (mode != er141::Mode::Off)
+             std::cerr << ", lag limit " << er141::lagFromEnv() << " VBlanks, ring "
+-                      << (er141::Worker::kRingBytes >> 20) << " MiB";
++                      << (er141::Worker::kRingBytes >> 20) << " MiB, woken at " << er316WakeKiB << " KiB"; // ER-316
+         std::cerr << std::endl;
+     }
+     m_er141Mode = 0;
+diff -ruN --binary a/ps2xRuntime/tools/er316_setup_test.cpp b/ps2xRuntime/tools/er316_setup_test.cpp
+--- a/ps2xRuntime/tools/er316_setup_test.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/tools/er316_setup_test.cpp	2026-12-07 00:43:15.444738300 -0500
+@@ -0,0 +1,207 @@
++// ER-316 local (Ringsmith): the Hardware GS renderer's host triangle set-up (er316::triSetup, the CPU's own SSE
++// arithmetic) against the shared exact kernel's (gsk_triSetup, soft float), every word of the result, in all 16 MXCSR
++// modes (rounding mode x FTZ x DAZ); and the SIMD block counters against plain loops.
++// er316_setup_test [--count N (cases per mode and thread, default 2000000)] [--seed S] [--threads T (default 4)] [--plant]
++// Exit code 0: no difference. --plant flips a bit of one new result in a million (the comparison must report it).
++#include "gs_softfloat.h"
++#include "er316_host.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace
++{
++    struct Kernel
++    {
++        uint32_t gsk_pageTable(uint32_t, uint32_t, uint32_t, uint32_t) const { return 0u; }
++        uint32_t gsk_load(uint32_t, uint32_t) const { return 0u; }
++        void gsk_store(uint32_t, uint32_t, uint32_t) {}
++        uint32_t gsk_texLoad(uint32_t, uint32_t) { return 0u; }
++        uint32_t gsk_clut(uint32_t) const { return 0u; }
++        void gsk_clutStore(uint32_t, uint32_t) {}
++        void gsk_noteAccess(uint32_t, uint32_t, int32_t, uint32_t) {}
++#define GSKK_FN
++#include "gs_exact_kernel.h"
++#undef GSKK_FN
++    };
++
++    struct Rng
++    {
++        uint64_t s;
++        uint64_t next()
++        {
++            s ^= s << 13;
++            s ^= s >> 7;
++            s ^= s << 17;
++            return s * 0x2545F4914F6CDD1Dull;
++        }
++        uint32_t u32() { return static_cast<uint32_t>(next() >> 32); }
++        uint32_t below(uint32_t n) { return u32() % n; }
++    };
++
++    const uint32_t kSpecial[] = {0u, 0x80000000u, 1u, 0x80000001u, 0x007FFFFFu, 0x807FFFFFu, 0x00800000u, 0x80800000u, 0x3F800000u,
++                                 0xBF800000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F800001u,
++                                 0xFFC12345u, 0x4F000000u, 0xCF000000u, 0x4EFFFFFFu, 0x3A83126Fu, 0x3A831270u, 0x45000000u};
++
++    uint32_t bitsOf(float f)
++    {
++        uint32_t b;
++        std::memcpy(&b, &f, 4);
++        return b;
++    }
++
++    // one coordinate, by class: 0 the game's (12.4 fixed point over 16), 1 near integers, 2 any bits, 3 special values,
++    // 4 tiny / denormal differences, 5 moderate floats
++    uint32_t coord(Rng &r, uint32_t cls, uint32_t base)
++    {
++        switch (cls)
++        {
++        case 0: return bitsOf(static_cast<float>(r.below(65536u)) / 16.0f);
++        case 1: return bitsOf(static_cast<float>(r.below(4096u))) + r.below(5u) - 2u;
++        case 2: return r.u32();
++        case 3: return kSpecial[r.below(static_cast<uint32_t>(sizeof(kSpecial) / 4u))];
++        case 4: return base + r.below(9u) - 4u;
++        default: return (r.u32() & 0x80FFFFFFu) | ((100u + r.below(60u)) << 23);
++        }
++    }
++
++    std::atomic<uint64_t> g_cases{0}, g_new{0}, g_diff{0}, g_invalid{0};
++
++    void run(uint64_t seed, uint64_t count, bool plant)
++    {
++        Rng r{seed * 0x9E3779B97F4A7C15ull + 1u};
++        Kernel K;
++        uint64_t nNew = 0, nInvalid = 0, n = 0;
++        const uint32_t csr0 = _mm_getcsr();
++        for (uint32_t mode = 0; mode < 16u; ++mode)
++        {
++            const uint32_t mx = 0x1F80u | ((mode & 3u) << 13) | ((mode & 4u) ? 0x8000u : 0u) | ((mode & 8u) ? 0x40u : 0u);
++            for (uint64_t i = 0; i < count; ++i)
++            {
++                Kernel::GskState S{};
++                Kernel::GskVtx v[3]{};
++                S.mx = mx;
++                S.er270 = r.below(4u) != 0u;
++                S.ofx = static_cast<int32_t>(r.below(8u) ? r.below(4096u) : 0u);
++                S.ofy = static_cast<int32_t>(r.below(8u) ? r.below(4096u) : 0u);
++                S.scX0 = static_cast<int32_t>(r.below(2048u));
++                S.scX1 = static_cast<int32_t>(r.below(2048u));
++                S.scY0 = static_cast<int32_t>(r.below(2048u));
++                S.scY1 = static_cast<int32_t>(r.below(2048u));
++                const uint32_t pick = r.below(16u);
++                const uint32_t cls = pick < 6u ? 0u : pick < 8u ? 1u : pick < 10u ? 2u : pick < 12u ? 5u : pick < 14u ? 4u : 6u;
++                const uint32_t bx = r.below(2u) ? r.below(64u) : coord(r, r.below(2u) ? 0u : 5u, 0u), by = coord(r, 0u, 0u);
++                for (uint32_t k = 0; k < 3u; ++k)
++                {
++                    v[k].x = coord(r, cls == 6u ? (r.below(3u) ? 0u : 3u) : cls, bx);
++                    v[k].y = coord(r, cls == 6u ? (r.below(3u) ? 0u : 3u) : cls, by);
++                    v[k].r = r.below(3u);
++                    v[k].g = r.below(3u);
++                    v[k].b = r.below(3u);
++                    v[k].a = r.below(3u);
++                    v[k].fog = r.below(3u);
++                    const uint32_t zc = r.below(8u);
++                    const double d = static_cast<double>(r.below(3u));
++                    std::memcpy(&v[k].z, &d, 8);
++                    if (zc == 0u)
++                        v[k].z = r.next();
++                    else if (zc == 1u)
++                        v[k].z = r.below(3u) | (static_cast<uint64_t>(r.below(2u)) << 63); // zeros, denormals
++                    else if (zc == 2u)
++                        v[k].z = 0x7FF8000000000000ull;
++                }
++                const Kernel::GskTri a = K.gsk_triSetup(S, v[0], v[1], v[2]);
++                Kernel::GskTri b{};
++                _mm_setcsr(mx);
++                const bool ok = er316::triSetup(S, v[0], v[1], v[2], b);
++                _mm_setcsr(csr0);
++                ++n;
++                if (!ok)
++                    continue;
++                ++nNew;
++                nInvalid += a.valid == 0u;
++                if (plant && i % 1000000u == 12345u)
++                    b.e1y ^= 1u;
++                if (std::memcmp(&a, &b, sizeof(a)) != 0 && g_diff.fetch_add(1u) < 10u)
++                {
++                    const uint32_t *pa = reinterpret_cast<const uint32_t *>(&a), *pb = reinterpret_cast<const uint32_t *>(&b);
++                    for (uint32_t w = 0; w < sizeof(a) / 4u; ++w)
++                        if (pa[w] != pb[w])
++                            std::printf("DIFFERENCE mx %04x word %u: kernel %08x new %08x (x %08x %08x %08x y %08x %08x %08x of %d %d)\n", mx, w,
++                                        pa[w], pb[w], v[0].x, v[1].x, v[2].x, v[0].y, v[1].y, v[2].y, S.ofx, S.ofy);
++                }
++            }
++        }
++        // a record whose rounding mode, FTZ or DAZ is not the thread's must be refused
++        for (uint32_t bit : {0x2000u, 0x4000u, 0x8000u, 0x40u})
++        {
++            Kernel::GskState S{};
++            Kernel::GskVtx v[3]{};
++            Kernel::GskTri b{};
++            S.mx = (csr0 & ~0x3Fu) ^ bit;
++            if (er316::triSetup(S, v[0], v[1], v[2], b) && g_diff.fetch_add(1u) < 10u)
++                std::printf("DIFFERENCE: a record with another MXCSR (bit %x) was taken\n", bit);
++        }
++        // the block counters
++        std::vector<uint16_t> x(256u + 8u), y;
++        for (uint64_t i = 0; i < count; ++i)
++        {
++            if (i % 1000u == 0u)
++                for (size_t k = 0; k < x.size(); ++k)
++                    x[k] = static_cast<uint16_t>(r.below(256u));
++            y = x;
++            const uint32_t s = r.below(256u), e = s + r.below(256u - s), cap = 1u + r.below(300u);
++            const bool r0 = er316::rowReaches(x.data() + s, e - s + 1u, cap);
++            __m128i mx = _mm_setzero_si128();
++            er316::rowAdd(x.data() + s, e - s + 1u, mx);
++            bool r1 = false;
++            uint32_t m1 = 0;
++            for (uint32_t k = s; k <= e; ++k)
++            {
++                r1 = r1 || y[k] + 1u > cap;
++                m1 = std::max<uint32_t>(m1, ++y[k]);
++            }
++            if ((r0 != r1 || m1 != er316::maxLane(mx) || x != y) && g_diff.fetch_add(1u) < 10u)
++                std::printf("DIFFERENCE: block counters %u..%u cap %u\n", s, e, cap);
++        }
++        g_cases += n;
++        g_new += nNew;
++        g_invalid += nInvalid;
++    }
++}
++
++int main(int argc, char **argv)
++{
++    uint64_t count = 2000000u, seed = 316u;
++    uint32_t threads = 4u;
++    bool plant = false;
++    for (int i = 1; i < argc; ++i)
++    {
++        const std::string a = argv[i];
++        if (a == "--count" && i + 1 < argc)
++            count = std::strtoull(argv[++i], nullptr, 10);
++        else if (a == "--seed" && i + 1 < argc)
++            seed = std::strtoull(argv[++i], nullptr, 10);
++        else if (a == "--threads" && i + 1 < argc)
++            threads = static_cast<uint32_t>(std::atoi(argv[++i]));
++        else if (a == "--plant")
++            plant = true;
++    }
++    if (threads < 1u || threads > 8u)
++        threads = 4u;
++    std::vector<std::thread> t;
++    for (uint32_t i = 0; i < threads; ++i)
++        t.emplace_back(run, seed + i, count, plant);
++    for (auto &x : t)
++        x.join();
++    std::printf("%s: %llu triangles in 16 MXCSR modes, %llu through the new set-up (%llu of them dropped as degenerate), %llu block rows, %llu differences\n",
++                g_diff == 0u ? "PASS" : "FAIL", static_cast<unsigned long long>(g_cases.load()), static_cast<unsigned long long>(g_new.load()),
++                static_cast<unsigned long long>(g_invalid.load()), static_cast<unsigned long long>(count * threads),
++                static_cast<unsigned long long>(g_diff.load()));
++    return g_diff == 0u ? 0 : 1;
++}

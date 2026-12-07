@@ -6359,3 +6359,114 @@ writes its PID for the watchdog to kill and refuses to launch Hardware without a
 - **Unconfirmed**: one run each for A and B; the GS thread as the cause of the two remaining views (from the counters,
   no profile); this port's UNPACK behaviour against a real PS2 was not examined (the card keeps it as it was).
 - **Unofficial**: the spot labels other than "Waterfall Cavern"; "own work".
+
+## 54. ER-316: the Hardware renderer's host work on the GS thread, the same commands to the GPU (ER-280 follow-up 3) (Sun 6 - Mon 7 Dec 2026)
+
+Written by ER-316 (Opus 5.5, high, Ultracode off), Sun 6 Dec 2026, 20:14-21:40, and Mon 7 Dec, 00:35-01:05 and 08:39-09:00
+Eastern (Windows was shut down in between);
+LuciDin drove the live runs (A 21:25, B 21:30, C 21:35, D2 00:38). Question (handoff ER-316): at the beach sea view and
+one cave view the GS thread took 17-20 ms per frame; where does it go, and can it be cut with the same output?
+
+**Short answer: the GS thread no longer binds anywhere measured.** Without timers (ER-364's run A against run C
+here), at the beach sea view it falls from about 18 to about 6 ms per frame and the view goes from 44 to **60 FPS**; in
+the cave view (the cave with the flying insects) from about 17.5 to about 6 ms, 40 to **53-60 FPS**, and the game
+thread is the limit there now (14.1-14.4 ms of CPU per frame). The largest cost was one loop: `markGpu` tested all 512 memory pages for every primitive, about
+23,000 times a frame. The GPU receives byte-identical commands and data. Patch 42 (`er316_gs_host.patch`), switch
+`PS2X_GS_HW_HOST` (unset or `new` = new, default; `old` = the original code; `check` = proof mode).
+
+### 54.1 Where the time went (ms per game frame; Hardware HF; live, medians)
+
+`PS2X_GS_HW_HOSTTIME=1` now splits a draw into its parts, and `PS2X_GS_HW_HOSTTIME_EVERY=<s>` prints a line during the
+run (closing the window skips the exit line). B = original, A = new, one build, card 2 = `p.ps2`, save 2. The timers
+themselves cost about 1-2 ms per frame in both.
+
+| Part | Beach sea, original | Beach sea, new | Insect cave, original | Insect cave, new |
+|---|---|---|---|---|
+| primitives per frame | 23,188 | 22,630 | 20,642 | 21,061 |
+| page states, pass tests, admission (`markGpu`) | **9.56** | 1.61 | **8.30** | 1.49 |
+| triangle set-up (soft float) | **4.89** | 0.46 | **4.32** | 0.45 |
+| pass data built and staged | 1.71 | 1.25 | 1.71 | 0.93 |
+| page sets | 1.23 | 0.65 | 0.84 | 0.60 |
+| call, lock, rest of a draw | 1.23 | 1.26 | 1.09 | 1.20 |
+| record from the batch | 0.72 | 0.80 | 0.63 | 0.76 |
+| tile lists and block counters | 0.62 | 0.60 | 0.54 | 0.55 |
+| dispatches and GPU submits | 0.60 | 0.78 | 0.38 | 0.46 |
+| CLUT loads, transfers, other | 0.54 | 0.65 | 0.60 | 0.70 |
+| **host time, all parts** (waits for the GPU 0.1-0.2) | **21.2** | **8.1** | **18.4** | **7.1** |
+| GS thread CPU per frame | 21.7 | 10.3 | 19.2 | 10.1 |
+| FPS | 40 | 58 | 40 | 46 |
+
+The save room, the control, needs about 1 ms (1,190 primitives; A) and holds 60 in both. Spike 50 read the largest part
+as tile binning from a sampler: `markGpu` was inlined into `submitTile`, so its loop counted as binning. A line-level
+profile (`work_er316\scripts\leafprof.cpp`) of a CPU-only replay corrected that: binning itself is 0.6 ms.
+
+### 54.2 The changes (patch 42)
+
+| Change | Why the result is the same |
+|---|---|
+| `markGpu` / `markHost` visit only the pages set | the same pages get the same state |
+| the triangle set-up uses the CPU's own SSE arithmetic (`er316_host.h`) | the soft float reproduces exactly that arithmetic (ER-276); used only when the thread's rounding mode, FTZ and DAZ are the primitive's and no NaN appears, else the soft float runs |
+| the pass data is written once, straight into the staging ring | the same bytes (the original zeroed a vector, filled it, then copied it) |
+| page sets remembered from the last primitive, set tests and block counters in SSE | the same sets, tests and counters |
+| the GS thread reads a primitive where it lies in the ring | the same bytes, one copy less |
+| the GS thread is woken after 256 KiB of queued work instead of 16 (Hardware only; `PS2X_GS_THREAD_WAKE=<KiB>`) | only when it runs changes |
+
+The last one is a consequence of the others: the faster GS thread empties the ring and sleeps about 150 times a frame,
+and the game thread pays for each wake. Run C switched the setting every 4 s while LuciDin stood still:
+
+| Spot | Wake at | FPS | Game thread CPU | GS thread CPU | Sleeps in 4 s |
+|---|---|---|---|---|---|
+| beach sea | 16 KiB | 60 | 13.1-13.2 | 8.4-8.5 | 34,000-36,000 |
+| beach sea | 64 KiB | 60 | 13.1 | 7.7-7.8 | 12,000 |
+| beach sea | **256 KiB (chosen)** | 60 | **12.7-12.8** | **6.1-6.3** | 4,100-4,600 |
+| insect cave | 16 KiB | 48-54 | 14.5-14.7 | 7.7-8.8 | 21,000-23,000 |
+| insect cave | 64 KiB | 55-58 | 14.4 | 6.6-7.2 | 10,000 |
+| insect cave | **256 KiB (chosen)** | 53-60 | **14.1-14.4** | **5.3-5.9** | 3,200-3,800 |
+
+Waits for the GS thread rise by about 0.05 ms per frame at 256 KiB. Software keeps 16 KiB.
+
+### 54.3 Proofs
+
+| Proof | Result |
+|---|---|
+| CPU only: the whole GPU command stream (every dispatch and its constants, copy, fill, submission, and a hash of every byte staged; new diagnostic `PS2X_GS_HW_DRYHASH=1`), original against new | **43 of 43 captures identical** |
+| CPU only: `er316_setup_test` (new tool): the new set-up against the kernel's in all 16 MXCSR modes | 640 M triangles (612 M through the new code), 40 M counter rows, **0 differences**; planted errors caught |
+| Check mode (`PS2X_GS_HW_HOST=check`) with five planted errors | each reported at once |
+| Full replay matrix (43 captures, Software against Hardware) | 1,419 replays, **860 of 860 Hardware replays equal to Software** (559 default, 301 with other switches), 344 check-mode replays with 0 mismatches |
+| Fuzz, 6 runs (one in soft float, three in check mode) | 16,000 steps, 0 differences |
+| Live check D2 (`PS2X_GS_THREAD=check` + `PS2X_GS_HW_HOST=check`, 260 s: save room, caves, waterfall, the beach) | **13,460 frames, 19,200 memory and state compares, 5,740 read values: 0 mismatches** |
+
+The matrix, the live check and the second stream comparison ran on the final code; the fuzz and the short matrix (86 of
+86 equal) ran before the wake change, which touches neither tool's draws.
+
+### 54.4 What binds now
+
+- **The insect cave: the game thread**, 14.1-14.4 ms of CPU per frame (ER-377 and ER-254 are its cards).
+- **A marble hall with statues** (from another save of LuciDin's, run A 235-263 s): 30-53 FPS, game thread 15-17 ms,
+  GS thread 3-10. Not surveyed before.
+- **Cave tunnels, run A 73-92 s**: 30 FPS, game thread 22-27 ms: most likely ER-273's heavy doorway spot (Unconfirmed).
+
+### 54.5 GPU safety
+
+One GPU job at a time; heartbeat, PID and STOP files (`work_er316\scripts\watchdog.ps1`, `gpu.sh`). 0 driver events, no
+real `DEVICE_LOST`. The watchdog was proven on a planted line before the first GPU job, before runs D and D2 and before
+both parts of the full matrix. **Runs A, B and C relied on the first proof** (same instance, heartbeat checked at each launch): the
+rule asks for a proof before every run, so that was a slip.
+
+### 54.6 Files
+
+- Recomp: `patches/er316_gs_host.patch` (patch 42, after 41, SHA-1 4617bd40; `patch -p1 --binary`; before tree + patch =
+  `game_build` byte for byte), its row in `patches/README.md`, the switches in `README.md`, this section.
+- `game_build`: patches 1-42, no temporary code.
+- Captures: `E:\Claude\Project Ringsmith\captures\gs\er316\` (`gs_20261206_212659_0` the insect cave, `_212744_1` the beach sea).
+- Outside git, `C:\rs\recomp\work_er316`: `scripts\`, `pre\`, `a\`, `b\`, `applytest\`, `bin\`, `logs\`, `shots\`,
+  `A_sheet.png`, `D_sheet.png`, `matrix_all.txt`, `capped.txt`, `fuzz1.txt`, `watchdog*.txt`.
+
+### 54.7 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: the final build's speed without check mode (run C is the same code plus the temporary switching);
+  Software live; another GPU or CPU; the game after a device loss keeps the 256 KiB setting.
+- **Unconfirmed**: one run each for A, B and C, views matched by screenshot and primitive count; about 1-2 ms for the
+  timers' own cost.
+- **Seen, not looked into**: white dots along the wall edges of the insect cave (run A, 100 s; ER-364's run A, 200 s).
+- **Unofficial**: the switch names; "insect cave", "marble hall" and the other spot labels except "Waterfall Cavern".
