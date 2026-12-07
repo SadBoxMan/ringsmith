@@ -6269,3 +6269,93 @@ the watchdog never fired on its own; stopped 06:59.
   pause-menu row of L1 (LuciDin said "done" with nothing odd; no screenshot shows it); the matrix's other thread / flip /
   exact settings (unchanged renderer code: ER-324's 481 / 481 stands).
 - **Unofficial**: the switch values `sw`, `banana`, `xx` are test inputs; the source texts in the start-up line.
+
+## 53. ER-364: VIF1 unpack loops specialised per format, the same writes (ER-357 follow-up c) (Sun 6 Dec 2026)
+
+Written by ER-364 (Opus 5.5, medium, Ultracode off), Sun 6 Dec 2026, 07:06-07:22, 16:17-16:30 and 19:36-20:00 Eastern
+(paused on LuciDin's word in between); LuciDin drove the live runs (C2 16:25, A 19:36, B 19:43). Question (handoff
+ER-364): make `PS2Memory::processVIF1Data`'s UNPACK cheaper with the same writes, the original kept behind a switch, and
+measure the game thread against ER-357's estimate of -0.7 to -1.5 ms per frame.
+
+**Short answer: the game thread's own work drops 1.4-1.9 ms per frame in play** (0.5 in the save room), more than the
+estimate, which is corrected to that. Unpacking falls from 1.3-2.0 ms to about 0.2 ms per frame. Waterfall Cavern's
+dark first tunnels go from 36 to 59 FPS and the waterfall view from 42 to 60; the beach sea view 40 to 44, where the
+GS thread now binds. Live check mode: 22.6 M unpacks, 0 mismatches. Patch 41 (`er364_vif1_unpack.patch`), switch
+`PS2X_VIF1_UNPACK` (unset or `1` = new, default; `0` = the original loop; `check` = proof mode).
+
+### 53.1 The change (patch 41)
+
+- The original per-vector loop is moved, its body unchanged, into `er364UnpackOriginal`. It decided the format, sign
+  extension, mask and mode again for every vector and divided twice by WL.
+- `er364UnpackLoop<VL, VN, MASK, MODE, ZX, BLOCKS>`: one loop per format (S / V2 / V3 / V4 at 32, 16 and 8 bits, V4-5),
+  mask bit, STMOD mode, sign extension and CL >= WL or not, picked once per UNPACK. The cycle position is stepped
+  instead of divided; each vector is stored once as 16 bytes; ROW is updated in the same field order.
+- The port's existing choices are kept as they are (for example V2 / V3 keep the old upper lanes, and mode 1 / 2 adds ROW to them).
+  The formats the original does not decode (vl 3 with vn 0-2) still run the original loop. The original's destination
+  bounds test is left out: it cannot fire with 16 KiB of VU1 data memory (a `static_assert` guards that).
+- Check mode runs the original, puts the state back, runs the new loop and compares all 16 KiB of VU1 data memory and
+  every VIF1 register, at every UNPACK (finer than per packet). The new result stays.
+- `runtime/er364_vif1_unpack.h` (the switch) is included only by `ps2_vif1_interpreter.cpp` and the test, so the 3,610
+  generated EE files do not rebuild. New tool `er364_vif1_test` (CMake target, not built by default).
+
+### 53.2 Proofs
+
+| Proof | Result |
+|---|---|
+| `er364_vif1_test`: random VIF1 streams (all 32 UNPACK opcodes, any CL / WL, all modes, masks, TOPS, cut packets) through the original, the new loops and check mode; 9 seeds x 40,000 packets | **2.80 M unpacks compared, 0 mismatches** |
+| A planted bug (signed 8-bit read as unsigned) | caught at once |
+| Live check run C2 (Hardware HF; save room, corridor, Waterfall Cavern; 240 s) | check mode on for **22.6 M unpacks (595 M vectors), no mismatch line** (each prints when it happens; the exit total did not print) |
+| VU1 replays, 13 captures | 0 differences |
+| GS replay matrix, the Software rows (43 captures x `PS2X_GS_THREAD` 0 / 1 / check) | 129 / 129 equal to ER-273's, 111 / 111 to ER-324's references |
+
+Neither replay tool calls the VIF1 code, so those two only show that nothing else changed; the Hardware half of the
+matrix was not run for the same reason. The proofs of the unpack itself are the random test and the live check.
+
+Offline, per vector: about 17 ns before, 1.4-1.9 ns after, on every format timed (9-13x).
+
+### 53.3 Live A / B (ms per game frame; Hardware HF; temporary counters, removed after)
+
+A = new loops, B = original, one counters build, card 2 = `p.ps2`, save 2. Seconds are matched by the scene itself:
+the same VU1 runs and vectors per frame in both runs (the views also agree by screenshot). Own work = busy less the
+StoreImage and ring waits. Medians.
+
+| Spot | VU1 runs, vectors per frame | FPS A / B | Game busy A / B | Own work A / B | Own work A - B | Unpack A / B | Seconds A / B |
+|---|---|---|---|---|---|---|---|
+| save room | 640, 33,696 | 60 / 60 | 5.6 / 9.1 | 4.67 / 5.21 | **-0.54** | 0.06 / 0.54 | 33 / 12 |
+| stone corridor | 1,488, 82,127 | 60 / 60 | 9.7 / 11.9 | 8.99 / 10.41 | **-1.42** | 0.15 / 1.31 | 35 / 5 |
+| Waterfall Cavern, dark first tunnels | 2,043, 116,682 | 59 / 36 | 14.3 / 16.4 | 13.80 / 15.70 | **-1.90** | 0.20 / 1.85 | 14 / 10 |
+| Waterfall Cavern, waterfall view | 1,737, 106,043 | 60 / 42 | 13.3 / 15.3 | 11.46 / 13.24 | **-1.78** | 0.18 / 1.68 | 22 / 67 |
+| the beach, sea view | 1,902, 127,743 | 44 / 40 | 15.4 / 16.1 | 12.35 / 14.21 | **-1.86** | 0.21 / 2.02 | 11 / 26 |
+| the beach, cliffs and sand | 1,445, 114,557 | 60 / 59 | 12.0 / 13.6 | 10.42 / 12.00 | **-1.58** | 0.19 / 1.83 | 42 / 61 |
+
+The save room's busy difference is mostly its StoreImage wait (0.9 / 3.9 ms), not the change. The unpack columns
+include the counter's two clock reads per UNPACK (1,360-4,243 UNPACKs per frame), the same in A and B.
+
+**What is left below 60 in run A:** the beach sea view (42-45 FPS) and one Waterfall Cavern view (A 189-205 s, 40 FPS)
+have the GS thread at 17-20 ms of CPU per frame, with the game thread waiting 0.9-2.7 ms for it in the readback's
+drain; own work there is under 14 ms. That is ER-316's side. The heavy tunnel moments (A 129-138 s, 32-48 FPS) have
+both threads near or over the line (game busy 15-17, GS thread 13-17).
+
+### 53.4 GPU safety
+
+The watchdog (`work_er364\scripts\watchdog.ps1`) was proven on a planted line before each run; 0 driver events, no
+`DEVICE_LOST`, one GPU job at a time. **A hole found and closed:** the app starts background PowerShell with an encoded
+command, so a watchdog that finds a run script by its command line (this card's first version; ER-358's kill list is
+the same kind, Unconfirmed there) never sees it, and neither does a "is the watchdog alive" check. Now the run script
+writes its PID for the watchdog to kill and refuses to launch Hardware without a heartbeat under 20 s old; both proven.
+
+### 53.5 Files
+
+- Recomp: `patches/er364_vif1_unpack.patch` (patch 41, after 40, SHA-1 b741e7e6; `patch -p1 --binary`; before tree +
+  patch = `game_build` byte for byte), its row in `patches/README.md`, this section.
+- `game_build`: patches 1-41, counters removed (five sources at their earlier MD5s, no counter string in the exe).
+- Outside git, `C:\rs\recomp\work_er364`: `scripts\`, `pre\`, `pre_diag\`, `a\`, `b\`, `applytest\`, `bin\`, `logs\`,
+  `shots\`, `ab_sheet.png`, `ab_table.txt`, `matrix_sw.txt`, `watchdog*.txt`.
+
+### 53.6 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: the final exe was not run live (its sources are the A / B build's less the counters); Software live;
+  the beach in check mode (run C2 ended in the cave); the exact count of live comparisons (read from the counters).
+- **Unconfirmed**: one run each for A and B; the GS thread as the cause of the two remaining views (from the counters,
+  no profile); this port's UNPACK behaviour against a real PS2 was not examined (the card keeps it as it was).
+- **Unofficial**: the spot labels other than "Waterfall Cavern"; "own work".
