@@ -28,6 +28,9 @@ How it works (design: Recomp docs/vu1_recomp_design.md sections 4 and 5; runtime
 - ER-260: the function is a template, runT<kFast>; at each FMAC (non-crossed), MAX / MINI and FTOI site the fast path
   (vu1f, ps2_vu1_fast.h) sits under `if constexpr (kFast)` and ER-259's text, unchanged, under the `else`, so
   runT<false> is the original path; run() picks one per run by vu1rc::fastPaths() (PS2X_VU1_FAST).
+- ER-378: a third path, the function runTight, is runT<true>'s text (the fast path alone at each site) with every helper
+  inlined (VU1T_FLATTEN), four helpers from ps2_vu1_tight.h and registers copied 16 bytes at a time; run() picks it by
+  vu1rc::tightPath() (PS2X_VU1_TIGHT).
 
 Names (vu1gen, segment, stub, runT, kFast, ...) are Unofficial.
 """
@@ -40,12 +43,24 @@ CAP_STATES = 8
 # keep only the phase-1 helper).
 FAST_FORMS = ("Add", "Sub", "Mul", "Madd", "Msub")
 FAST_SRCS = ("Bc", "Q", "I", "Vec")
+# ER-378: the helpers runTight takes from ps2_vu1_tight.h (copies equal in every bit); it inlines every other one.
+TIGHT_HELPERS = (("vu1f::fmac<", "vu1t::fmac<"), ("vu1f::ftoi<", "vu1t::ftoi<"), ("vu1x::divValue(", "vu1t::divValue("),
+                 ("vu1x::eleng(", "vu1t::eleng("))
 DATA_SIZE = 0x4000
 LANES = range(4)
 
 
 class Refuse(Exception):
     pass
+
+
+class Alt(str):
+    """ER-378: an emitted line that runTight writes differently: .tight is its text there, None to leave it out."""
+
+    def __new__(cls, text, tight=None):
+        line = super().__new__(cls, text)
+        line.tight = tight
+        return line
 
 
 def cname(c):
@@ -360,6 +375,18 @@ class Gen:
     def emit(self, line, out=None):
         (self.out if out is None else out).append(line)
 
+    def emit_fast(self, call, out):
+        """A fast-path site (ER-260): `if constexpr (kFast) call else ...` in runT, the call alone in runTight (ER-378)."""
+        self.emit(Alt("    if constexpr (kFast) " + call, "    " + call), out)
+        self.emit(Alt("    else"), out)
+
+    def emit_commit(self, reg, queued, mask, out):
+        """A VF / ACC commit: lane by lane in runT, one 16-byte merge in runTight (ER-378: a 16-byte read of the register
+        right after four 4-byte writes has to wait until they reach the cache)."""
+        for n, cc in enumerate(mask_lanes(mask)):
+            self.emit(Alt("    %s[%d] = %s[%d];" % (reg, cc, queued, cc),
+                          "    vu1f::storeDest<0x%Xu>(%s, _mm_loadu_ps(%s));" % (mask, reg, queued) if n == 0 else None), out)
+
     def catch_up(self, t, out=None):
         self.emit("    if (xgAct) { const uint64_t T = cyc + %du; if (T > xg) { xgAct = c.xgkickCycles(T - xg); xg = T; } }"
                   % t, out)
@@ -398,8 +425,9 @@ class Gen:
                 k = e.slot
                 lanes = mask_lanes(e.mask)
                 if lanes:
-                    self.emit("    { uint8_t *const a = mem + sta[%d]; %s }" % (k, " ".join(
-                        "std::memcpy(a + %d, &stw[%d][%d], 4);" % (4 * cc, k, cc) for cc in lanes)), out)
+                    text = "    { uint8_t *const a = mem + sta[%d]; %s }" % (k, " ".join(
+                        "std::memcpy(a + %d, &stw[%d][%d], 4);" % (4 * cc, k, cc) for cc in lanes))
+                    self.emit(Alt(text, "    std::memcpy(mem + sta[%d], stw[%d], 16);" % (k, k)) if len(lanes) == 4 else text, out)
                 if st.xgk:
                     self.emit("    if (xgAct && (((sta[%d] - xgSrc) & 0x3FF0u) < xgTot || xgTot >= 0x4000u)) ovl = true;"
                               % k, out)
@@ -407,8 +435,7 @@ class Gen:
                 st.q["store"][k] = None
         for e in st.q["vf"]:
             if e and e.ready == r:
-                for cc in mask_lanes(e.live):
-                    self.emit("    s.vf[%d][%d] = vfq[%d][%d];" % (e.reg, cc, e.slot, cc), out)
+                self.emit_commit("s.vf[%d]" % e.reg, "vfq[%d]" % e.slot, e.live, out)
                 st.q["vf"][e.slot] = None
         for e in st.q["vi"]:
             if e and e.ready == r:
@@ -417,8 +444,7 @@ class Gen:
                 st.q["vi"][e.slot] = None
         for e in st.q["acc"]:
             if e and e.ready == r:
-                for cc in mask_lanes(e.live):
-                    self.emit("    s.acc[%d] = accq[%d][%d];" % (cc, e.slot, cc), out)
+                self.emit_commit("s.acc", "accq[%d]" % e.slot, e.live, out)
                 st.q["acc"][e.slot] = None
         return stored
 
@@ -555,16 +581,16 @@ class Gen:
                 dst = "s.acc" if to_acc else "s.vf[%d]" % fd
                 fast = form in FAST_FORMS and srcop in FAST_SRCS
                 if fast:  # ER-260: the fast path (vu1f, ps2_vu1_fast.h); the else branch is ER-259's text unchanged
-                    self.emit("    if constexpr (kFast) { std::memcpy(%s, %s, 16); vu1f::fmac<vu1x::FmacForm::%s, "
-                              "vu1x::FmacSrc::%s, 0x%Xu, %du>(s.vf[%d], s.vf[%d], s.acc, s.q, s.i, %s, flm[%d], fls[%d], "
-                              "flx[%d]); }" % (tmp, dst, form, srcop, dest, bc, fs, ft, tmp, k, k, k), out)
-                    self.emit("    else", out)
-                self.emit("    { vu1x::FmacLanes L; vu1x::fmac<vu1x::FmacForm::%s, vu1x::FmacSrc::%s>(0x%X, %d, s.vf[%d], "
-                          "s.vf[%d], s.acc, s.q, s.i, L);" % (form, srcop, dest, bc, fs, ft), out)
-                self.emit("      vu1x::fmacMacStatus(L.laneFlags, 0x%X, flm[%d], fls[%d]); flx[%d] = L.extraSticky;"
-                          % (dest, k, k, k), out)
-                self.emit("      std::memcpy(%s, %s, 16); %s }" % (tmp, dst, " ".join(
-                    "%s[%d] = L.value[%d];" % (tmp, cc, cc) for cc in mask_lanes(dest))), out)
+                    self.emit_fast("{ std::memcpy(%s, %s, 16); vu1f::fmac<vu1x::FmacForm::%s, "
+                                   "vu1x::FmacSrc::%s, 0x%Xu, %du>(s.vf[%d], s.vf[%d], s.acc, s.q, s.i, %s, flm[%d], fls[%d], "
+                                   "flx[%d]); }" % (tmp, dst, form, srcop, dest, bc, fs, ft, tmp, k, k, k), out)
+                slow = Alt if fast else str  # with a fast path, runTight leaves ER-259's text out
+                self.emit(slow("    { vu1x::FmacLanes L; vu1x::fmac<vu1x::FmacForm::%s, vu1x::FmacSrc::%s>(0x%X, %d, s.vf[%d], "
+                               "s.vf[%d], s.acc, s.q, s.i, L);" % (form, srcop, dest, bc, fs, ft)), out)
+                self.emit(slow("      vu1x::fmacMacStatus(L.laneFlags, 0x%X, flm[%d], fls[%d]); flx[%d] = L.extraSticky;"
+                               % (dest, k, k, k)), out)
+                self.emit(slow("      std::memcpy(%s, %s, 16); %s }" % (tmp, dst, " ".join(
+                    "%s[%d] = L.value[%d];" % (tmp, cc, cc) for cc in mask_lanes(dest)))), out)
                 upper_val = tmp
         else:
             op = u & 0x3F
@@ -620,10 +646,10 @@ class Gen:
                 if vd == 0:
                     raise Refuse("%s: upper op writes vf0 directly" % src)
                 if fast_call:  # ER-260: the fast path; the else branch is ER-259's text unchanged
-                    self.emit("    if constexpr (kFast) { std::memcpy(uv, s.vf[%d], 16); %s }" % (vd, fast_call), out)
-                    self.emit("    else", out)
-                self.emit("    { %s std::memcpy(uv, s.vf[%d], 16); %s }" % (pre, vd, " ".join(
-                    "uv[%d] = %s;" % (cc, exprs(cc)) for cc in mask_lanes(dest))), out)
+                    self.emit_fast("{ std::memcpy(uv, s.vf[%d], 16); %s }" % (vd, fast_call), out)
+                slow = Alt if fast_call else str
+                self.emit(slow("    { %s std::memcpy(uv, s.vf[%d], 16); %s }" % (pre, vd, " ".join(
+                    "uv[%d] = %s;" % (cc, exprs(cc)) for cc in mask_lanes(dest)))), out)
                 upper_val = "uv"
         if bool(up.vf_write[0] != 0 or up.acc_write) != (upper_val is not None):
             raise Refuse("%s: upper write does not match the decode" % src)
@@ -660,8 +686,9 @@ class Gen:
                     addr = "vu1x::lsuAddressReg(s.vi[0], 0x4000u)"
             if ldest and vft:
                 if p.suppressed_lower_vf != vft:
-                    self.emit("    { const uint32_t a = %s; std::memcpy(lv, s.vf[%d], 16); %s }" % (addr, vft, " ".join(
-                        "std::memcpy(&lv[%d], mem + a + %d, 4);" % (cc, 4 * cc) for cc in mask_lanes(ldest))), out)
+                    text = "    { const uint32_t a = %s; std::memcpy(lv, s.vf[%d], 16); %s }" % (addr, vft, " ".join(
+                        "std::memcpy(&lv[%d], mem + a + %d, 4);" % (cc, 4 * cc) for cc in mask_lanes(ldest)))
+                    self.emit(Alt(text, "    std::memcpy(lv, mem + %s, 16);" % addr) if ldest == 0xF else text, out)
                     lower_val = "lv"
             elif ldest and vft == 0:
                 raise Refuse("%s: %s writes vf0 directly" % (src, ln))
@@ -1121,8 +1148,15 @@ class Gen:
             self.block(pc, st, label, is_entry)
         return labels
 
+    def tight_lines(self, lines):
+        """runTight's text of runT's lines (ER-378): the fast paths alone, with ps2_vu1_tight.h's copies."""
+        text = [t for t in (getattr(l, "tight", l) for l in lines) if t is not None]
+        for old, new in TIGHT_HELPERS:
+            text = [t.replace(old, new) for t in text]
+        return text
+
     def cpp_function(self, fn_name):
-        """The whole translated program as one C++ function (after generate())."""
+        """The whole translated program as C++ (after generate()): runT<kFast>, runTight and the function picking one."""
         labels = self.generate()
         lines = []
         w = lines.append
@@ -1166,8 +1200,13 @@ class Gen:
         lines.extend(self.stubs)
         w("}")
         w("")
+        # ER-378: runT<true>'s operations again, every helper inlined into the function (VU1T_FLATTEN, ps2_vu1_tight.h)
+        lines.extend(["VU1T_FLATTEN vu1rc::Exit %sTight(vu1rc::Ctx &c, uint32_t entryPc)" % fn_name]
+                     + self.tight_lines(lines[2:]))
         w("vu1rc::Exit %s(vu1rc::Ctx &c, uint32_t entryPc)" % fn_name)
         w("{")
+        w("    if (vu1rc::tightPath())")
+        w("        return %sTight(c, entryPc);" % fn_name)
         w("    return vu1rc::fastPaths() ? %sT<true>(c, entryPc) : %sT<false>(c, entryPc);" % (fn_name, fn_name))
         w("}")
         self.stats["stubs"] = self.nstub

@@ -6630,3 +6630,123 @@ changed; nothing was regenerated, rebuilt or run.
 **ER-408 (Tue 8 Dec 2026):** the decomp has func_001D73D0 in C since ER-407, so its symbol stops before the pad word and the map came
 out different (505d1801). The script's `ENDS` table keeps that row's old end, 0x001D7408: the map is c53d8c32 again, from the ELF
 before and after. An end that is not the symbol's own or one word past it, or that reaches into the next row, stops the script.
+
+## 58. ER-378: the tight VU1 path, part 1 (ER-365's build card 2) (Tue 8 Dec 2026)
+
+Written by ER-378 (Opus 5.5, high, Ultracode off), Tue 8 Dec 2026, 03:09-03:36 and 10:07-11:20 Eastern; LuciDin drove the
+live runs (check 11:00, A / B 11:07). Question (design `vu1_recomp_design.md` 11.3 step 2): make the translated VU1
+programs faster as a third generated function, with every result the same.
+
+**Short answer: the VU1 work drops by 2.8-3.9 ms per frame (about a third), and all three spots measured reach 60 FPS.**
+The card as written (helpers inlined, double constants as bit patterns) gives 0.6-1.0 ms of that; the rest comes from two
+changes found on the way and added on LuciDin's yes ("Yes, add them", Tue 8 Dec, about 03:33). Patch 44
+(`er378_vu1_tight.patch`), switch `PS2X_VU1_TIGHT` (unset or `1` = the tight path, the default on LuciDin's yes of Sun 6
+Dec, design Q12; `0` = the paths before it). Live check: 4.0 million runs compared, 0 mismatches.
+
+### 58.1 The change
+
+The generator writes `runTight` beside `runT<false>` and `runT<true>`, which stay as they were. It is `runT<true>`'s text
+with four differences:
+
+| Change | Part | Why the result is the same |
+|---|---|---|
+| every helper inlined: `[[msvc::flatten]]` on the function | card | the same code, no calls |
+| double constants as bit patterns (copies of `fmac` and `ftoi` in `ps2_vu1_tight.h`) | card | the same values; the conversions raised no exception bit |
+| a register is copied 16 bytes at a time (VF and ACC commits, LQ, SQ), not lane by lane | added | the same lanes written; before, the next 16-byte read had to wait for four 4-byte writes (the likely reason, not measured apart) |
+| MAC, status and sticky bits built in one vector | added | the same compares, then integer instructions only |
+
+- **The attribute:** MSVC 14.41 accepts and honours both forms. `[[msvc::forceinline_calls]]` is not recursive and left 481
+  calls in program 0x1000; `flatten` left none of the helpers.
+- Two small copies more, so that no library call is left: DIV's sign test, and ELENG's square root as one instruction.
+- `PS2X_VU1_FAST=0` still means the original path, whatever `PS2X_VU1_TIGHT` says.
+
+### 58.2 The compiled code
+
+`runTight` calls only the runtime (`xgkickCycles`, `setCycle`, the bail-out calls and so on) and the compiler's stack check.
+`runT<false>` and `runT<true>` compile to the same 142,040 instructions as before, in both programs.
+
+| Program 0x1000 | `runT<true>` | `runTight` |
+|---|---|---|
+| whole function, instructions / calls | 39,962 / 687 | 32,632 / 110 |
+| vertex loop, instructions per pass | 3,831-3,950 | 3,122-3,250 |
+| vertex loop, stack references per pass | 440-642 | 354-407 |
+
+### 58.3 Proofs
+
+| Proof | Result |
+|---|---|
+| 13 VU1 captures: `PS2X_VU1_TIGHT` 1, unset and 0; `PS2X_VU1_FAST` 0 / 1; `PS2X_VU1_RECOMP` 1 and check | 0 differences; 129,559 runs compared per check pass, **0 mismatches**, 0 bookkeeping-only; every run translated and ended |
+| Forced bail-outs (`--debug-bail`), 5 seeds, mode 1 and check; 120 more seeds on one capture, mode 1 | 1.47 million bail-outs, **all 607 pair boundaries hit**, 0 differences, 0 mismatches |
+| `--budget` stops, 18 budgets, check mode | 0 mismatches, 0 bookkeeping-only |
+| Damaged captures (`--mutate`), 3 seeds, check mode | about 54,000 runs per seed stopped on a packet error, 0 mismatches |
+| `--xgkick-fuzz`, 3 seeds | 300,000 transfers, 1.9 million compares, 0 differences |
+| Helper tests, random (4 MXCSR modes) and exhaustive, exception bits included | 0 differences: FTOI over all 2^32 values; ADD, SUB, MUL, MADD, MSUB, DIV and ELENG over 2^32 cases each; the square root over every value it can get |
+| 13 planted errors | all caught: 7 in the helpers (by the tests, 3 of them by the replays too), 6 in the generated text (by check mode) |
+| Live check (`PS2X_VU1_RECOMP=check`, Hardware HF, 390 s: the tunnels and the insect cave) | **3,997,696 runs compared at the last line, 0 mismatches**, 0 bookkeeping-only |
+
+`er139_vu1_tests` passes 57 of 58. The one failure is the known one ("MSCAL can start a VU1 XGKICK program and update GS
+VRAM", section 30.2); with `PS2X_GS_THREAD=0` all 58 pass, which supports ER-258's guess that the GS thread causes it.
+The GS replay matrix was not run: it runs none of this code.
+
+### 58.4 Offline timing (replay, ms per frame, medians of 5 rounds of 9 passes; one pinned core, quiet machine)
+
+| Capture | Before (`TIGHT=0`) | The card as written | Tight path | Change |
+|---|---|---|---|---|
+| vu1_20261126_163429_1 | 2.11 | 2.02 | **1.40** | -34% |
+| vu1_20261126_163454_2 | 5.06 | 4.87 | **3.32** | -35% |
+| vu1_20261126_163524_3 | 5.07 | 4.88 | **3.32** | -35% |
+| vu1_20261126_164622_1 | 8.44 | 8.15 | **5.43** | -36% |
+| vu1_20261128_041758_1 | 2.50 | 2.40 | **1.62** | -35% |
+| vu1_20261128_041813_2 | 5.65 | 5.43 | **3.67** | -35% |
+| vu1_20261128_041821_3 | 5.66 | 5.44 | **3.69** | -35% |
+| vu1_20261128_042144_1 | 7.59 | 7.33 | **4.88** | -36% |
+| vu1_20261128_042203_2 | 7.58 | 7.33 | **4.88** | -36% |
+| vu1_20261128_042246_3 | 7.60 | 7.33 | **4.88** | -36% |
+| vu1_20261128_142733_1 | 7.81 | 7.44 | **4.98** | -36% |
+| vu1_20261128_142743_2 | 7.70 | 7.44 | **4.95** | -36% |
+| vu1_20261128_142805_3 | 6.93 | 6.72 | **4.40** | -36% |
+
+That is 1.51-1.57x; the card as written alone is 1.03-1.05x, under its estimate of 1.1-1.25x.
+
+### 58.5 Live A / B (ms per game frame; Hardware HF; temporary counters, in a separate exe)
+
+One run; the game switched by itself every 4 s (before, tight, before, as written) while LuciDin stood still. "Paired" sets
+each 4 s stretch against the mean of the "before" stretches around it (standard error, number of stretches).
+
+| Spot | VU1 runs per frame | FPS before / tight | VU1 before / as written / tight | VU1, tight, paired | Own work before / tight | Own work, tight, paired |
+|---|---|---|---|---|---|---|
+| dark first tunnels | 2,043 | 58 / 60 | 8.96 / 8.30 / 6.08 | **-2.79** (0.08, 2) | 13.8 / 10.8 | -2.77 (0.27, 2) |
+| insect cave | 2,433 | 59 / 60 | 9.70 / 9.26 / 6.77 | **-2.99** (0.13, 6) | 13.7 / 10.6 | -3.04 (0.22, 6) |
+| marble hall | 3,843 | 56 / 60 | 11.45 / 10.31 / 7.58 | **-3.87** (0.04, 12) | 15.4 / 11.3 | -4.03 (0.07, 12) |
+
+- The card as written alone, paired: -0.64 (0.06, 2), -0.59 (0.26, 6), -1.04 (0.14, 12).
+- **Load, logged this time:** other programs used 18% of the machine (median) in the tunnels, 28% in the insect cave, 11% in
+  the marble hall. The insect cave's first minute was the busiest (40-50 FPS on every path), so its levels above are
+  from the later, quieter part; its paired figures use all of it.
+
+### 58.6 What is left of ER-379 (Unconfirmed)
+
+The added copies already remove the waiting that ER-379's "state in locals" was to remove. Left: the register copies through
+memory themselves, about 100 bookkeeping stores per loop pass, and MAC words that nothing reads. A guess from the instruction
+counts: 1.1-1.3x on the VU1 part, **-0.6 to -1.7 ms per frame**. The three spots here hold 60 FPS without it.
+
+### 58.7 GPU safety
+
+The watchdog was proven on a planted line before each of the two launches; one GPU job at a time, 0 driver events, no real
+`DEVICE_LOST`.
+
+### 58.8 Files
+
+- Recomp: `tools/recomp/vu1recomp/gen.py`, `__main__.py`; `patches/er378_vu1_tight.patch` (patch 44, after 43, SHA-1
+  07b98ae3; `patch -p1 --binary`, CRLF; before tree + patch = `game_build` byte for byte), its row in `patches/README.md`,
+  the switch in `README.md`, `tools/recomp/ER-139_vu1_recomp.md`, this section.
+- `game_build`: patches 1-44, no counters. One patch for both parts: the card as written was never shipped alone.
+- Outside git, `C:\rs\recomp\work_er378`: `scripts\`, `pre\`, `bin\`, `v1\` (the card as written), `gen_debug\`, `plant\`,
+  `abdir\` (the A / B exe), `logs\`, `shots\`.
+
+### 58.9 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: the final exe's speed outside check mode (the A / B exe has the same path plus counters); the marble
+  hall in check mode; Software live; other places; another CPU.
+- **Unconfirmed**: one A / B run, with two paired stretches in the tunnels; why the 16-byte copies help; 58.6's estimate.
+- **Unofficial**: the switch and function names; the spot labels.

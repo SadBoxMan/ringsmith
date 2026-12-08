@@ -111,6 +111,7 @@ def main(argv):
                  '#include "runtime/ps2_vu1_recomp.h"',
                  '#include "ps2_vu1_exact.h"',
                  '#include "ps2_vu1_fast.h" // ER-260: the fast paths (runT<true>)',
+                 '#include "ps2_vu1_tight.h" // ER-378: the tight path (runTight)',
                  '#include "vu1gen.h"',
                  "#include <cstdint>",
                  "#include <cstdio>",

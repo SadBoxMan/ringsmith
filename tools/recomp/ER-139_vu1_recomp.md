@@ -92,3 +92,17 @@ or two (double) lanes at once, with the branches as exact masks, lanes outside d
 exception bits; tests `ps2xTest/src/ps2_vu1_fast_tests.cpp` (`ER260_EXHAUSTIVE=1` for the 2^32-case domains). The
 report line counts the sites ("fast-path sites"). Crossed forms (OPMSUB / OPMULA), ITOF, ABS, CLIP and the lower ops keep
 the phase-1 code in both instantiations.
+
+## The tight path (ER-378, the 44th local patch `er378_vu1_tight.patch`; spike 58)
+
+Each program also gets a third path, the function `runTight`; `run` calls it when `vu1rc::tightPath()` says so (`PS2X_VU1_TIGHT`:
+unset or `1` = on, `0` = `runT` by `PS2X_VU1_FAST`; `PS2X_VU1_FAST=0` always means `runT<false>`). It is `runT<true>`'s
+text with the differences below; `runT`'s own text is unchanged. In `gen.py` a line that differs is an `Alt` (its tight text,
+or none), and `TIGHT_HELPERS` names the helpers taken from `src/lib/vu/ps2_vu1_tight.h`.
+
+- `VU1T_FLATTEN` (`[[msvc::flatten]]`) inlines every helper; only the runtime's calls are left.
+- `vu1t::fmac` / `ftoi`: double constants as bit patterns; `fmac` builds MAC, status and sticky bits in one vector.
+  `vu1t::divValue` / `eleng`: no library call.
+- VF / ACC commits, full LQ and full SQ copy 16 bytes at a time.
+
+Compared with the phase-1 helpers in `ps2xTest/src/ps2_vu1_fast_tests.cpp`, host exception bits included.

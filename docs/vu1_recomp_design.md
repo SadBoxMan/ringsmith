@@ -714,6 +714,10 @@ LuciDin drives, Hardware HF, GPU watchdog).
     fallback only if the attributes fail, with the disassembly proof below then run on the old paths' behaviour
     (replays) instead.
 
+**Built by ER-378 (Tue 8 Dec 2026, patch 44, spike 58):** with `[[msvc::flatten]]` (the attributes work); this step alone
+1.03-1.05x in the replays, -0.6 to -1.0 ms per frame live. With two changes added on LuciDin's yes (16-byte register copies,
+flags from one vector): 1.51-1.57x, **-2.8 to -3.9 ms**.
+
 **Estimate (Unconfirmed):** 1.1-1.25x on the generated-code block (33-70 calls per pass and the constant rebuilds
 go): -0.6 to -2.3 ms per frame at the dips.
 
@@ -726,6 +730,9 @@ relocation targets normalised (shows the original and ER-260 paths compile to th
 A / B.
 
 #### Step 3: the tight path, part 2: state in locals, bookkeeping at the exits, MAC where it is read (build card 3)
+
+**After ER-378 (Tue 8 Dec 2026):** the lane-by-lane copies and what they cost are gone already; the new estimate for the rest of this
+step is 1.1-1.3x on the VU1 part, -0.6 to -1.7 ms per frame (Unconfirmed; spike 58.6).
 
 **What** (generator work in `gen.py`, `runTight` only):
 
