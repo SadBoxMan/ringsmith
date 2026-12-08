@@ -6626,3 +6626,7 @@ changed; nothing was regenerated, rebuilt or run.
 | Each of the three renamed | the same map (a rename is no longer an error) |
 | Each of the three removed | stops, nothing written; for 0x001D73D0 also with `--accept-changes` |
 | Another function removed, or shortened with the count unchanged | stops, nothing written |
+
+**ER-408 (Tue 8 Dec 2026):** the decomp has func_001D73D0 in C since ER-407, so its symbol stops before the pad word and the map came
+out different (505d1801). The script's `ENDS` table keeps that row's old end, 0x001D7408: the map is c53d8c32 again, from the ELF
+before and after. An end that is not the symbol's own or one word past it, or that reaches into the next row, stops the script.

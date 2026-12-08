@@ -25,6 +25,10 @@ DATA_LABELLED = (0x001D73D0, 0x001D7658, 0x001DECA0)
 # Split off, 0x001D8220 would also wake the analyzer's binding sceCdInitEeCB@0x001D8220, which has no effect inside a
 # longer row: the runtime's version would replace the shipped code.
 JOIN = {0x001D8220: 0x001D8148}
+# ER-408: rows that keep the end they have in the game's map: {start: end}. The decomp has func_001D73D0 in C since
+# ER-407, so its symbol stops before the pad word (`nop`) at 0x001D7404. Only an end at, or one such word past, the
+# symbol's own is taken, and never one that reaches into the next row.
+ENDS = {0x001D73D0: 0x001D7408}
 args = [a for a in sys.argv[1:] if a != '--accept-changes']
 accept = len(args) != len(sys.argv) - 1
 src, dst = args
@@ -63,6 +67,17 @@ for v, n, sz in rows:
     else:
         joined.append((v, n, sz))
 rows = joined
+for i, (v, n, sz) in enumerate(rows):
+    if v not in ENDS:
+        continue
+    end = ENDS[v]
+    if end - (v + sz) not in (0, 4):
+        sys.exit(f'ERROR: 0x{v:08X} ({n}) ends at 0x{v+sz:08X}, ENDS says 0x{end:08X}; nothing written')
+    if i + 1 < len(rows) and end > rows[i + 1][0]:
+        sys.exit(f'ERROR: ENDS: 0x{v:08X} ({n}) to 0x{end:08X} reaches into 0x{rows[i+1][0]:08X}; nothing written')
+    if end != v + sz:
+        print(f'0x{v:08X} ({n}) ends at 0x{end:08X}, not 0x{v+sz:08X}')
+    rows[i] = (v, n, end - v)
 text = 'name,start,end,size\n' + ''.join(f'func_{v:08X},0x{v:08X},0x{v+sz:08X},{sz}\n' for v, n, sz in rows)
 sha1 = hashlib.sha1(text.encode()).hexdigest()
 print(len(rows), 'functions, of which', len(data_blocks), 'data-labelled code blocks:', ', '.join(sorted(data_blocks)))
