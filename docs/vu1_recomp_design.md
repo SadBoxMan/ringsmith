@@ -676,6 +676,8 @@ calls `Ctx::xgkickCycles(n)` and `Ctx::flush()`.
   dispatch walk and `canonical()`'s scan; about 1,500-2,800 runs per frame at the dips). Build a trim only if the
   replay timing shows at least 0.15 ms per frame, as its own switch.
 
+**Built by ER-377 (Tue 8 Dec 2026, patch 43, spike 55): measured -0.45 to -0.66 ms; the per-run trim not built.**
+
 **Estimate (Unconfirmed):** -0.3 to -0.8 ms per frame at the dips (the flush's 0.4-0.8 ms mostly goes; the
 epilogue's catch-ups get cheaper; ER-273's qword copy already took the copy cost itself). Offline: the replay passes
 5-12% faster.

@@ -1,0 +1,448 @@
+diff -ruN --binary a/ps2xRuntime/include/runtime/er377_vu1_bulk.h b/ps2xRuntime/include/runtime/er377_vu1_bulk.h
+--- a/ps2xRuntime/include/runtime/er377_vu1_bulk.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/er377_vu1_bulk.h	2026-12-07 14:57:55.165712700 -0500
+@@ -0,0 +1,20 @@
++#pragma once
++// ER-377 local (Ringsmith; the VU1 recompiler design, section 11.3 step 1): the translated VU1 programs' XGKICK
++// catch-ups and run end in bulk, with the same result as one call per VU cycle (vu/ps2_vu1_recomp.cpp).
++// PS2X_VU1_BULK unset or 1 = on, 0 = the original calls (progressXgkick once per cycle, flushPipelines). Read once at
++// start. The interpreter never uses it. Proof: PS2X_VU1_RECOMP=check, and er139_vu1_replay --xgkick-fuzz.
++
++#include <cstdio>
++#include <cstdlib>
++
++namespace er377
++{
++inline bool g_bulk = []
++{
++    const char *v = std::getenv("PS2X_VU1_BULK");
++    const bool on = v == nullptr || v[0] != '0';
++    std::fprintf(stderr, "[er377] VU1 XGKICK cycles and run end: %s\n", on ? "bulk" : "original (PS2X_VU1_BULK=0)");
++    return on;
++}();
++inline bool on() { return g_bulk; }
++} // namespace er377
+diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-12-07 14:57:55.143876500 -0500
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-12-07 14:57:55.155394900 -0500
+@@ -2,6 +2,9 @@
+ // bail-out materialisation and check mode. API and rules: include/runtime/ps2_vu1_recomp.h.
+ 
+ #include "runtime/ps2_vu1_recomp.h"
++#include "runtime/er104_speed.h"    // ER-377 local
++#include "runtime/er273_xgkick.h"   // ER-377 local
++#include "runtime/er377_vu1_bulk.h" // ER-377 local (PS2X_VU1_BULK)
+ #include "runtime/ps2_memory.h"
+ #include "runtime/ps2_vu1.h"
+ #include "er139_vu1_capture.h"
+@@ -266,7 +269,149 @@
+         static void xgkickStart(V &v, uint32_t q) { v.startXgkick(q); }
+         static void xgkickCycle(V &v) { v.progressXgkick(); }
+         static bool xgkickActive(const V &v) { return v.m_xgkick.active; }
+-        static void flush(V &v) { v.flushPipelines(); }
++        static void flush(V &v)
++        {
++            if (er377::on()) // ER-377 local
++                finishBulk(v);
++            else
++                v.flushPipelines();
++        }
++
++        // ER-377 local: up to `qwords` PATH1 qwords of the active XGKICK at once. KEEP IN STEP with
++        // VU1Interpreter::progressXgkick (ps2_vu1_core.cpp): the loop body is its per-qword body (buffer-limit stop, copy,
++        // GIF tag, end of packet), with the qwords inside a tag's data copied as one span, since nothing but the copy
++        // happens there (a tag's end never passes the buffer). The caller has checked the data pointer and settled
++        // cycleCredit (0 whenever a qword has just moved). kClock: qword j moves at cycle firstCycle + 2j, and m_cycle
++        // is set to it, as advanceOneCycle would have left it.
++        template <bool kClock>
++        static void xgkickQwords(V &v, uint64_t qwords, uint64_t firstCycle)
++        {
++            auto &x = v.m_xgkick;
++            constexpr uint32_t kBuffer = V::XgkickPipeline::kBufferSize;
++            const uint32_t size = v.m_activeVuDataSize;
++            const uint8_t *const data = v.m_activeVuData;
++            uint64_t done = 0;
++            auto clock = [&](uint64_t j)
++            {
++                if constexpr (kClock)
++                {
++                    v.m_cycle = firstCycle + 2u * j;
++                    v.m_state.cycles = v.m_cycle;
++                }
++            };
++            x.cycleCredit = 0u;
++            while (x.active && done < qwords)
++            {
++                const uint32_t at = x.copiedBytes;
++                if (at > kBuffer - 16u)
++                {
++                    clock(done);
++                    v.reportReservedInstruction(false, 0xFFFFFFFBu);
++                    x.active = false;
++                    return;
++                }
++                uint32_t span = 1u;
++                if (x.currentTagEnd > at)
++                {
++                    span = std::min((x.currentTagEnd - at + 15u) / 16u, (kBuffer - at) / 16u);
++                    if (span > qwords - done)
++                        span = static_cast<uint32_t>(qwords - done);
++                }
++                uint8_t *const dst = x.packet.data() + at;
++                uint32_t start = x.sourceAddress + at;
++                if (start >= size)
++                    start %= size;
++                const uint32_t bytes = span * 16u;
++                if (er273::on() && bytes <= size && start <= size - bytes)
++                    std::memcpy(dst, data + start, bytes);
++                else
++                    for (uint32_t i = 0; i < bytes; ++i)
++                        dst[i] = data[(x.sourceAddress + at + i) % size];
++                if (er273::checking())
++                {
++                    er273::g_checks += span;
++                    for (uint32_t i = 0; i < bytes; ++i)
++                        if (dst[i] != data[(x.sourceAddress + at + i) % size])
++                        {
++                            er273::violation("bulk XGKICK span differs from the byte-by-byte copy");
++                            break;
++                        }
++                }
++                x.copiedBytes = at + bytes;
++                done += span;
++                clock(done - 1u);
++
++                if (x.currentTagEnd == 0u)
++                {
++                    uint64_t tagLo = 0;
++                    std::memcpy(&tagLo, dst, sizeof(tagLo));
++                    uint64_t tagBytes = 0u;
++                    bool tagEop = false;
++                    if (!vu1x::gifTagBytes(tagLo, tagBytes, tagEop))
++                    {
++                        v.reportReservedInstruction(false, 0xFFFFFFF8u);
++                        x.active = false;
++                        return;
++                    }
++                    if (tagBytes > kBuffer - at)
++                    {
++                        v.reportReservedInstruction(false, 0xFFFFFFFBu);
++                        x.active = false;
++                        return;
++                    }
++                    x.currentTagEnd = at + static_cast<uint32_t>(tagBytes);
++                    x.currentTagEop = tagEop;
++                    if (tagEop)
++                        x.totalBytes = x.currentTagEnd;
++                }
++                if (x.copiedBytes >= x.currentTagEnd)
++                {
++                    if (x.currentTagEop)
++                        v.finishXgkick();
++                    else
++                    {
++                        x.currentTagEnd = 0u;
++                        x.currentTagEop = false;
++                    }
++                }
++            }
++        }
++
++        // The same as n progressXgkick calls: every second cycle moves a qword (cycleCredit carries the odd one), and
++        // after the transfer has ended the remaining calls change nothing.
++        static void xgkickBulk(V &v, uint64_t n)
++        {
++            auto &x = v.m_xgkick;
++            if (n == 0u || !x.active || !v.m_activeVuData || v.m_activeVuDataSize == 0u)
++                return;
++            const uint64_t credit = x.cycleCredit + n;
++            if (credit >= 2u)
++                xgkickQwords<false>(v, credit / 2u, 0u);
++            if (x.active)
++                x.cycleCredit = static_cast<uint32_t>(credit & 1u);
++        }
++
++        // The same as flushPipelines when the XGKICK is the only thing pending: the cycles until the transfer ends, one
++        // qword every second cycle. ER-104's commit hint as those cycles' commit passes (with nothing queued) leave it:
++        // ~0 once a pass ran (at or after the hint; at every cycle with PS2X_SPEEDUPS=0), else unchanged.
++        static void finishBulk(V &v)
++        {
++            auto &x = v.m_xgkick;
++            if (x.active && v.m_activeVuData && v.m_activeVuDataSize != 0u && x.cycleCredit < 2u)
++            {
++                x.active = false;
++                const bool more = v.pipelinesPending();
++                x.active = true;
++                if (!more)
++                {
++                    xgkickQwords<true>(v, ~0ull, v.m_cycle + (2u - x.cycleCredit));
++                    if (!er104speed::on() || v.m_cycle >= v.m_nextCommitCycle)
++                        v.m_nextCommitCycle = ~0ull;
++                    return;
++                }
++            }
++            v.flushPipelines();
++        }
+ 
+         // ER-259 local: raw bookkeeping, slot-exact queue entries, XGKICK cycles and pre-scan.
+         static Ctx::Book book(V &v)
+@@ -344,8 +489,11 @@
+         }
+         static bool xgkickCycles(V &v, uint64_t n)
+         {
+-            for (uint64_t k = 0; k < n && v.m_xgkick.active; ++k)
+-                v.progressXgkick();
++            if (er377::on()) // ER-377 local
++                xgkickBulk(v, n);
++            else
++                for (uint64_t k = 0; k < n && v.m_xgkick.active; ++k)
++                    v.progressXgkick();
+             return v.m_xgkick.active;
+         }
+         // The tag walk of progressXgkick without copying: a tag at every primitive's start, its size from
+diff -ruN --binary a/ps2xRuntime/tools/er139_vu1_replay.cpp b/ps2xRuntime/tools/er139_vu1_replay.cpp
+--- a/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-12-07 14:57:55.149393300 -0500
++++ b/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-12-07 14:57:55.160902000 -0500
+@@ -3,6 +3,10 @@
+ // er139_vu1_replay <file.er139vu> [--repeat N] [--quiet] [--max-report N] [--budget CYCLES]
+ // (ER-259 local: --budget gives every run that cycle budget instead of the recorded one, to test the budget-stop path
+ // with PS2X_VU1_RECOMP=check; the comparison with the live run then differs by design.)
++// (ER-377 local: --mutate SEED damages every run's entry data memory (GIF tags above all), so packets the interpreter
++// stops on and packets of other shapes are sent; for PS2X_VU1_RECOMP=check, the comparison with the live run then differs
++// by design. er139_vu1_replay --xgkick-fuzz N [SEED]: no capture; N random XGKICK transfers through the original calls
++// and the bulk ones (er377_vu1_bulk.h), every field, packet and error line compared after every step.)
+ //
+ // Feeds every captured run again through VU1Interpreter::run (the same ps2_runtime library the game links): each run
+ // starts from its recorded entry state (VU1State and every scheduler member) and entry data memory, with the micro
+@@ -16,6 +20,7 @@
+ 
+ #include "runtime/er104_speed.h"
+ #include "runtime/er273_xgkick.h" // ER-273 local
++#include "runtime/er377_vu1_bulk.h" // ER-377 local
+ #include "runtime/gs/er142_gs_capture.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ps2_memory.h"
+@@ -29,6 +34,7 @@
+ #include <iostream>
+ #include <map>
+ #include <memory>
++#include <random>
+ #include <sstream>
+ #include <string>
+ #include <vector>
+@@ -131,9 +137,140 @@
+         return s;
+     }
+ 
++    // ER-377 local: a GIF tag's low half; kind 0-5 well formed and small, else damaged.
++    uint64_t fuzzTag(std::mt19937_64 &rng)
++    {
++        const uint32_t kind = static_cast<uint32_t>(rng() % 16u);
++        uint64_t nloop = rng() % 24u, flg = rng() & 3u, nreg = rng() & 15u, eop = rng() % 3u == 0u;
++        if (kind == 6u)
++            nloop = 0x7FFFu;
++        else if (kind == 7u)
++            nloop = rng() & 0x7FFFu;
++        else if (kind == 8u)
++            nloop = 0x1000u, flg = 2u; // the largest packets, at and just past the 64 KiB buffer
++        else if (kind == 9u)
++            nloop = 0xFFEu + rng() % 3u, flg = 2u;
++        return nloop | (eop << 15) | (flg << 58) | (nreg << 60);
++    }
++
++    // ER-377 local: --xgkick-fuzz. a runs the original calls, b the bulk ones, from the same state.
++    int xgkickFuzz(uint64_t count, uint64_t seed)
++    {
++        std::mt19937_64 rng(seed);
++        auto gs = std::make_unique<GS>();
++        std::unique_ptr<VU1Interpreter> vu[2];
++        std::vector<uint8_t> data[2], blob[2], base, code(PS2_VU1_CODE_SIZE, 0u);
++        std::vector<std::vector<uint8_t>> sink[2];
++        std::ostringstream err[2];
++        vu1rc::setMode(vu1rc::Mode::Off);
++        for (uint32_t at = 0; at < code.size(); at += 8u) // NOP pairs, the first with the E bit
++        {
++            const uint32_t lower = 0x8000033Cu, upper = at == 0u ? 0x400002FFu : 0x000002FFu;
++            std::memcpy(code.data() + at, &lower, 4);
++            std::memcpy(code.data() + at + 4u, &upper, 4);
++        }
++        er139::Vu1Capture::instance().setReplaySink(&sink[0]);
++        for (int k = 0; k < 2; ++k)
++        {
++            vu[k] = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
++            data[k].assign(PS2_VU1_DATA_SIZE, 0u);
++            // One empty program: the interpreter now works on data[k].
++            vu[k]->execute(code.data(), PS2_VU1_CODE_SIZE, data[k].data(), PS2_VU1_DATA_SIZE, *gs, nullptr);
++        }
++        er139::Vu1Access::save(*vu[0], base);
++        uint64_t packets = 0, stops = 0, compares = 0, steps = 0, midFlush = 0, pendFlush = 0, bytes = 0, wraps = 0;
++        for (uint64_t it = 0; it < count; ++it)
++        {
++            for (uint32_t at = 0; at < PS2_VU1_DATA_SIZE; at += 8u)
++            {
++                const uint64_t w = (at & 15u) == 0u && rng() % 4u != 0u ? fuzzTag(rng) : rng();
++                std::memcpy(data[0].data() + at, &w, 8);
++            }
++            data[1] = data[0];
++            const uint32_t q = static_cast<uint32_t>(rng() & 0xFFFFu);
++            const uint64_t cycle = rng() % 1000u, hintKind = rng() % 4u;
++            const uint64_t hint = hintKind == 0u ? 0u : hintKind == 1u ? ~0ull : cycle + rng() % 200u;
++            const int chunks = static_cast<int>(rng() % 12u);
++            std::vector<uint64_t> n(chunks);
++            for (uint64_t &c : n)
++                c = rng() % 8u == 0u ? rng() % 400u : rng() % 12u;
++            const bool pend = rng() % 8u == 0u;
++            const bool flush = rng() % 8u != 0u;
++            vu1rc::Ctx ctx[2];
++            for (int k = 0; k < 2; ++k)
++            {
++                er139::Vu1Access::load(*vu[k], base.data(), base.size());
++                ctx[k].vu = vu[k].get();
++                ctx[k].st = &vu[k]->state();
++                sink[k].clear();
++                err[k].str("");
++                ctx[k].setCycle(cycle);
++                *ctx[k].book().nextCommitCycle = hint;
++                ctx[k].xgkickStart(q);
++            }
++            auto step = [&](auto &&f) -> bool
++            {
++                for (int k = 0; k < 2; ++k)
++                {
++                    er377::g_bulk = k == 1;
++                    er139::Vu1Capture::instance().setReplaySink(&sink[k]);
++                    std::streambuf *const old = std::cerr.rdbuf(err[k].rdbuf());
++                    f(ctx[k]);
++                    std::cerr.rdbuf(old);
++                    blob[k].clear();
++                    er139::Vu1Access::save(*vu[k], blob[k]);
++                }
++                ++compares;
++                if (blob[0] == blob[1] && sink[0] == sink[1] && err[0].str() == err[1].str())
++                    return true;
++                std::cout << "FUZZ DIFFERENCE iteration " << it << ": "
++                          << er139::Vu1Access::firstDifference(blob[0].data(), blob[0].size(), blob[1].data(), blob[1].size())
++                          << " (packets " << (sink[0] == sink[1] ? "equal" : "differ") << ", error lines "
++                          << (err[0].str() == err[1].str() ? "equal" : "differ") << ")\n";
++                return false;
++            };
++            for (uint64_t c : n)
++            {
++                if (!step([&](vu1rc::Ctx &x) { (void)x.xgkickCycles(c); }))
++                    return 1;
++                ++steps;
++                const uint32_t at = static_cast<uint32_t>(rng() % (PS2_VU1_DATA_SIZE / 8u)) * 8u; // a store in between
++                const uint64_t w = fuzzTag(rng);
++                for (int k = 0; k < 2; ++k)
++                    std::memcpy(data[k].data() + at, &w, 8);
++            }
++            if (pend)
++            {
++                const uint64_t ready = cycle + rng() % 60u;
++                for (int k = 0; k < 2; ++k)
++                    ctx[k].pendVi(3u, 77, ready);
++            }
++            if (flush)
++            {
++                midFlush += ctx[0].xgkickActive();
++                pendFlush += pend;
++                if (!step([&](vu1rc::Ctx &x) { x.flush(); }))
++                    return 1;
++            }
++            packets += sink[0].size();
++            stops += !err[0].str().empty();
++            for (const auto &p : sink[0])
++            {
++                bytes += p.size();
++                wraps += (q * 16u) % PS2_VU1_DATA_SIZE + p.size() > PS2_VU1_DATA_SIZE;
++            }
++        }
++        std::cout << "xgkick fuzz: seed " << seed << ", " << count << " transfers, " << steps << " catch-ups, " << midFlush
++                  << " flushed while in flight (" << pendFlush << " flushes with a write pending), " << packets << " packets ("
++                  << bytes / 1024u << " KiB, " << wraps << " wrapping), " << stops << " stopped with an error line, "
++                  << compares << " compares, 0 differences\n";
++        return er273::g_violations == 0u && er104speed::g_violations == 0u ? 0 : 1;
++    }
++
+     int usage()
+     {
+-        std::cerr << "usage: er139_vu1_replay <file.er139vu> [--repeat N] [--quiet] [--max-report N] [--budget CYCLES]\n";
++        std::cerr << "usage: er139_vu1_replay <file.er139vu> [--repeat N] [--quiet] [--max-report N] [--budget CYCLES] [--mutate SEED]\n"
++                     "       er139_vu1_replay --xgkick-fuzz N [SEED]\n";
+         return 2;
+     }
+ }
+@@ -143,6 +280,9 @@
+     if (argc < 2)
+         return usage();
+     std::string path = argv[1];
++    if (path == "--xgkick-fuzz" && argc >= 3) // ER-377 local
++        return xgkickFuzz(std::strtoull(argv[2], nullptr, 0), argc >= 4 ? std::strtoull(argv[3], nullptr, 0) : 1u);
++    uint64_t mutateSeed = 0; // ER-377 local: 0 = entry data as recorded
+     int repeat = 3;
+     bool quiet = false;
+     int maxReport = 10;
+@@ -158,9 +298,12 @@
+             maxReport = std::max(0, std::atoi(argv[++i]));
+         else if (a == "--budget" && i + 1 < argc) // ER-259 local: every run with this cycle budget (rare-path test)
+             budget = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
++        else if (a == "--mutate" && i + 1 < argc) // ER-377 local
++            mutateSeed = std::strtoull(argv[++i], nullptr, 0);
+         else
+             return usage();
+     }
++    uint64_t mutatedQwords = 0, stoppedRuns = 0, inTransferRuns = 0; // ER-377 local
+ 
+     std::ifstream in(path, std::ios::binary);
+     if (!in)
+@@ -386,6 +529,22 @@
+             er139::applyDelta(live.data(), run.dataSize, dp, run.inDeltaEnd);
+             input = live;
+             std::memcpy(mem->getVU1Data(), input.data(), run.dataSize);
++            if (mutateSeed != 0u) // ER-377 local
++            {
++                std::mt19937_64 rng(mutateSeed * 1000003u + static_cast<uint64_t>(pass) * 7919u + k);
++                // Where the live packets' tags sit (NLOOP / EOP may be written by the program), else any qword.
++                for (uint32_t at = 0; at < run.dataSize; at += 16u)
++                {
++                    bool hit = rng() % 512u == 0u;
++                    for (const Packet &p : run.packets)
++                        hit = hit || (p.size >= 16u && std::memcmp(input.data() + at + 4u, p.data + 4u, 12u) == 0 && rng() % 2u == 0u);
++                    if (!hit)
++                        continue;
++                    const uint64_t w = fuzzTag(rng);
++                    std::memcpy(mem->getVU1Data() + at, &w, 8);
++                    ++mutatedQwords;
++                }
++            }
+             if (!er139::Vu1Access::load(*vu, run.inBlob, run.inBlobSize))
+             {
+                 std::cerr << "run " << k << ": entry state does not load\n";
+@@ -406,6 +565,14 @@
+             er139::applyDelta(live.data(), run.dataSize, dp, run.outDeltaEnd);
+ 
+             bool bad = false;
++            if (mutateSeed != 0u || budget != 0u) // ER-377 local: runs stopped on an error, or inside an XGKICK transfer
++                er139::Vu1Access::visit(*vu, [&](const char *name, int, void *p, size_t)
++                                        {
++                                            if (std::strcmp(name, "stopRequested") == 0)
++                                                stoppedRuns += *static_cast<bool *>(p);
++                                            else if (std::strcmp(name, "xgkick.active") == 0)
++                                                inTransferRuns += *static_cast<bool *>(p);
++                                        });
+             blob.clear();
+             er139::Vu1Access::save(*vu, blob);
+             if (blob.size() != run.outBlobSize || std::memcmp(blob.data(), run.outBlob, blob.size()) != 0)
+@@ -525,7 +692,11 @@
+     const vu1rc::Counters rc = vu1rc::counters();
+     std::cout << "PS2X_VU1_RECOMP "
+               << (vu1rc::mode() == vu1rc::Mode::Off ? "0" : vu1rc::mode() == vu1rc::Mode::On ? "1" : "check")
+-              << ", PS2X_VU1_FAST " << (vu1rc::fastPaths() ? "1" : "0") << "\n"; // ER-260 local
++              << ", PS2X_VU1_FAST " << (vu1rc::fastPaths() ? "1" : "0") // ER-260 local
++              << ", PS2X_VU1_BULK " << (er377::on() ? "1" : "0") << "\n"; // ER-377 local
++    if (mutateSeed != 0u || budget != 0u) // ER-377 local
++        std::cout << "mutate: seed " << mutateSeed << ", " << mutatedQwords << " qwords changed, " << stoppedRuns
++                  << " runs stopped on an error, " << inTransferRuns << " ended inside an XGKICK transfer\n";
+     if (vu1rc::mode() != vu1rc::Mode::Off)
+     {
+         std::cout.flush();

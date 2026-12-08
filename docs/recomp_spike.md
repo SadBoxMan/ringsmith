@@ -6470,3 +6470,85 @@ rule asks for a proof before every run, so that was a slip.
   timers' own cost.
 - **Seen, not looked into**: white dots along the wall edges of the insect cave (run A, 100 s; ER-364's run A, 200 s).
 - **Unofficial**: the switch names; "insect cave", "marble hall" and the other spot labels except "Waterfall Cavern".
+
+## 55. ER-377: bulk XGKICK cycles and a bulk run end (ER-365's build card 1) (Mon 7 - Tue 8 Dec 2026)
+
+Written by ER-377 (Opus 5.5, medium, Ultracode off), Mon 7 Dec 2026, 09:06-09:54 and 14:53-15:00, and Tue 8 Dec,
+02:15-02:46 Eastern; LuciDin drove the live runs (check 02:38, A / B 02:41). Question (design `vu1_recomp_design.md`
+11.3 step 1): stop the translated VU1 programs calling the runtime once per VU cycle, with every result the same.
+
+**Short answer: the VU1 runs take 0.45-0.66 ms per frame less at two dip spots (estimate -0.3 to -0.8: confirmed).**
+The insect cave goes from 52 to 57 FPS (median); it is still not a steady 60. Live check mode: 1.18 million runs
+compared, 0 mismatches. Patch 43 (`er377_vu1_bulk.patch`), switch `PS2X_VU1_BULK` (unset or `1` = bulk, default, on
+LuciDin's yes of Sun 6 Dec; `0` = the original calls).
+
+### 55.1 The change (patch 43; `ps2_vu1_recomp.cpp` only, no generated or EE file rebuilds)
+
+- **`Ctx::xgkickCycles(n)`** called `progressXgkick` n times. A transfer moves one qword every second cycle, so the
+  new code works out the number of qwords and moves them at once. Inside one GIF tag's data nothing happens but the
+  copy, so that part is a single copy (a step past the design's one loop per qword).
+- **`Ctx::flush()`** (the run's end) stepped cycle by cycle, scanning about 50 queue slots each time. When only the
+  XGKICK is pending (always so at these programs' ends) it now moves the rest of the packet and sets the exact end cycle
+  and ER-104's hint. With anything else pending it runs the original.
+- The loop is a second copy of `progressXgkick`'s body; a comment says to keep them in step.
+
+### 55.2 Proofs
+
+| Proof | Result |
+|---|---|
+| 13 VU1 captures, `PS2X_VU1_BULK` 0 / 1 x `PS2X_VU1_FAST` 0 / 1, `PS2X_VU1_RECOMP` 1 and check | 0 differences; 129,559 runs compared per check pass, **0 mismatches**, 0 bookkeeping-only; every run translated and ended |
+| The same with `PS2X_XGKICK_PATH=check` and `PS2X_SPEEDUPS=check` | 0 violations |
+| The same in check mode with `PS2X_XGKICK_PATH=0`, then `PS2X_SPEEDUPS=0` | 0 mismatches each |
+| Forced bail-outs (`--debug-bail`), 2 seeds, mode 1 and check | about 67,000 bail-outs per pass, 0 differences, 0 mismatches |
+| `--budget` stops, 15 budgets, then 6 more on the final build | 0 mismatches; 21,317 runs of the 6 stopped inside a transfer |
+| Damaged captures (new `--mutate SEED`), 3 seeds, check mode | about 54,000 runs per seed stopped on a packet error, 0 mismatches |
+| New `er139_vu1_replay --xgkick-fuzz N`: random transfers, damaged tags, stores in between; original against bulk after every step, error lines included | 855,000 transfers, 5.4 M compares, **0 differences** |
+| Four planted errors | the fuzz caught all 4, check mode 3 (the fourth, the hint, is overwritten by the generated code) |
+| Live check (`PS2X_VU1_RECOMP=check`, Hardware HF, about 115 s) | **1,179,648 runs compared at the last line, 0 mismatches**, 0 bookkeeping-only |
+
+The GS replay matrix was not run: it runs none of this code.
+
+### 55.3 Offline timing
+
+Replays pinned to one core, both paths alternating (7 rounds of 9 passes, 9 captures): **5-12% faster, 0.2-1.1 ms per
+frame**. The machine was not idle; by best pass the gain is 7-10%.
+
+### 55.4 Live A / B (ms per game frame; Hardware HF; temporary counters, in a separate exe)
+
+One run; the game switched path by itself every 4 s while LuciDin stood still, so both see the same view. "Paired" sets
+each 4 s stretch against the mean of the stretches before and after it (standard error in brackets), which cancels drift.
+
+| Spot | VU1 runs per frame | FPS new / old | VU1 new / old | VU1, paired | Own work new / old | Own work, paired | Seconds new / old |
+|---|---|---|---|---|---|---|---|
+| dark first tunnels | 2,043 | 49 / 48 | 8.71 / 9.28 | **-0.45** (0.07) | 14.29 / 14.71 | -0.31 (0.10) | 15 / 17 |
+| insect cave | 2,433 | 57 / 52 | 9.26 / 9.85 | **-0.66** (0.07) | 13.92 / 14.40 | -0.69 (0.14) | 48 / 47 |
+
+The tunnels ran at about 48 FPS on both paths, below ER-364's 59: other sessions may have been building (DISP-11 said so;
+the load was not logged during the run), so read the differences here, not the levels.
+
+### 55.5 The per-run fixed cost: measured, no trim built
+
+A run of an empty translated program costs 88 ns from `MSCNT` (nearly all runs) and 180 ns from `MSCAL`: about 0.17 ms
+per frame at 1,900 runs, 0.22 at 2,433. Most of it is the entry-state scan (`canonical()`), 65 ns: 0.12 ms at 1,900
+runs, 0.16 at 2,433, if it cost nothing at all. A faster scan would save part of that, so it stays under the card's
+0.15 ms bar (a judgement: no faster scan was built).
+
+### 55.6 GPU safety
+
+The watchdog was proven on a planted line before each launch (`work_er377\scripts\golive.ps1` does both in one step); one GPU
+job at a time, 0 driver events, no real `DEVICE_LOST`. A first launch (Mon 14:57) was closed within seconds when LuciDin
+put the runs off.
+
+### 55.7 Files
+
+- Recomp: `patches/er377_vu1_bulk.patch` (patch 43, after 42, SHA-1 97fc6da4; `patch -p1 --binary`, CRLF; before tree +
+  patch = `game_build` byte for byte), its row in `patches/README.md`, the switch in `README.md`, this section.
+- `game_build`: patches 1-43, no counters.
+- Outside git, `C:\rs\recomp\work_er377`: `scripts\`, `pre\`, `bin\`, `gen_debug\`, `abdir\` (the counters exe), `logs\`, `shots\`.
+
+### 55.8 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: the final exe's speed (it ran live only in check mode); the insect cave in check mode (the run's
+  route was not read back); Software live; the marble hall; the check run's last runs after the last printed line.
+- **Unconfirmed**: one A / B run; background load as the reason for the tunnels' lower FPS.
+- **Unofficial**: the switch and function names; the spot labels other than "Waterfall Cavern".
