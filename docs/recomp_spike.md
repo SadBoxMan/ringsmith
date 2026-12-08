@@ -6552,3 +6552,77 @@ put the runs off.
   route was not read back); Software live; the marble hall; the check run's last runs after the last printed line.
 - **Unconfirmed**: one A / B run; background load as the reason for the tunnels' lower FPS.
 - **Unofficial**: the switch and function names; the spot labels other than "Waterfall Cavern".
+
+## 56. ER-400: the function map after the decomp's SDK names (Tue 8 Dec 2026)
+
+Written by ER-400 (Opus 5.5, medium, Ultracode off), Tue 8 Dec 2026, 02:46-02:50 Eastern. Question: since ER-394 the decomp's
+symbol ELF has real names (`memcpy`, `sinf`, `printf` ...); would the next regeneration bind them to the runtime's own
+versions? Nothing was regenerated, rebuilt or run.
+
+**Short answer: no, names do not reach it.** But a function the decomp split off at 02:48 (0x001D8220) would have changed
+the map and switched on a dormant binding; section 57 (ER-404) keeps the game's map.
+
+### 56.1 The comparison
+
+First made from the 02:31 build: a copy of `Decomp\build\SLUS_200.15.syms.elf` (SHA-1 bb9197bd) into `C:\rs\recomp\work_er400`.
+
+| Compared with the game's own inputs | Result |
+|---|---|
+| Function map (`split_functions.csv`) | **byte-identical** (SHA-1 c53d8c32): 3,609 functions, the same names, starts and ends |
+| `cfg_split.toml` against ER-036's, the last regeneration | the same except its two path lines; the same 240 stub bindings, all by address (239 take effect, 56.4) |
+| `game_build`'s generated files against ER-036's output | identical, so that is the game's own input |
+
+### 56.2 Why the names do not reach the recompiler
+
+- `syms_to_csv.py` writes `func_<address>` for every row, whatever the symbol is called (ER-074).
+- The `func_...` aliases beside the new names have no size, and the script takes only symbols with one. A sized one would
+  stop it with an `overlap` error, not change the map quietly.
+- The recompiler's other input is the shipped ELF, which has no symbols at all, so neither its symbol table nor its
+  relocations can bring a name in.
+
+### 56.3 What it would do with names
+
+The recompiler does bind by name: `isStubFunction` takes any function whose name is in its runtime list (allowing one
+leading underscore more or less). Of the 138 named functions, 24 are already bound, by address. If names reached it, **four
+more would be replaced**: `srand`, `vfprintf`, `__malloc_lock`, `__malloc_unlock`. So the address names must stay.
+
+### 56.4 The new split at 0x001D8220 (Decomp 8dfd5f2)
+
+| | Before | After |
+|---|---|---|
+| Map | `func_001D8148` to 0x001D82F4; 3,609 functions | `func_001D8148` to 0x001D821C, then `func_001D8220` to 0x001D82F4; 3,610 |
+| `sceCdInitEeCB@0x001D8220` (an analyzer binding) | no effect: not a function start, so the shipped code is recompiled | **would replace the function with the runtime's version** |
+
+- Nothing found calls 0x001D8220: no jump, branch, data word or `lui` pair in the shipped ELF reaches it. The game's
+  generated `func_001D8148` already has an entry there, so the shipped code would run if something did.
+- So the recompiled code does not need the split, and section 57 joins the two rows again. Whether the runtime's
+  `sceCdInitEeCB` is as good as the shipped code was not looked at.
+
+### 56.5 A weak point (fixed by section 57)
+
+`syms_to_csv.py` took the three functions the split labels as data (0x001D73D0, 0x001D7658, 0x001DECA0) only while they were
+called `func_...`. If the decomp named one, its row would drop out without an error, and calls to it would end at a missing
+target, as before ER-074.
+
+### 56.6 Not verified
+
+- Regenerating itself (not part of this card). The ELFs were the 02:31 and 02:48 builds; later merges need the check again.
+- A call to 0x001D8220 through an address computed some other way.
+
+## 57. ER-404: the function map cannot change unnoticed (ER-400 follow-up) (Tue 8 Dec 2026)
+
+Written by ER-404 (Opus 5.5, medium, Ultracode off), Tue 8 Dec 2026, 02:51-02:51 Eastern. Only `tools/recomp/syms_to_csv.py`
+changed; nothing was regenerated, rebuilt or run.
+
+- The three data-labelled functions are taken **by address**, whatever they are called; if one is missing the script stops.
+- `func_001D8220` is **joined** to `func_001D8148` again (56.4), as in the game's map.
+- If the map differs from the game's in **any** way (its row count, or the SHA-1 of the whole CSV), the script says so, writes
+  nothing and exits 1. `--accept-changes` writes it anyway, for a change that has been looked at; a missing one of the three
+  still stops it.
+
+| Input | Result |
+|---|---|
+| main's ELF (Decomp fdc5603, with the split) and the 02:31 ELF (without) | 3,609 functions, SHA-1 **c53d8c32**, the game's map |
+| Each of the three renamed | the same map (a rename is no longer an error) |
+| Each of the three removed | stops, nothing written; for 0x001D73D0 also with `--accept-changes` |
+| Another function removed, or shortened with the count unchanged | stops, nothing written |

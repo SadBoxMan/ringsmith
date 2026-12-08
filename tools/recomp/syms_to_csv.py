@@ -5,14 +5,29 @@
 # block (an STT_OBJECT symbol, still named func_XXXXXXXX) when one of its words decodes as an invalid
 # instruction (docs/toolchain.md 6.1: func_001D73D0, func_001D7658, func_001DECA0, each a VU0 `vsqrt` with a
 # stray field, or a constant that doubles as a no-op). Left out, PS2Recomp emits no body for them and every call
-# ends at `[guest-branch:missing-target]` (NEWGAME: JAL 0x001D73D0 from 0x00123CAC). Only OBJECT symbols named
-# func_* with a size, in an executable section, are taken.
+# ends at `[guest-branch:missing-target]` (NEWGAME: JAL 0x001D73D0 from 0x00123CAC). Only OBJECT symbols with a size,
+# in an executable section, named func_* or at one of those three addresses (ER-404: whatever they are called), are taken.
 # ER-074: every row is written with its address name (func_XXXXXXXX), not the split's current name. At ER-008
 # all names were address names; since then the decomp has named some (sqrtf, dpadd, ...). PS2Recomp only avoids
 # C++ keywords, so a generated function called `sqrtf` could clash with the C runtime, and each rename would
 # rename generated files. The recomp output thus depends only on the function boundaries.
-import struct, sys
-src, dst = sys.argv[1], sys.argv[2]
+#
+# ER-404: the map must stay the one the game was generated from (docs/recomp_spike.md sections 56 and 57). If it comes out
+# different the script says so, writes nothing and exits 1; --accept-changes writes it anyway, for a change that has
+# been looked at (then update EXPECTED_* here).
+# Usage: python -I syms_to_csv.py <syms.elf> <out.csv> [--accept-changes]
+import hashlib, struct, sys
+EXPECTED_COUNT = 3609
+EXPECTED_SHA1 = 'c53d8c32e9933168486f48558bbaaacd24476ef6'  # of the whole CSV
+DATA_LABELLED = (0x001D73D0, 0x001D7658, 0x001DECA0)
+# Functions the decomp has split off since, joined to the one before them again: {start: the row it belongs to}. The
+# recompiled code does not need the split (the game's row already has an entry at 0x001D8220).
+# Split off, 0x001D8220 would also wake the analyzer's binding sceCdInitEeCB@0x001D8220, which has no effect inside a
+# longer row: the runtime's version would replace the shipped code.
+JOIN = {0x001D8220: 0x001D8148}
+args = [a for a in sys.argv[1:] if a != '--accept-changes']
+accept = len(args) != len(sys.argv) - 1
+src, dst = args
 d = open(src, 'rb').read()
 assert d[:4] == b'\x7fELF' and d[4] == 1 and d[5] == 1
 shoff, = struct.unpack_from('<I', d, 0x20)
@@ -32,15 +47,33 @@ for s in secs:
         so = strtab[4] + name_off
         name = d[so:d.index(b'\0', so)].decode()
         if kind == 1:
-            if not name.startswith('func_') or shndx >= len(secs) or not secs[shndx][2] & SHF_EXECINSTR:
+            if not (name.startswith('func_') or value in DATA_LABELLED) or shndx >= len(secs) or not secs[shndx][2] & SHF_EXECINSTR:
                 continue
             data_blocks.append(name)
         rows.append((value, name, size))
 rows.sort()
 for (v1, n1, s1), (v2, n2, s2) in zip(rows, rows[1:]):
     assert v1 + s1 <= v2, f'overlap: {n1} and {n2}'
-with open(dst, 'w', newline='\n') as f:
-    f.write('name,start,end,size\n')
-    for v, n, sz in rows:
-        f.write(f'func_{v:08X},0x{v:08X},0x{v+sz:08X},{sz}\n')
+joined = []
+for v, n, sz in rows:
+    if v in JOIN and joined and joined[-1][0] == JOIN[v]:
+        v1, n1, _ = joined[-1]
+        joined[-1] = (v1, n1, v + sz - v1)
+        print(f'joined 0x{v:08X} ({n}) to 0x{v1:08X}')
+    else:
+        joined.append((v, n, sz))
+rows = joined
+text = 'name,start,end,size\n' + ''.join(f'func_{v:08X},0x{v:08X},0x{v+sz:08X},{sz}\n' for v, n, sz in rows)
+sha1 = hashlib.sha1(text.encode()).hexdigest()
 print(len(rows), 'functions, of which', len(data_blocks), 'data-labelled code blocks:', ', '.join(sorted(data_blocks)))
+have = {v for v, n, sz in rows}
+missing = [f'0x{v:08X}' for v in DATA_LABELLED if v not in have]
+if missing:
+    sys.exit(f'ERROR: no function at {", ".join(missing)} (see DATA_LABELLED); nothing written')
+if len(rows) != EXPECTED_COUNT or sha1 != EXPECTED_SHA1:
+    what = f'ERROR: THE FUNCTION MAP HAS CHANGED: {len(rows)} functions (expected {EXPECTED_COUNT}), SHA-1 {sha1}'
+    if not accept:
+        sys.exit(what + '; nothing written (look at what changed, then --accept-changes)')
+    print(what.replace('ERROR', 'WARNING') + '; written anyway (--accept-changes)')
+with open(dst, 'w', newline='\n') as f:
+    f.write(text)
