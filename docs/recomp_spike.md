@@ -6750,3 +6750,146 @@ The watchdog was proven on a planted line before each of the two launches; one G
   hall in check mode; Software live; other places; another CPU.
 - **Unconfirmed**: one A / B run, with two paired stretches in the tunnels; why the 16-byte copies help; 58.6's estimate.
 - **Unofficial**: the switch and function names; the spot labels.
+
+## 59. ER-359: where the port still dips below 60 FPS after patch 44 (ER-378 follow-up) (Tue 8 Dec 2026)
+
+Written by ER-359 (Opus 5.5, medium, Ultracode off), Tue 8 Dec 2026, 11:25 to 23:30 Eastern; LuciDin drove five live
+runs (11:28, 11:32, 15:00, 15:05, 23:13). Question (handoff ER-359): with the final build (`game_build`, patches 1-44,
+Hardware HF, no counters), which places still fall below 60 FPS, what binds each, and which card would fix it. Nothing
+was built and nothing in `game_build` changed.
+
+**Short answer: one place dips hard, and one cutscene dips a little.** Every spot that dipped before (spikes 49-51, 54,
+58) now holds 60: the dark first tunnels, the pool, the waterfall close up, the insect cave, the brick doorway on the
+way back, the beach sea and cliffs, and a stone hall that is most likely ER-316's marble hall (Unconfirmed). A free-play run over eleven minutes and more areas found
+**Worshipping Area** (the game's own name, pause menu) at a steady **30 FPS**: the game thread takes 16.8-18.2 ms per
+frame, so every frame misses a VBlank. The **NEWGAME opening's first 12 s** run at 49-56 FPS with no single thread over
+16.7 ms (game thread 12.1, GS thread 7.9, GPU about 70% busy). The rest are one-second drops at area loads and a few
+views at 56-59. So sound should not start yet if every scene must hold 60: Worshipping Area needs about -3 to -4.5 ms
+on the game thread.
+
+### 59.1 Runs (card 2 = `p.ps2`; console hidden, muted, window on the secondary monitor, pad on)
+
+Final build `game_build\out\game\ps2xRuntime\ps2EntryRunner.exe` (built 10:33, patch 44 as shipped; no `ER272D` or
+`er378ab` string). Scripts in `C:\rs\recomp\work_er359\scripts` (copies of ER-378's with: the FPS log, a load log once a
+second, `load.ps1`: machine CPU, the game's CPU, everything else, GPU load and clock from `nvidia-smi`, the game's
+memory; screenshots named by real elapsed seconds, and in the free-play script also at the first second of every dip
+below 58; `run_auto.ps1` starts ER-104's sampler by itself for 40 s after 20 seconds under 45 FPS). The watchdog was
+proven on a planted `VK_ERROR_DEVICE_LOST` line before each of the five launches; one GPU job at a time; no driver event
+and no `DEVICE_LOST` during the card (Windows Error Reporting re-sent its old queue of GPU timeout reports at 11:47, all
+with dump files from 4 Dec and earlier; the last `nvlddmkm` event is 4 Dec 10:36).
+
+| Run | Start | Kind | Route | Result |
+|---|---|---|---|---|
+| R1 | 11:28 | fixed spots, 5 s shots | save 2: save room, corridor, Waterfall Cavern (dark first tunnels, pool, waterfall close up, insect cave, way back), the beach (sea, cliffs, a walk), pause menu | 193 s, 60 FPS at every spot |
+| P1 | 11:32 | free play (LuciDin's stress test, DISP-12's plan), 10 s shots and dip shots | save 3: Waterfall Cavern with enemies and magic, a valley, a village, the marble hall, a hut, the Magic Ring menu (several minutes), the stone-dais room, then Worshipping Area | 695 s; the one long dip at the end |
+| S1 | 15:00 | free play with the sampler on all the time (FPS not valid) | save 7 (Disposal Valley), a night view at 30, a save to card 1 and card 2 | 221 s |
+| H1 | 15:05 | measured, sampler started by itself | LuciDin's new save (card 1) near Worshipping Area, the area itself, pause menu, then the title, NEWGAME and the whole opening up to the first cave | 528 s; sampler at 70-110 s and 111-151 s |
+| C1 | 23:13 | NEWGAME opening with the sampler and the GPU command profile (`PS2X_GS_HW_CMDPROF_EVERY=2`; FPS not valid) | the opening | 117 s |
+
+### 59.2 The table (per second medians; ms per frame = the thread's CPU ms per second over the FPS)
+
+| Place (labels Unofficial unless the game's) | Run, seconds | FPS median / lowest | Game thread ms | GS thread ms | GPU busy | Other load | Binds |
+|---|---|---|---|---|---|---|---|
+| save room, corridor | R1 19-29 | 60 / 60 | 4.4 | 1.7 | 32% | 5% | - |
+| Waterfall Cavern, dark first tunnels | R1 33-43 | 60 / 60 | 11.3 | 4.7 | 41% | 29% | - |
+| the pool | R1 57-61 | 60 / 59 | 13.5 | 6.4 | 60% | 28% | near the line |
+| the waterfall, close up | R1 64-73 | 60 / 60 | 10.1 | 3.4 | 42% | 28% | - |
+| the insect cave | R1 95-103 | 60 / 60 | 11.2 | 5.9 | 46% | 32% | - |
+| the way back (tunnels) | R1 104-134 | 60 / 60 | 10.2 (max 12.4) | 2.9 | 37% | 27% | - |
+| the brick doorway on the way back (ER-371's spot; LuciDin walking, enemies alive) | P1 51-56 | 60 / 60 | 11.0 | 3.4 | 35% | 29% | - |
+| the cave with the beasts, combat and magic | P1 60-156 | 60 / 59 | 9.7 (max 13.1) | 3.2 | 36% | 27% | - |
+| the beach, sea view | R1 137-145 | 60 / 60 | 9.3 | 6.4 | 47% | 24% | - |
+| the beach, cliffs; a walk along it | R1 146-190 | 60 / 60 | 7.2-7.9 | 1.2-3.8 | 26-36% | 24-30% | - |
+| a village, first view | P1 159-164 | 58 / 58 | 14.2 | 9.2 | 68% | 28% | game thread, just over 14 |
+| the village | P1 164-179 | 60 / 59 | 12.4 | 3.0 | 35% | 29% | - |
+| a stone hall (most likely ER-316's marble hall) | P1 182-222 | 60 / 59 | 4.0 | 2.0 | 34% | 27% | - |
+| a valley, on the way back | P1 232-264 | 60 / 56 | 13.0 (max 14.6) | 4.3 | 44% | 12% | game thread, one view |
+| Magic Ring menu (several minutes) | P1 300-626 | 60 / 58 | 11.3 | 3.1 | 47% | 4% | - |
+| Disposal Valley (the game's name) | H1 20-40 | 60 / 55 | 4.2 | 1.9 | 32% | 29% | - |
+| **Worshipping Area** (the game's name), walking | H1 52-66 | **30 / 30** | **18.1** | 10.9 | 52% | 5% | **game thread** |
+| **Worshipping Area**, standing | H1 67-116; P1 646-671, 686-695 | **30 / 28** | **16.8-18.2** | 10.5-11.1 | 50-54% | 2-10% | **game thread** |
+| Worshipping Area, another view | P1 672-685 | 60 / 42 | 12.5 | 2.0 | 36% | 2% | some views only |
+| pause menu (Worshipping Area) | H1 118-146 | 60 / 60 | 1.1 | 2.0 | 46% | 7% | - |
+| **NEWGAME opening, the first view (sea and cliffs)** | H1 190-201 | **52 / 49** | 12.1 | 7.9 | **70%** | 9% | **none alone** (59.3) |
+| the rest of the opening (boat, beach, dialogue) | H1 202-336 | 60 / 52 | 11.8 | 5.8 | 51% | 33% | - |
+| the opening, the sea at dusk | H1 323-327 | 57 / 57 | 13.9 | 9.6 | 68% | 34% | near the line |
+| the first cave after the opening | H1 338-528 | 60 / 60 | 7.5-8.2 | 4.2-5.2 | 33-34% | 7-36% | - |
+| area loads (each) | every run | one second at 18-37 | - | - | - | - | the load itself; not a dip target |
+
+Background load: a decomp card compiled during R1, P1 and part of H1 (other programs 20-40% of the machine). The
+Worshipping Area figures come from quiet stretches (2-10%), and P1 and H1 agree there. The quiet first cave (7.5 ms)
+against the loaded one (8.2) suggests the load cost about 0.5 ms where it was present; no spot changed its FPS for it.
+
+Stability (P1, the 11-minute free play): the game's memory stayed flat (working set 409-428 MB, private 561-575 MB from
+30 s to the end); no error or warning line beyond the IOP's usual prints (`SPU:T/O`; once `yet sif hasn't been init`);
+the window closed cleanly every time. **Saving works**: in S1 LuciDin saved to card 1 (`C:\rs\recomp\boot\mc0`, the port's
+own card, kept between launches) and to card 2's import copy (refilled from `p.ps2` at every launch, ER-099), and in H1 the
+card 1 save loaded and put him where he saved (the write path, untested since ER-099). The screenshots and the log did not
+show any cost: no 60 FPS stretch lost a frame at a screenshot second (R1 every 5 s, P1 every 10 s).
+
+### 59.3 What binds
+
+**Worshipping Area: the game thread.** The sampler (H1, 40 s standing, 250 Hz, GameThread; its own suspensions slow the
+game, so shares, not times) splits the game thread's busy time (65% of the wall at 30 FPS):
+
+| Part | Share of busy | About ms per frame (of 18.2) |
+|---|---|---|
+| VU1 run, all of it | 75% | 13.7 |
+| of which the generated code itself (`vu1gen_1000::runTight`) | 50% | 9.2 |
+| of which XGKICK, GIF arbiter, GS frontend and the ring | 20% | 3.7 |
+| of which the ring commit alone (`er141::Worker::commit`, self) | 8% | 1.5 |
+| **the DMA chain buffer**: `PS2Memory::writeIORegister` builds each source-chain transfer in a fresh `std::vector` (`chainBuf.insert` per tag), so it grows, reallocates and copies (`memmove`, `memchr`, heap frees) every transfer | 11% | 2.0 |
+| VIF1 unpack, EE code, IOP, scheduler, StoreImage wait | 1-2% each | under 0.4 each |
+
+The VU1 runs do more work per frame here than anywhere measured (GS thread 10-11 ms, GPU about 50%: many primitives), the
+same pattern as the old water views. S1's night view (142-165 s, 30 FPS while sampled; game thread 18-24 ms with the GS
+thread at 2-11 ms) splits the same way; it is most likely Worshipping Area too (not confirmed from its pictures).
+LuciDin: on the console the area is smooth (asked at 15:04), so the 30 is the port's.
+
+**The NEWGAME opening's first view: no one thread over 16.7 ms.** Game thread 12.1 ms, GS thread 7.9 ms, GPU about 70%
+busy (about 13 ms of GPU per frame), 49-56 FPS. C1's GPU profile (sampled, so per-frame times are high): HF tile raster
+10-13 ms per frame, pass copies 1.6-2.1, CLUT 0.4-0.6; 2.3-2.5 M draws per 2 s window against about 1.3-2 M later in the
+opening. Reading (**Unconfirmed**): the game thread waits for the GPU's copy at the StoreImage readback (spike 50: an
+exact sync point), so game thread and GPU work partly in series there, and a GPU-heavy view crosses the frame. Not
+measured: the readback wait itself without the sampler (the counters exe of ER-357 would show it).
+
+### 59.4 What is left, ranked, and the cards (estimates Unconfirmed)
+
+A spot holds 60 when the game thread stays under about 14 ms (spike 50.3; again here: the village's first view at 14.2
+shows 58). Gaps: Worshipping Area 16.8-18.2 ms, so **-3 to -4.5 ms**; the opening's first view about -2 to -3 ms of
+game thread plus GPU together; the near misses (village first view 14.2, a valley view 14.6, the sea at dusk 14.1,
+the pool 13.5) under -1 ms.
+
+| Rank | Lever | Worshipping Area (estimate) | Other places | Card |
+|---|---|---|---|---|
+| 1 | **The DMA chain buffer kept between transfers** (a member buffer cleared, not freed; the same bytes in the same order) | -1.0 to -2.0 ms (the 2.0 ms of growth and copies less the one copy that stays) | every scene that sends VU1 packets (the village, the valley, the opening) | **new**; small and exact: Opus, medium |
+| 2 | **ER-370, fewer ring publications** | -0.5 to -1.2 ms (the commit is 1.5 ms here, more than ER-370's 0.1-0.3 estimate from the cave; sampler shares, so Unconfirmed) | all | ER-370 (Opus, high) |
+| 3 | **ER-379, the tight VU1 path part 2** | -0.8 to -2.1 ms (1.1-1.3x on about 9.2 ms of generated code) | all VU1-heavy views | ER-379 (Opus, high) |
+| 4 | **ER-254, LTCG** | -0.8 to -2.5 ms (spike 50's estimate) | all | ER-254 (Opus, medium) |
+| 5 | **The opening's first view: the readback wait and the GPU** (measure the StoreImage wait there with ER-357's counters exe; then ER-348 if the GPU's raster is the half that crosses) | - | the NEWGAME opening (and any GPU-heavy view behind a readback) | new measurement card, then ER-348 |
+| - | ER-371 (the enemy-dense doorway) | - | its spot holds 60 now (11.0 ms) | can be closed or folded into rank 1-3's checks |
+
+Recommended order: **1, 2, 3**, which together (-2.3 to -5.3 ms) should bring Worshipping Area to 60 if their middles
+hold; ER-254 after them as the margin (it needs LuciDin's LTCG ruling anyway); rank 5 beside them (it reads only). Then
+sound can start.
+
+### 59.5 Files
+
+- Recomp: this section.
+- Outside git, `C:\rs\recomp\work_er359`: `scripts\` (`make_live.py`, `make_play.py`, `make_auto.py`, `golive.ps1`,
+  `goplay.ps1`, `gosample.ps1`, `goauto.ps1`, `gocut.ps1`, `run_er359.ps1`, `run_play.ps1`, `run_auto.ps1`, `load.ps1`,
+  `load_play.ps1`, `watchdog.ps1`, `merge.py`, `sheet.py`, the docs script), `logs\live\` (R1, P1, S1, H1, C1: stderr,
+  stdout, `_fps.txt`, `_load.csv`, samples), `logs\*_merge.txt`, `shots\`, `R1_sheet.png`, `P1_a.png`, `P1_b.png`,
+  `S1.png`, `H1.png`, `card_backup_150407\` (a copy of `boot\mc0` / `mc1` / the import folders after S1's saves).
+- `game_build`: untouched.
+
+### 59.6 Not verified / Unconfirmed / Unofficial
+
+- **Unconfirmed**: what binds the opening's first view (59.3); every estimate in 59.4; the sampler's shares as times (its
+  suspensions slow the game thread, and it biases the GS thread towards waiting: the GS thread's samples read 96% wait
+  while its CPU was 11 ms per frame); S1's night view being Worshipping Area; the about 14 ms line.
+- **Not verified**: Tower of Storms and Magic Laboratory saves (not loaded; the Magic Ring room may be in the Magic
+  Laboratory); a fight with many enemies at once (two at most were seen); the status sub-menus beyond the pause menu's
+  first page; Software; the save to card 2's copy being read back (it is refilled at the next launch).
+- **Unofficial**: the spot labels other than "Waterfall Cavern", "Worshipping Area" and "Disposal Valley"; "the
+  opening's first view"; the run tags.
