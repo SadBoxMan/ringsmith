@@ -6990,3 +6990,119 @@ after a restore, check that the build log names the object.
   water mark in a long session (bounded by 32 x 8 MiB per thread by construction, not measured).
 - **Unconfirmed**: one A / B run (9 pairs); the 155 KB average (one headless run of logos, FMV and title).
 - **Unofficial**: the switch name and the `er413` names.
+
+## 61. ER-370: fewer ring publications, the same commands (ER-273 follow-up a) (Wed 9 Dec 2026)
+
+Written by ER-370 (Opus 5.5, high, Ultracode off), Wed 9 Dec 2026, 13:04 to 13:55 Eastern; LuciDin drove the live runs
+(13:37 and 13:43). Question (handoff ER-370): `Worker::commit` publishes every ring record with a seq_cst store and a
+look at the GS thread's sleeping flag (ER-231's wake handshake); in Worshipping Area that was about 1.5 ms of the game
+thread's 15.9 ms (spike 59, sampler share). Publish in batches with the handshake kept exact, the same commands in the
+same order, the original path behind a switch.
+
+**Short answer: the game thread takes 0.52 ms per frame less in Worshipping Area (paired A / B, standard error 0.08;
+estimate -0.5 to -1.2: at its low end), the GS thread 0.62 ms less, the same records in the same order.** About 13
+records go out per publication instead of one. The area still runs at 30-36 FPS (game thread about 15.9 ms with the
+change against about 14 for a steady 60); ER-379 is next. Patch 46 (`er370_ring_publish.patch`), switch
+`PS2X_GS_PUBLISH` (unset or `1` = batched, the default; `0` = the original, one publication per record; `check` =
+batched, plus a per-record check on the GS thread). `game_build` holds patches 1-46 as shipped.
+
+### 61.1 The change (patch 46)
+
+Files: `ps2xRuntime/include/runtime/gs/er141_gs_thread.h`, `ps2xRuntime/src/lib/gs/er141_gs_thread.cpp`, and one line
+in `ps2xRuntime/src/lib/gs/gs_frontend.cpp`. Only those two `.cpp` files include the header, so none of the 3,610
+generated EE files rebuilds.
+
+- **Before:** every `commit()` stored the new write position into `m_published` (seq_cst), then looked at
+  `m_workerSleeping` and, if the GS thread slept and 16 / 256 KiB were queued or the record was a VBlank tick, woke it.
+  Every `beginRaw()` loaded the GS thread's read position `m_read` for the space test, and every `begin()` loaded it
+  again for the lag test. The ring indices, the flags and the producer's own fields shared cache lines with what the
+  GS thread writes after every record.
+- **After (batched):** `commit()` writes the record as before and stores the position after it in `m_committed`
+  (a release store, no fence); it publishes (`publishNow()`: the same seq_cst store and the same wake check as the
+  original commit) only when 4 KiB are unpublished or the record is a VBlank tick. Everything else publishes on its own:
+  `publish()` (new; `beSync` calls it after its sync record: FINISH, readbacks, presentation, reset), `waitConsumed()`
+  publishes `m_committed` before it waits if its target is not yet published (so every drain, readback, the
+  presenter's latch, the space and lag waits; it may run on a thread that does not hold the GS lock, the presenter
+  after releasing it, so it raises `m_published` with a compare-exchange and never lowers it), and `stop()` waits for
+  everything committed before it ends the thread. The space and lag tests use the read position as last loaded,
+  which is never above the real one, and reload it before deciding to wait, so they make the original's decisions.
+  The groups (read-only, producer, published position with the flags, read position with the wake target, the rest)
+  now sit on separate cache lines (`alignas(64)`).
+- **The wake handshake:** unchanged in form: each publication is the original commit's store-then-look, and a waiter
+  still stores its kick and then looks at the sleeping flag, against the GS thread's store-flag-then-look; one side
+  always sees the other. A waiter publishes before its kick, so the GS thread never sleeps on work someone waits for.
+  What changes is only when a sleeping GS thread is woken: at most one batch later than before (the batch is capped
+  at the wake threshold). The GS thread's own loop is unchanged.
+- **Why the result is the same:** the ring bytes are written exactly as before; the GS thread executes records only
+  up to a published position, and every published position is the end of a complete commit; the records, their order
+  and their contents are the original's. With `PS2X_GS_PUBLISH=0` every line of the old producer code runs as before
+  (the layout change applies to both).
+- **Check mode** (`PS2X_GS_PUBLISH=check`): at commit the producer stamps each record header's spare field with a
+  32-bit digest of the record's sequence number, command, size and payload; the GS thread recomputes it before it
+  executes the record (a record seen too early, twice, out of order or torn shows as a mismatch); a total every
+  1,048,576 records and at stop. A wait for a position no commit has reached (never expected) prints a line in every
+  mode.
+- Log lines: `[er370] ring publication: batched, every 4 KiB and at ticks, syncs and waits` at start; `[er370] stop:
+  ..., records N, publications P (by waiters W)` at a clean stop.
+
+### 61.2 Proofs
+
+| Proof | Result |
+|---|---|
+| VU1 replays (`er139_vu1_replay`, 13 captures, rebuilt with the patch) | **0 differences** in each; every run translated and ended |
+| GS replay matrix, Software half (45 captures x GS thread 0 / 1 / check, plus thread 1 / check with `PS2X_GS_PUBLISH=0` and `=check`; 315 replays) | **301 of 301 with an ER-364 reference identical** (end-VRAM SHA-256 and presented-frames digest); ER-316's two newer captures (14 rows) agree across all modes; GS thread check 0 mismatches; publish check 1,479,798 records, 0 mismatches |
+| GS replay matrix, Hardware half (the same 315 settings with Hardware HF, one replay at a time, watchdog proven at 13:28:54 and alive) | **315 of 315 equal to Software**; publish check 1,479,798 records, 0 mismatches; exit code 1 on 11 captures and latch 1 on `gs_20261128_145024_2` in every mode, the original included, as in ER-316's matrix |
+| Planted error (a record published right after its header, before its payload and digest), `PS2X_GS_PUBLISH=check`, 3 captures | caught in all 3 (1, 1 and 407 mismatches: a race, so the count varies) |
+| Live check L1 (`PS2X_GS_PUBLISH=check` + `PS2X_GS_THREAD=check`, Hardware HF, card 1 save, Worshipping Area) | **90,177,536 records compared, 0 mismatches**; GS thread check 10,030 presented frames, 12,600 VRAM + state compares, 2,570 returned values, 0 mismatches; picture normal (about 20 FPS in check mode) |
+| Headless check K1 (final `game_build` exe, Software, no pad, `PS2X_GS_PUBLISH=check`, 100 s) | 4,194,304 records compared, 0 mismatches |
+
+Publications in the matrix's default thread-1 rows: 739,899 records in 57,953 publications (12.8 records per
+publication; 4-10 of them per replay by waiters).
+
+### 61.3 Live (Wed 9 Dec 2026; LuciDin drove; card 1 save by Worshipping Area; Hardware HF; watchdog proven before each launch)
+
+| Run | Start | Exe and switch | Result |
+|---|---|---|---|
+| L1 | 13:37 | final exe, `PS2X_GS_PUBLISH=check`, `PS2X_GS_THREAD=check` | 0 mismatches (61.2); window closed by hand at about 220 s, so the stop totals did not print |
+| AB (first try) | 13:43 | the A / B exe | **not valid**: exited at once (I had copied the exe without its DLLs); no frame ran |
+| AB | 13:43:52 | the A / B exe, `PS2X_ER370_AB=4` | batched and original alternating every 4 s while LuciDin stood in Worshipping Area (about 42-131 s); window closed by hand at about 131 s |
+
+A / B in Worshipping Area (as ER-413's: each `[fps]` line takes the mode of the last switch, the first line after a
+switch is dropped, each batched stretch against the mean of the original stretches either side; standard error, 10
+pairs):
+
+| | Batched | Original | Paired difference |
+|---|---|---|---|
+| game thread ms per frame | 15.86 | 16.32 | **-0.52** (0.08; -1.06 to -0.15) |
+| FPS | 35.0 | 32.0 | +3.2 (0.5) |
+| GS thread ms per frame | 10.39 | 10.97 | -0.62 (0.08) |
+
+Both arms of the A / B have the new cache-line layout, so its share is not in the -0.52; the old exe was not run
+against it (an unpaired run would be too noisy to show it).
+
+### 61.4 Files
+
+- Recomp: `patches/er370_ring_publish.patch` (patch 46, after 45, SHA-1 8a15221f; `patch -p1 --binary`, CRLF content;
+  before tree + patch = `game_build` byte for byte), its row in `patches/README.md`, the switch in `README.md`, this
+  section.
+- `game_build`: patches 1-46 as shipped (no `PLANT` / `ER370AB` in the sources, no `er370ab` string in the exe; rebuilt
+  13:28 after the variants, the build log naming both objects; headless check K1 0 mismatches).
+- Outside git, `C:\rs\recomp\work_er370`: `scripts\` (`install.py`, `variant.py`, `make_patch.py`, `replay_vu1.sh`,
+  `matrix_sw.sh`, `cmp_matrix.py`, `gpu_matrix.sh`, `gpudog.ps1`, `goplay.ps1`, `run_play.ps1`, `watchdog.ps1`, `ab.py`,
+  this script), `pre\` (the three files and the exe before), `src\` (LF working copies), `a\`, `b\`, `applytest\`,
+  `bin\`, `abdir\` (the A / B exe with its DLLs), `plant\`, `logs\`, `matrix_sw.txt`, `matrix_hw.txt`.
+
+### 61.5 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: the cache-line layout's own share; other places live; Software live with a pad; the stop totals
+  live (the window close skips them); batches other than 4 KiB (`PS2X_GS_PUBLISH_KIB`); whether the unpublished tail
+  (under 4 KiB) left when the game thread goes idle before a VBlank costs the GS thread anything (no publication was
+  added at the EE's waits; the next tick, sync or presentation publishes it).
+- **Unconfirmed**: one A / B run (10 pairs); why the commit cost what it did (a seq_cst store is a locked exchange that
+  waits for every earlier store, here the record's own bytes, and its cache line moved between the two threads at
+  every record: a reading, not measured).
+- **Kept as it was (seen, not changed)**: ER-231's wake check can miss a VBlank-tick record when the GS thread is just
+  going to sleep (the producer looks at the flag before the GS thread sets it, the GS thread sees the record but not the
+  urgent mark); it then sleeps until the next wake. The batched path keeps this exactly; it only affects when the lag
+  bookkeeping runs.
+- **Unofficial**: the switch names and the `er370` names.

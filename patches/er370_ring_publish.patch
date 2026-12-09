@@ -1,0 +1,460 @@
+diff -ruN --binary a/ps2xRuntime/include/runtime/gs/er141_gs_thread.h b/ps2xRuntime/include/runtime/gs/er141_gs_thread.h
+--- a/ps2xRuntime/include/runtime/gs/er141_gs_thread.h	2026-12-09 13:48:37.751139000 -0500
++++ b/ps2xRuntime/include/runtime/gs/er141_gs_thread.h	2026-12-09 13:48:37.756011000 -0500
+@@ -21,6 +21,16 @@
+ // backend run synchronously on the calling thread (the original path) and compared with the threaded one at every
+ // presented frame and every readback (VRAM, backend state, returned values). PS2X_GS_THREAD_LAG = how many guest
+ // VBlanks the worker may fall behind before the producer waits (default 8).
++//
++// ER-370 (Ringsmith): batched publication. The producer writes every record into the ring as before, but publishes the
++// write position (the seq_cst store and the sleeping-flag look of ER-231's wake handshake, unchanged) only once a batch
++// is unpublished, at a VBlank-tick record, at a sync (publish()), and before any wait for the worker (waitConsumed:
++// every drain, readback, presenter latch, space and lag wait), and at stop. It also keeps the worker's read position
++// as last loaded and reloads it only when the ring or the lag looks over its limit, so it makes the same wait
++// decisions. The same records in the same order; the worker's side is unchanged. The ring indices sit on their own
++// cache lines. PS2X_GS_PUBLISH: unset or 1 = batched (the default), 0 = the original (a publication per record),
++// check = batched, plus a per-record sequence and content check on the GS thread. PS2X_GS_PUBLISH_KIB = the batch
++// (1 to 256 KiB, default 4; never above the wake threshold).
+ #pragma once
+ 
+ #include <atomic>
+@@ -49,6 +59,17 @@
+     // PS2X_GS_THREAD_WAKE=<KiB> (1 to 4096), else 16 KiB with Software, 256 KiB with Hardware. Returns the KiB chosen.
+     uint32_t setWakeThreshold(bool hardware);
+ 
++    // ER-370 local: PS2X_GS_PUBLISH and PS2X_GS_PUBLISH_KIB, read once.
++    enum class PublishMode : int
++    {
++        Original = 0,
++        Batched = 1,
++        Check = 2,
++    };
++    PublishMode publishModeFromEnv();
++    const char *publishModeName(PublishMode mode);
++    uint32_t publishBatchKiBFromEnv();
++
+     // Ring commands. 0 to 15 are the worker's own; the rest are passed to the executor.
+     enum Cmd : uint32_t
+     {
+@@ -81,9 +102,13 @@
+         // commit() publishes it and returns the ring position just after it.
+         uint8_t *begin(uint32_t cmd, uint32_t payloadBytes);
+         uint64_t commit();
++        // ER-370 local: publishes every committed record now (producer side, under the caller's lock); nothing to do
++        // when every commit publishes (PS2X_GS_PUBLISH=0).
++        void publish();
+         // The ring position after the last committed record.
+         uint64_t written() const { return m_write; }
+-        // Waits until the worker has executed every record before position pos (any thread).
++        // Waits until the worker has executed every record before position pos (any thread). ER-370 local: it first
++        // publishes every committed record if pos is beyond the published position.
+         void waitConsumed(uint64_t pos);
+         void drain() { waitConsumed(m_write); }
+ 
+@@ -98,6 +123,11 @@
+             uint64_t waitNs = 0;     // time spent in those waits (all threads)
+             uint64_t workerSleeps = 0;
+             uint64_t workerBusyNs = 0;
++            // ER-370 local
++            uint64_t publishes = 0;       // by the producer (commit, publish(), its own waits)
++            uint64_t waiterPublishes = 0; // by waitConsumed and stop (any thread)
++            uint64_t checkRecords = 0;    // PS2X_GS_PUBLISH=check: records checked on the GS thread
++            uint64_t checkMismatches = 0;
+         };
+         Stats stats() const;
+ 
+@@ -114,41 +144,59 @@
+         uint8_t *beginRaw(uint32_t cmd, uint32_t payloadBytes);
+         void noteMxcsrAndTick();
+         void threadMain();
+-
++        // ER-370 local
++        bool batched() const { return m_batchBytes != 0u; }
++        void publishNow();                  // producer: publish m_write, then ER-231's wake check, as commit did
++        void publishCommitted(uint64_t pos); // any thread: publish m_committed if pos is beyond the published position
++
++        // ER-370 local: the groups below sit on separate cache lines (read-only, producer, published + flags, read
++        // position + wake target, the rest), so that the producer and the GS thread share a line only where they
++        // exchange a value.
++        // read-only while the thread runs
+         ExecFn m_exec = nullptr;
+         void *m_ctx = nullptr;
+         const std::atomic<uint64_t> *m_tickSource = nullptr;
+         uint32_t m_maxLag = 8u;
++        uint32_t m_batchBytes = 0u; // ER-370 local: 0 = publish at every commit (the original)
+ 
+         uint8_t *m_ring = nullptr;
+         uint64_t m_mask = 0u;
++        bool m_check = false; // ER-370 local: PS2X_GS_PUBLISH=check
+ 
+         // producer state (under the caller's lock)
+-        uint64_t m_write = 0u;
++        alignas(64) uint64_t m_write = 0u;
+         uint32_t m_pendingRecord = 0u;
+         uint32_t m_lastMxcsr = 0xFFFFFFFFu;
+         uint64_t m_lastTick = UINT64_MAX;
+         std::deque<uint64_t> m_tickEnds;
++        uint64_t m_publishedLocal = 0u; // ER-370 local: the position the producer last published
++        uint64_t m_readCache = 0u;      // ER-370 local: m_read as last loaded (never above m_read)
++        // ER-370 local: the position after the last commit, for waiters outside the caller's lock (batched only)
++        std::atomic<uint64_t> m_committed{0u};
++        // ER-231 local: m_pendingUrgent = the record being written is a VBlank-tick record (producer only).
++        bool m_pendingUrgent = false;
++        uint64_t m_statRecords = 0u, m_statBytes = 0u, m_statMxcsr = 0u, m_statSpaceWaits = 0u, m_statLagWaits = 0u;
++        uint64_t m_statPublishes = 0u; // ER-370 local
+ 
+-        std::atomic<uint64_t> m_published{0u};
+-        std::atomic<uint64_t> m_read{0u};
+-        std::atomic<uint64_t> m_wakeAt{UINT64_MAX};
++        alignas(64) std::atomic<uint64_t> m_published{0u};
+         std::atomic<bool> m_workerSleeping{false};
+         // ER-231 local: batched wake. m_kick = a waiter wants the worker to run now; m_wakeUrgent = the producer
+-        // woke it for a VBlank-tick record; m_pendingUrgent = the record being written is one (producer only).
++        // woke it for a VBlank-tick record.
+         std::atomic<bool> m_kick{false};
+         std::atomic<bool> m_wakeUrgent{false};
+-        bool m_pendingUrgent = false;
+         std::atomic<bool> m_quit{false};
+         std::atomic<bool> m_workerAlive{false};
+ 
+-        std::mutex m_waitMutex;
++        alignas(64) std::atomic<uint64_t> m_read{0u};
++        std::atomic<uint64_t> m_wakeAt{UINT64_MAX};
++
++        alignas(64) std::mutex m_waitMutex;
+         std::condition_variable m_dataCv;
+         std::condition_variable m_progressCv;
+         std::thread m_thread;
+ 
+         // stats
+-        uint64_t m_statRecords = 0u, m_statBytes = 0u, m_statMxcsr = 0u, m_statSpaceWaits = 0u, m_statLagWaits = 0u;
+         std::atomic<uint64_t> m_statDrains{0u}, m_statWaitNs{0u}, m_statSleeps{0u}, m_statBusyNs{0u};
++        std::atomic<uint64_t> m_statWaiterPublishes{0u}, m_statCheckRecords{0u}, m_statCheckMismatches{0u}; // ER-370 local
+     };
+ }
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp b/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp
+--- a/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp	2026-12-09 13:48:37.757234500 -0500
++++ b/ps2xRuntime/src/lib/gs/er141_gs_thread.cpp	2026-12-09 13:48:37.757234500 -0500
+@@ -81,6 +81,28 @@
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+         }
++
++        // ER-370 local: PS2X_GS_PUBLISH=check. A 32-bit digest of a record (its sequence number, command, size and
++        // payload bytes), stamped into the header's spare field at commit and recomputed by the GS thread before it
++        // executes the record: a record seen too early, twice, out of order or torn shows as a mismatch.
++        inline uint32_t er370Digest(uint64_t seq, uint32_t cmd, uint32_t payloadBytes, const uint8_t *p)
++        {
++            uint64_t x = (seq + 1u) * 0x9E3779B97F4A7C15ull;
++            x ^= (static_cast<uint64_t>(cmd) << 32) | payloadBytes;
++            x *= 0xFF51AFD7ED558CCDull;
++            uint32_t i = 0u;
++            for (; i + 8u <= payloadBytes; i += 8u)
++            {
++                uint64_t w;
++                std::memcpy(&w, p + i, 8u);
++                x = (x ^ w) * 0xC4CEB9FE1A85EC53ull;
++                x ^= x >> 29;
++            }
++            for (; i < payloadBytes; ++i)
++                x = (x ^ p[i]) * 0x100000001B3ull;
++            x ^= x >> 33;
++            return static_cast<uint32_t>(x ^ (x >> 32));
++        }
+     }
+ 
+     Mode modeFromEnv()
+@@ -140,6 +162,51 @@
+         return static_cast<uint32_t>(bytes >> 10);
+     }
+ 
++    // ER-370 local
++    PublishMode publishModeFromEnv()
++    {
++        static const PublishMode s_mode = []
++        {
++            const char *v = std::getenv("PS2X_GS_PUBLISH");
++            if (!v || !*v)
++                return PublishMode::Batched;
++            const std::string s(v);
++            if (s == "0" || s == "off")
++                return PublishMode::Original;
++            if (s == "check")
++                return PublishMode::Check;
++            return PublishMode::Batched;
++        }();
++        return s_mode;
++    }
++
++    const char *publishModeName(PublishMode mode)
++    {
++        switch (mode)
++        {
++        case PublishMode::Original:
++            return "original (one publication per record)";
++        case PublishMode::Batched:
++            return "batched";
++        case PublishMode::Check:
++            return "batched, check mode";
++        }
++        return "?";
++    }
++
++    uint32_t publishBatchKiBFromEnv()
++    {
++        static const uint32_t s_kib = []
++        {
++            const char *v = std::getenv("PS2X_GS_PUBLISH_KIB");
++            if (!v || !*v)
++                return 4u;
++            const long n = std::strtol(v, nullptr, 10);
++            return (n >= 1 && n <= 256) ? static_cast<uint32_t>(n) : 4u;
++        }();
++        return s_kib;
++    }
++
+     Worker::~Worker()
+     {
+         stop();
+@@ -173,6 +240,33 @@
+         m_wakeUrgent.store(false);
+         m_quit.store(false);
+         m_workerAlive.store(true);
++        // ER-370 local: the batch, never above the wake threshold (a sleeping worker is then woken at most one batch
++        // later than with a publication per record)
++        {
++            const PublishMode pm = publishModeFromEnv();
++            uint64_t batch = pm == PublishMode::Original ? 0u : static_cast<uint64_t>(publishBatchKiBFromEnv()) << 10;
++            const uint64_t wake = g_wakeBytes.load(std::memory_order_relaxed);
++            if (batch > wake)
++                batch = wake;
++            m_batchBytes = static_cast<uint32_t>(batch);
++            m_check = pm == PublishMode::Check && batch != 0u;
++            m_publishedLocal = 0u;
++            m_readCache = 0u;
++            m_committed.store(0u);
++            m_statPublishes = 0u;
++            m_statWaiterPublishes.store(0u);
++            m_statCheckRecords.store(0u);
++            m_statCheckMismatches.store(0u);
++            static bool s_announced = false;
++            if (!s_announced)
++            {
++                s_announced = true;
++                std::cerr << "[er370] ring publication: " << publishModeName(pm);
++                if (batch)
++                    std::cerr << ", every " << (batch >> 10) << " KiB and at ticks, syncs and waits";
++                std::cerr << std::endl;
++            }
++        }
+         m_thread = std::thread(&Worker::threadMain, this);
+         return true;
+     }
+@@ -181,12 +275,24 @@
+     {
+         if (!m_thread.joinable())
+             return;
++        // ER-370 local: everything committed runs before the thread ends (publishes it and waits; the original
++        // published at every commit, so the quit below always found the whole stream published).
++        if (batched())
++            waitConsumed(m_committed.load(std::memory_order_acquire));
+         {
+             std::lock_guard<std::mutex> lock(m_waitMutex);
+             m_quit.store(true, std::memory_order_seq_cst);
+             m_dataCv.notify_all();
+         }
+         m_thread.join();
++        // ER-370 local
++        std::cerr << "[er370] stop: " << (batched() ? "batched" : "original") << ", records " << m_statRecords
++                  << ", publications " << (batched() ? m_statPublishes : m_statRecords) << " (by waiters "
++                  << m_statWaiterPublishes.load() << ")";
++        if (m_check)
++            std::cerr << "; check: " << m_statCheckRecords.load() << " records compared, " << m_statCheckMismatches.load()
++                      << " mismatches";
++        std::cerr << std::endl;
+     }
+ 
+     uint8_t *Worker::begin(uint32_t cmd, uint32_t payloadBytes)
+@@ -216,9 +322,17 @@
+             std::memcpy(p, &tick, sizeof(tick));
+             m_tickEnds.push_back(commit());
+         }
+-        uint64_t done = m_read.load(std::memory_order_acquire);
++        // ER-370 local: batched, the read position as last loaded first; it is never above the real one, so it can
++        // only leave more ticks pending. Reload it before deciding to wait, so the wait decision is the original's.
++        uint64_t done = batched() ? m_readCache : m_read.load(std::memory_order_acquire);
+         while (!m_tickEnds.empty() && m_tickEnds.front() <= done)
+             m_tickEnds.pop_front();
++        if (batched() && m_tickEnds.size() > m_maxLag)
++        {
++            m_readCache = done = m_read.load(std::memory_order_acquire);
++            while (!m_tickEnds.empty() && m_tickEnds.front() <= done)
++                m_tickEnds.pop_front();
++        }
+         if (m_tickEnds.size() > m_maxLag)
+         {
+             ++m_statLagWaits;
+@@ -237,7 +351,21 @@
+         const uint64_t toEnd = ringSize - pos;
+         const bool wrap = record > toEnd;
+         const uint64_t need = record + (wrap ? toEnd : 0u);
+-        if (m_write + need - m_read.load(std::memory_order_acquire) > ringSize)
++        if (batched())
++        {
++            // ER-370 local: the read position as last loaded can only make the ring look fuller than it is; reload it
++            // before deciding to wait, so the wait decision is the original's.
++            if (m_write + need - m_readCache > ringSize)
++            {
++                m_readCache = m_read.load(std::memory_order_acquire);
++                if (m_write + need - m_readCache > ringSize)
++                {
++                    ++m_statSpaceWaits;
++                    waitConsumed(m_write + need - ringSize);
++                }
++            }
++        }
++        else if (m_write + need - m_read.load(std::memory_order_acquire) > ringSize)
+         {
+             ++m_statSpaceWaits;
+             waitConsumed(m_write + need - ringSize);
+@@ -264,6 +392,26 @@
+ 
+     uint64_t Worker::commit()
+     {
++        if (batched())
++        {
++            // ER-370 local: the record is written; publish it only when a batch is unpublished or it is a VBlank-tick
++            // record. Everything else (waits, syncs, stop) publishes on its own.
++            if (m_check)
++            {
++                // The record's header is at m_write (a wrap filler, if any, is already counted in m_write).
++                Header *h = reinterpret_cast<Header *>(m_ring + (m_write & m_mask));
++                h->reserved = er370Digest(m_statRecords, h->cmd, h->payloadBytes, reinterpret_cast<const uint8_t *>(h + 1));
++            }
++            m_write += m_pendingRecord;
++            ++m_statRecords;
++            m_statBytes += m_pendingRecord;
++            m_pendingRecord = 0u;
++            m_committed.store(m_write, std::memory_order_release);
++            if (m_pendingUrgent || m_write - m_publishedLocal >= m_batchBytes)
++                publishNow();
++            m_pendingUrgent = false;
++            return m_write;
++        }
+         m_write += m_pendingRecord;
+         ++m_statRecords;
+         m_statBytes += m_pendingRecord;
+@@ -283,10 +431,68 @@
+         return m_write;
+     }
+ 
++    // ER-370 local: the original commit's publication and wake check, for everything committed so far.
++    void Worker::publishNow()
++    {
++        m_publishedLocal = m_write;
++        ++m_statPublishes;
++        m_published.store(m_write, std::memory_order_seq_cst);
++        // ER-231 local: a sleeping worker is woken once enough is queued, at a VBlank tick, or by a waiter
++        // (waitConsumed); in between it sleeps on. Only when it runs changes, never what it runs or in which order.
++        if (m_workerSleeping.load(std::memory_order_seq_cst) &&
++            (m_pendingUrgent || m_write - m_read.load(std::memory_order_acquire) >= g_wakeBytes.load(std::memory_order_relaxed)))
++        {
++            std::lock_guard<std::mutex> lock(m_waitMutex);
++            if (m_pendingUrgent)
++                m_wakeUrgent.store(true, std::memory_order_seq_cst);
++            m_dataCv.notify_one();
++        }
++    }
++
++    void Worker::publish()
++    {
++        if (batched() && m_publishedLocal != m_write)
++            publishNow();
++    }
++
++    // ER-370 local: any thread (a waiter may not hold the caller's lock: the presenter waits after releasing it). It
++    // publishes m_committed, the position after a complete commit (its release store follows the record's bytes), and
++    // only ever raises the published position. pos 0 = no check of the target.
++    void Worker::publishCommitted(uint64_t pos)
++    {
++        if (!batched())
++            return;
++        const uint64_t c = m_committed.load(std::memory_order_acquire);
++        uint64_t cur = m_published.load(std::memory_order_seq_cst);
++        bool raised = false;
++        while (cur < c)
++        {
++            if (m_published.compare_exchange_weak(cur, c, std::memory_order_seq_cst, std::memory_order_seq_cst))
++            {
++                raised = true;
++                break;
++            }
++        }
++        if (raised)
++            m_statWaiterPublishes.fetch_add(1u, std::memory_order_relaxed);
++        if (pos != 0u && c < pos)
++        {
++            // Never expected: a wait for a position no commit has reached would never end.
++            static std::atomic<uint32_t> s_reported{0u};
++            if (s_reported.fetch_add(1u) < 10u)
++                std::cerr << "[er370] WAIT BEYOND THE COMMITTED POSITION: target " << pos << ", committed " << c << std::endl;
++        }
++    }
++
+     void Worker::waitConsumed(uint64_t pos)
+     {
+         if (m_read.load(std::memory_order_acquire) >= pos)
+             return;
++        // ER-370 local: the worker sees only published records: publish everything committed first if needed. The
++        // worker then finds it either in its loop or after the kick below (the publication and the kick are both
++        // stored before the sleeping flag is looked at).
++        if (batched() && m_published.load(std::memory_order_seq_cst) < pos)
++            publishCommitted(pos);
+         const uint64_t t0 = nowNs();
+         // ER-231 local: the worker may be asleep below the wake threshold: ask it to run now. Store the request
+         // first, then look at the sleeping flag (the worker stores the flag, then looks at the request): one of the
+@@ -337,6 +543,10 @@
+         s.waitNs = m_statWaitNs.load(std::memory_order_relaxed);
+         s.workerSleeps = m_statSleeps.load(std::memory_order_relaxed);
+         s.workerBusyNs = m_statBusyNs.load(std::memory_order_relaxed);
++        s.publishes = batched() ? m_statPublishes : m_statRecords; // ER-370 local
++        s.waiterPublishes = m_statWaiterPublishes.load(std::memory_order_relaxed);
++        s.checkRecords = m_statCheckRecords.load(std::memory_order_relaxed);
++        s.checkMismatches = m_statCheckMismatches.load(std::memory_order_relaxed);
+         return s;
+     }
+ 
+@@ -390,6 +600,22 @@
+             const Header *h = reinterpret_cast<const Header *>(m_ring + (r & m_mask));
+             const uint32_t cmd = h->cmd;
+             const uint32_t record = h->recordBytes;
++            if (m_check && cmd != CmdWrap) // ER-370 local: PS2X_GS_PUBLISH=check
++            {
++                const uint64_t n = m_statCheckRecords.load(std::memory_order_relaxed);
++                const uint32_t want = er370Digest(n, cmd, h->payloadBytes, reinterpret_cast<const uint8_t *>(h + 1));
++                if (want != h->reserved)
++                {
++                    const uint64_t bad = m_statCheckMismatches.fetch_add(1u, std::memory_order_relaxed) + 1u;
++                    if (bad <= 10u)
++                        std::cerr << "[er370] CHECK MISMATCH at record " << n << " (command " << cmd << ", " << h->payloadBytes
++                                  << " bytes, ring position " << r << ")" << std::endl;
++                }
++                m_statCheckRecords.store(n + 1u, std::memory_order_relaxed);
++                if (((n + 1u) & ((uint64_t(1) << 20) - 1u)) == 0u)
++                    std::cerr << "[er370] check: " << (n + 1u) << " records compared, "
++                              << m_statCheckMismatches.load(std::memory_order_relaxed) << " mismatches" << std::endl;
++            }
+             switch (cmd)
+             {
+             case CmdWrap:
+diff -ruN --binary a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-12-09 13:48:37.757234500 -0500
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-12-09 13:48:37.758735700 -0500
+@@ -2203,6 +2203,7 @@
+     {
+         er141Put(m_er141->begin(kEr141Sync, 1u), static_cast<uint8_t>(reason));
+         m_er141->commit();
++        m_er141->publish(); // ER-370 local: a sync (FINISH, a readback, a presentation, a reset) ends a batch
+         return;
+     }
+     m_backend->Sync(reason);
