@@ -6893,3 +6893,79 @@ sound can start.
   first page; Software; the save to card 2's copy being read back (it is refilled at the next launch).
 - **Unofficial**: the spot labels other than "Waterfall Cavern", "Worshipping Area" and "Disposal Valley"; "the
   opening's first view"; the run tags.
+
+## 60. ER-413: the DMA chain buffer kept between transfers (ER-359 follow-up 1) (Tue 8 Dec 2026)
+
+Written by ER-413 (Opus 5.5, medium, Ultracode off), Tue 8 Dec 2026, 23:20 to 23:40 Eastern, in ER-359's session.
+Question (handoff ER-413): spike 59 found about 2.0 ms per frame in Worshipping Area spent growing a fresh
+`std::vector` for every source-chain DMA transfer; keep the buffer between transfers with the same bytes in the same
+order, the original path behind a switch.
+
+**Short answer: done and proven offline; the live check and the live A / B are still to do** (LuciDin put them off
+to the next day at about 23:30). Patch 45 (`er413_dma_chain_pool.patch`), switch `PS2X_DMA_CHAIN_POOL` (unset or `1`
+= pooled, default; `0` = the original code; `check` = pooled plus a fresh buffer built the original way beside it,
+compared at every transfer). `game_build` holds patches 1-45 as shipped.
+
+### 60.1 The change (patch 45; `ps2xRuntime/src/lib/ps2_memory.cpp` only)
+
+- **Before:** `PS2Memory::writeIORegister`, on a source-chain start (`CHCR` mode 1), declared `std::vector<uint8_t>
+  chainBuf;`, appended every tag's payload (and with TTE the tag's upper 64 bits) with `insert`, moved the vector into
+  a `PendingTransfer`, and `processPendingTransfers` handed the bytes to the GIF / VIF0 / VIF1 and then destroyed them
+  (`m_pending*Transfers.clear()`). In the check run below the transfers average about 155 KB, so each one grew through
+  repeated reallocations with a copy each (spike 59: `memmove`, `memchr` and heap frees under
+  `_Insert_counted_range`).
+- **After:** `chainBuf` comes from a per-thread pool (`er413::take()`: the last pooled vector, `clear()`ed, its
+  capacity kept); the same `insert` calls fill it; it travels in the `PendingTransfer` as before; just before each of
+  the three `clear()` calls in `processPendingTransfers` every transfer's `chainData` goes back to the pool
+  (`er413::give()`: at most 32 buffers of at most 8 MiB each; others are freed as before). The pool is per thread, so a buffer taken on one thread and given back on another joins the giver's pool (harmless); the worst case is 32 x 8 MiB per thread that processes transfers. A chain with no data gives
+  its unused buffer back at once.
+- **Why the result is the same:** the buffer's contents are exactly the bytes appended after `clear()`, in the same
+  order, from the same addresses; only where they are stored and whether the storage is new changes. No header
+  changes (the pool is file-local in `ps2_memory.cpp`), so none of the 3,610 generated EE files rebuilds.
+- The switch is read once and printed: `[er413] DMA chain buffer: pooled` (or `original`, `pooled, check mode`). Check
+  mode prints a line at any mismatch, a total every 16,384 transfers and at exit.
+
+### 60.2 Proofs
+
+| Proof | Result |
+|---|---|
+| VU1 replays (`er139_vu1_replay`, 13 captures, rebuilt with the patch) | **0 differences** in each (state, data, packets); every run translated and ended |
+| GS replay matrix, the Software rows (`er142_gs_replay` rebuilt; every capture on E: x `PS2X_GS_THREAD` 0 / 1 / check) | 135 replays: **129 of 129 with an ER-364 reference identical** (end-VRAM SHA-256 and presented-frames digest); ER-316's two newer captures equal across the three thread modes; check mode 0 mismatches |
+| Headless check run K1 (`PS2X_DMA_CHAIN_POOL=check`, Software, no pad, 100 s: logos, FMV, title, attract) | **16,384 transfers compared, 2,547,506,816 bytes, 0 mismatches** (the last total before the run's timer closed it) |
+| Planted error (the pool hands out a buffer without `clear()`), the same headless check | caught at the second transfer; 988 mismatch lines in 45 s |
+
+The two replay tools run none of the changed code path in a way that could differ (the VU1 replay feeds VU1 runs, the
+GS replay GS packets), as for ER-273; they were rebuilt and run anyway because they link the changed library. The
+Hardware half of the GS matrix was not run (no changed code on its path; the GPU stayed idle for the proofs). The
+watchdog was proven on a planted line before each headless run.
+
+### 60.3 Still to do (live, LuciDin drives)
+
+- A live check run in Hardware (`PS2X_DMA_CHAIN_POOL=check`, final exe) from LuciDin's card 1 save into Worshipping
+  Area: expect no `MISMATCH` line and a growing total.
+- The live A / B: the A / B exe (`C:\rs\recomp\work_er413\abdir`, the final code plus a temporary switch: with
+  `PS2X_ER413_AB=4` it alternates pooled / original every 4 s and prints `[er413ab] mode=<1|0>` at each switch), LuciDin
+  standing in Worshipping Area; the game thread's ms per frame from the `[fps]` lines, paired by stretch as in spike
+  58. Estimate (spike 59, Unconfirmed): -1.0 to -2.0 ms there.
+- Scripts ready: `C:\rs\recomp\work_er413\scripts\goplay.ps1 -Tag L1 -Seconds 300 -Pool check` and
+  `goplay.ps1 -Tag AB -Seconds 300 -PoolAb 4 -Exe C:\rs\recomp\work_er413\abdir\ps2EntryRunner.exe` (watchdog proof
+  inside each; card 1 is never imported over).
+
+### 60.4 Files
+
+- Recomp: `patches/er413_dma_chain_pool.patch` (patch 45, after 44, SHA-1 c698d2c5; `patch -p1 --binary`, CRLF;
+  before tree + patch = `game_build` byte for byte), its row in `patches/README.md`, the switch in `README.md`, this
+  section.
+- `game_build`: patches 1-45 as shipped (no planted or A / B code: no `PLANT` / `ER413AB` in the source, no `er413ab`
+  string in the exe).
+- Outside git, `C:\rs\recomp\work_er413`: `scripts\` (`edit.py`, `edit_ab.py`, `make_patch.py`, `replay_vu1.sh`,
+  `matrix_sw.sh`, `cmp_matrix.py`, the live scripts), `pre\` (the file and exe before), `a\`, `b\`, `applytest\`,
+  `bin\` (the final runner and replay tools), `abdir\` (the A / B exe), `plant\` (the planted-error exe), `logs\`
+  (builds, replays, matrix, K0 / K1 / KP), `matrix_sw.txt`.
+
+### 60.5 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: anything live in Hardware (60.3); the speed gain; Software live with a pad; the pool's memory high
+  water mark in a long session (bounded by 32 x 8 MiB per thread by construction, not measured).
+- **Unconfirmed**: the -1.0 to -2.0 ms estimate; the 155 KB average (one headless run of logos, FMV and title).
+- **Unofficial**: the switch name and the `er413` names.

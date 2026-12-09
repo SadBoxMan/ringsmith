@@ -1,0 +1,150 @@
+diff -ruN --binary a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp	2026-12-08 23:30:45.528951100 -0500
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp	2026-12-08 23:30:45.528951100 -0500
+@@ -12,6 +12,68 @@
+ #include <string>
+ #include <vector>
+ 
++// ER-413 local: a source-chain DMA transfer was built in a fresh std::vector every time (it grew, reallocated and
++// copied per tag, then was freed after processPendingTransfers). The buffers are now taken from a per-thread pool and
++// given back after their transfer is processed, so their capacity is kept: the same bytes in the same order, only
++// where they are stored changes. PS2X_DMA_CHAIN_POOL: unset or 1 = pooled (default), 0 = the original code,
++// check = pooled plus a fresh buffer built the original way beside it, compared at every transfer.
++namespace er413
++{
++    inline int mode()
++    {
++        static const int m = []
++        {
++            const char *e = std::getenv("PS2X_DMA_CHAIN_POOL");
++            const int v = (e && std::string(e) == "0") ? 0 : (e && std::string(e) == "check") ? 2 : 1;
++            std::cerr << "[er413] DMA chain buffer: " << (v == 0 ? "original" : v == 2 ? "pooled, check mode" : "pooled") << std::endl;
++            return v;
++        }();
++        return m;
++    }
++    struct Totals
++    {
++        std::atomic<uint64_t> checks{0}, mismatches{0}, bytes{0};
++        ~Totals()
++        {
++            if (mode() == 2)
++                std::cerr << "[er413] check at exit: " << checks.load() << " transfers compared, " << bytes.load()
++                          << " bytes, " << mismatches.load() << " mismatches" << std::endl;
++        }
++    };
++    inline Totals g_totals;
++    constexpr size_t kMaxPooled = 32;
++    constexpr size_t kMaxCapacity = 8u << 20;
++    inline thread_local std::vector<std::vector<uint8_t>> t_pool;
++    inline std::vector<uint8_t> take()
++    {
++        if (t_pool.empty())
++            return {};
++        std::vector<uint8_t> v = std::move(t_pool.back());
++        t_pool.pop_back();
++        v.clear();
++        return v;
++    }
++    inline void give(std::vector<uint8_t> &v)
++    {
++        if (v.capacity() == 0 || v.capacity() > kMaxCapacity || t_pool.size() >= kMaxPooled)
++            return;
++        t_pool.push_back(std::move(v));
++    }
++    inline void check(const std::vector<uint8_t> &pooled, const std::vector<uint8_t> &fresh)
++    {
++        const uint64_t n = g_totals.checks.fetch_add(1, std::memory_order_relaxed) + 1;
++        g_totals.bytes.fetch_add(fresh.size(), std::memory_order_relaxed);
++        if (pooled.size() != fresh.size() || (!fresh.empty() && std::memcmp(pooled.data(), fresh.data(), fresh.size()) != 0))
++        {
++            g_totals.mismatches.fetch_add(1, std::memory_order_relaxed);
++            std::cerr << "[er413] MISMATCH at transfer " << n << ": pooled " << pooled.size() << " bytes, fresh " << fresh.size() << std::endl;
++        }
++        if ((n & 0x3FFFu) == 0u)
++            std::cerr << "[er413] check: " << n << " transfers compared, " << g_totals.bytes.load() << " bytes, "
++                      << g_totals.mismatches.load() << " mismatches" << std::endl;
++    }
++}
++
+ namespace
+ {
+     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
+@@ -1352,7 +1414,10 @@
+                     uint32_t asp = (chcr >> 4) & 0x3u;
+                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
+                     const int kMaxChainTags = 4096;
+-                    std::vector<uint8_t> chainBuf;
++                    // ER-413 local: a pooled buffer (capacity kept), unless PS2X_DMA_CHAIN_POOL=0.
++                    const int er413Mode = er413::mode();
++                    std::vector<uint8_t> chainBuf = er413Mode != 0 ? er413::take() : std::vector<uint8_t>{};
++                    std::vector<uint8_t> er413Fresh; // check mode: the original buffer, built beside it
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+                     {
+@@ -1384,6 +1449,8 @@
+                             if (chunk == 0)
+                                 break;
+                             chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
++                            if (er413Mode == 2)
++                                er413Fresh.insert(er413Fresh.end(), base2 + src, base2 + src + chunk);
+                             bytes -= chunk;
+                             src += chunk;
+                         }
+@@ -1403,6 +1470,8 @@
+                         // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
+                         // the tag payload. VIF chains use those bytes for two VIFcodes.
+                         chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
++                        if (er413Mode == 2)
++                            er413Fresh.insert(er413Fresh.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
+                     };
+ 
+                     const bool isVifChannel =
+@@ -1552,6 +1621,8 @@
+                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
+                     m_ioRegisters[channelBase + 0x00] = chcr;
+ 
++                    if (er413Mode == 2)
++                        er413::check(chainBuf, er413Fresh);
+                     if (!chainBuf.empty())
+                     {
+                         PendingTransfer pt;
+@@ -1572,6 +1643,8 @@
+                             m_pendingVif0Transfers.push_back(std::move(pt));
+                         }
+                     }
++                    if (er413Mode != 0) // ER-413 local: an empty chain gives its unused buffer back
++                        er413::give(chainBuf);
+                     // else if (channelBase == 0x10009000u)
+                     // {
+ 
+@@ -1900,6 +1973,9 @@
+             }
+         }
+     }
++    if (er413::mode() != 0) // ER-413 local: the chain buffers go back to the pool
++        for (auto &p : m_pendingGifTransfers)
++            er413::give(p.chainData);
+     m_pendingGifTransfers.clear();
+ 
+     const bool hadVif0 = !m_pendingVif0Transfers.empty();
+@@ -1958,6 +2034,9 @@
+             }
+         }
+     }
++    if (er413::mode() != 0) // ER-413 local: the chain buffers go back to the pool
++        for (auto &p : m_pendingVif0Transfers)
++            er413::give(p.chainData);
+     m_pendingVif0Transfers.clear();
+ 
+     const bool hadVif1 = !m_pendingVif1Transfers.empty();
+@@ -2016,6 +2095,9 @@
+             }
+         }
+     }
++    if (er413::mode() != 0) // ER-413 local: the chain buffers go back to the pool
++        for (auto &p : m_pendingVif1Transfers)
++            er413::give(p.chainData);
+     m_pendingVif1Transfers.clear();
+ 
+     if (m_gifArbiter)

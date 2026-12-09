@@ -88,6 +88,8 @@ hardware-float tile raster (`hf`); both are proven bit-identical to Software (re
 | | `0` | one call per VU cycle (the original) |
 | `PS2X_VU1_TIGHT` | unset or `1` | the VU1 programs' tight path (the default, ER-378) |
 | | `0` | the path before it, the same results |
+| `PS2X_DMA_CHAIN_POOL` | unset or `1` | source-chain DMA buffers kept between transfers (the default, ER-413) |
+| | `0` / `check` | the original code / both, compared at every transfer |
 
 If the Hardware renderer cannot start (no Vulkan 1.3 device, a start-up self-test difference) or loses its device
 during the run, the game falls back to Software and says so in its log. The start-up log line `[er277] renderer: ...`
