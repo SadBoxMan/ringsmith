@@ -6894,15 +6894,17 @@ sound can start.
 - **Unofficial**: the spot labels other than "Waterfall Cavern", "Worshipping Area" and "Disposal Valley"; "the
   opening's first view"; the run tags.
 
-## 60. ER-413: the DMA chain buffer kept between transfers (ER-359 follow-up 1) (Tue 8 Dec 2026)
+## 60. ER-413: the DMA chain buffer kept between transfers (ER-359 follow-up 1) (Tue 8 - Wed 9 Dec 2026)
 
-Written by ER-413 (Opus 5.5, medium, Ultracode off), Tue 8 Dec 2026, 23:20 to 23:40 Eastern, in ER-359's session.
+Written by ER-413 (Opus 5.5, medium, Ultracode off), Tue 8 Dec 2026, 23:20 to 23:40, and Wed 9 Dec, 12:21 to 12:45 Eastern, in ER-359's session; LuciDin drove
+the live runs (Wed 12:26 and 12:28).
 Question (handoff ER-413): spike 59 found about 2.0 ms per frame in Worshipping Area spent growing a fresh
 `std::vector` for every source-chain DMA transfer; keep the buffer between transfers with the same bytes in the same
 order, the original path behind a switch.
 
-**Short answer: done and proven offline; the live check and the live A / B are still to do** (LuciDin put them off
-to the next day at about 23:30). Patch 45 (`er413_dma_chain_pool.patch`), switch `PS2X_DMA_CHAIN_POOL` (unset or `1`
+**Short answer: the game thread takes 1.81 ms per frame less in Worshipping Area (estimate -1.0 to -2.0: confirmed),
+the same bytes.** The area still runs at 30-36 FPS (game thread 15.9 ms against about 14 for a steady 60); ER-370 and
+ER-379 are next (spike 59.4). Live check: 262,144 transfers (8.3 GB) compared, 0 mismatches. Patch 45 (`er413_dma_chain_pool.patch`), switch `PS2X_DMA_CHAIN_POOL` (unset or `1`
 = pooled, default; `0` = the original code; `check` = pooled plus a fresh buffer built the original way beside it,
 compared at every transfer). `game_build` holds patches 1-45 as shipped.
 
@@ -6939,17 +6941,25 @@ GS replay GS packets), as for ER-273; they were rebuilt and run anyway because t
 Hardware half of the GS matrix was not run (no changed code on its path; the GPU stayed idle for the proofs). The
 watchdog was proven on a planted line before each headless run.
 
-### 60.3 Still to do (live, LuciDin drives)
+### 60.3 Live (Wed 9 Dec 2026; LuciDin drove; card 1 save by Worshipping Area; Hardware HF; watchdog proven before each launch)
 
-- A live check run in Hardware (`PS2X_DMA_CHAIN_POOL=check`, final exe) from LuciDin's card 1 save into Worshipping
-  Area: expect no `MISMATCH` line and a growing total.
-- The live A / B: the A / B exe (`C:\rs\recomp\work_er413\abdir`, the final code plus a temporary switch: with
-  `PS2X_ER413_AB=4` it alternates pooled / original every 4 s and prints `[er413ab] mode=<1|0>` at each switch), LuciDin
-  standing in Worshipping Area; the game thread's ms per frame from the `[fps]` lines, paired by stretch as in spike
-  58. Estimate (spike 59, Unconfirmed): -1.0 to -2.0 ms there.
-- Scripts ready: `C:\rs\recomp\work_er413\scripts\goplay.ps1 -Tag L1 -Seconds 300 -Pool check` and
-  `goplay.ps1 -Tag AB -Seconds 300 -PoolAb 4 -Exe C:\rs\recomp\work_er413\abdir\ps2EntryRunner.exe` (watchdog proof
-  inside each; card 1 is never imported over).
+| Run | Start | Exe and switch | Result |
+|---|---|---|---|
+| L1 | 12:22 | **not valid**: the planted-error exe (60.5) | black screen, 3,044 mismatches; closed after about 45 s |
+| L2 | 12:26 | final exe, `PS2X_DMA_CHAIN_POOL=check` | picture normal; **262,144 transfers compared, 8,268,446,928 bytes, 0 mismatches** at the last total (the exit total did not print when the window was closed); Worshipping Area 30 FPS in check mode |
+| AB | 12:28 | the A / B exe, `PS2X_ER413_AB=4` | pooled and original alternating every 4 s while LuciDin stood in Worshipping Area (85-163 s); other programs 6% of the machine |
+
+A / B in Worshipping Area (each `[fps]` line takes the mode of the last switch; the first line after a switch is dropped;
+"paired" sets each pooled stretch against the mean of the original stretches either side; standard error, 9 pairs):
+
+| | Pooled | Original | Paired difference |
+|---|---|---|---|
+| game thread ms per frame | 15.90 | 17.80 | **-1.81** (0.08; -2.05 to -1.49) |
+| FPS | 34.0 | 30.0 | +3.6 (0.5) |
+| GS thread ms per frame | 10.04 | 10.20 | -0.08 (0.08) |
+
+The 4 s pattern shows plainly in the log (30 FPS at 17.6-18.0 ms, then 33-36 FPS at 15.6-16.3 ms, and so on). The
+game thread's CPU per second stays the same (about 535 ms), so the frames it finishes per second rise.
 
 ### 60.4 Files
 
@@ -6957,15 +6967,26 @@ watchdog was proven on a planted line before each headless run.
   before tree + patch = `game_build` byte for byte), its row in `patches/README.md`, the switch in `README.md`, this
   section.
 - `game_build`: patches 1-45 as shipped (no planted or A / B code: no `PLANT` / `ER413AB` in the source, no `er413ab`
-  string in the exe).
+  string in the exe; rebuilt Wed 12:23, headless check K2 0 mismatches).
 - Outside git, `C:\rs\recomp\work_er413`: `scripts\` (`edit.py`, `edit_ab.py`, `make_patch.py`, `replay_vu1.sh`,
   `matrix_sw.sh`, `cmp_matrix.py`, the live scripts), `pre\` (the file and exe before), `a\`, `b\`, `applytest\`,
   `bin\` (the final runner and replay tools), `abdir\` (the A / B exe), `plant\` (the planted-error exe), `logs\`
   (builds, replays, matrix, K0 / K1 / KP), `matrix_sw.txt`.
 
-### 60.5 Not verified / Unconfirmed / Unofficial
+### 60.5 My build slip (Tue 23:27 to Wed 12:23)
 
-- **Not verified**: anything live in Hardware (60.3); the speed gain; Software live with a pad; the pool's memory high
+After the planted-error build I restored the source with `cp -p`, which kept the restored file's older time stamp, so
+ninja did not recompile it and `game_build`'s exe stayed the planted one (the "rebuild" printed `BUILD_OK` with nothing
+built). The Tuesday commit's line "game_build holds patches 1-45 as shipped" was true of the source and the patch, not
+of the exe. Run L1 showed it (black screen, mismatches from the second transfer, as in KP). Fixed by touching the source
+and rebuilding (`ps2_memory.cpp.obj` rebuilt), then checked headless before L2: the final exe (K2) and the A / B exe
+(K3, built before the plant) both 0 mismatches. The replay tools and the matrix used builds from before the plant. Lesson:
+after a restore, check that the build log names the object.
+
+### 60.6 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: other places live (the gain should scale with the size of the chain transfers); Software live with
+  a pad; the exit total of the live check (the window close skipped it); the pool's memory high
   water mark in a long session (bounded by 32 x 8 MiB per thread by construction, not measured).
-- **Unconfirmed**: the -1.0 to -2.0 ms estimate; the 155 KB average (one headless run of logos, FMV and title).
+- **Unconfirmed**: one A / B run (9 pairs); the 155 KB average (one headless run of logos, FMV and title).
 - **Unofficial**: the switch name and the `er413` names.
