@@ -31,9 +31,16 @@ How it works (design: Recomp docs/vu1_recomp_design.md sections 4 and 5; runtime
 - ER-378: a third path, the function runTight, is runT<true>'s text (the fast path alone at each site) with every helper
   inlined (VU1T_FLATTEN), four helpers from ps2_vu1_tight.h and registers copied 16 bytes at a time; run() picks it by
   vu1rc::tightPath() (PS2X_VU1_TIGHT).
+- ER-379: a fourth path, the function runHomes, from a walk of its own (Gen(sink=True)), picked over runTight by
+  vu1rc::homesPath() (PS2X_VU1_HOMES): the guest registers in locals written back at the exits (tight_lines, value
+  homes), the scheduler bookkeeping carried in the walk's state (St.bk) to the exits instead of written at every block
+  end, and MAC computed only where it can be read (MAC liveness; vu1t::fmac's kMac). runT and runTight are emitted as
+  before, byte for byte.
 
 Names (vu1gen, segment, stub, runT, kFast, ...) are Unofficial.
 """
+
+import re
 
 import decode as D
 
@@ -61,6 +68,16 @@ class Alt(str):
         line = super().__new__(cls, text)
         line.tight = tight
         return line
+
+
+class TightOnly(str):
+    """ER-379: an emitted line that only runTight has (runT leaves it out); its text may be a marker for tight_lines."""
+
+
+# ER-379: the guest registers runTight keeps in locals (value homes): VU1State field -> local name.
+HOME_FIELDS = (("acc", "hacc"), ("q", "hq"), ("p", "hp"), ("i", "hi"), ("r", "hr"), ("mac", "hmac"), ("clip", "hclip"),
+               ("status", "hstatus"))
+WRITE_BACK = "@ER379_WRITE_BACK@"
 
 
 def cname(c):
@@ -188,7 +205,7 @@ class Ent:
     sequence (the k-th write of the segment has sequence k)."""
 
     __slots__ = ("kind", "slot", "ready", "issue", "seq", "reg", "mask", "live", "fk", "wm", "ws", "wst", "wc",
-                 "fsst", "src")
+                 "fsst", "src", "mid")
 
     def __init__(self, kind, slot, ready, src):
         self.kind, self.slot, self.ready, self.src = kind, slot, ready, src
@@ -198,10 +215,11 @@ class Ent:
         self.fk = None
         self.wm = self.ws = self.wst = self.wc = False
         self.fsst = 0
+        self.mid = None  # ER-379: runTight's MAC id of an FMAC flag entry (None: the MAC is always computed)
 
     def clone(self):
         n = Ent(self.kind, self.slot, self.ready, self.src)
-        for a in ("issue", "seq", "reg", "mask", "live", "fk", "wm", "ws", "wst", "wc", "fsst"):
+        for a in ("issue", "seq", "reg", "mask", "live", "fk", "wm", "ws", "wst", "wc", "fsst", "mid"):
             setattr(n, a, getattr(self, a))
         return n
 
@@ -220,6 +238,10 @@ class St:
         self.efures = None
         self.backup = 0   # VI reg of a valid old-VI backup at this boundary (0 = none)
         self.xgk = False  # an XGKICK may be in flight
+        # ER-379 (runTight's walk only, Gen(sink=True)): the bookkeeping the blocks before have not written yet, relative
+        # to this base: ("vf", reg, comp) / ("vi", reg) / ("acc", comp) -> (ready, seq); "backup" -> the VI reg of the
+        # old-VI backup record (its value is still in bbv); "upper" -> the last upper word.
+        self.bk = {}
 
     def clone(self):
         n = St()
@@ -227,6 +249,7 @@ class St:
         n.fdiv = self.fdiv.clone() if self.fdiv else None
         n.vfr, n.vir, n.accr = dict(self.vfr), dict(self.vir), dict(self.accr)
         n.efures, n.backup, n.xgk = self.efures, self.backup, self.xgk
+        n.bk = dict(self.bk)
         return n
 
     def entries(self):
@@ -240,7 +263,7 @@ class St:
     def key(self):
         ents = tuple(sorted(e.key() for e in self.entries()))
         return (ents, tuple(sorted(self.vfr.items())), tuple(sorted(self.vir.items())), tuple(sorted(self.accr.items())),
-                self.efures, self.backup, self.xgk)
+                self.efures, self.backup, self.xgk, tuple(sorted(self.bk.items(), key=repr)))
 
     def nothing_pending(self, t):
         if any(True for _ in self.entries()):
@@ -270,6 +293,7 @@ class St:
         self.vir = {k: v - dt for k, v in self.vir.items() if v - dt > 0}
         self.accr = {k: v - dt for k, v in self.accr.items() if v - dt > 0}
         self.efures = self.efures - dt if self.efures is not None and self.efures - dt > 0 else None
+        self.bk = {k: ((v[0] - dt, v[1] - dw) if isinstance(v, tuple) else v) for k, v in self.bk.items()}
 
     def describe(self):
         parts = []
@@ -315,12 +339,26 @@ class Seg:
 # ----------------------------------------------------------------------------------------------------------------
 
 class Gen:
-    def __init__(self, base, code, entries, name, debug_bail=False):
+    def __init__(self, base, code, entries, name, debug_bail=False, sink=False):
         self.base = base
         self.code = code
         self.end = base + len(code)
         self.name = name
         self.debug_bail = debug_bail
+        # ER-379: runTight's walk: the bookkeeping of a block is not written at its end but carried in the state (St.bk)
+        # to the exits that need it; runT's walk (sink=False) is ER-259's, unchanged.
+        self.sink = sink
+        self.sink_stats = {"carried": 0, "flushed": 0}
+        # ER-379 (sink only): MAC liveness. Each fast-path FMAC gets an id (@M<id>@ in its template arguments) and each
+        # MAC commit a tag (//@C<tag>@); a commit is live if it is the last one before an exit (a stub, a block end, the
+        # run end) or a flag read (FMEQ / FMAND / FMOR); an FMAC computes its MAC if its entry is pending at an exit
+        # (materialised, or carried over a block end) or its commit is live. tight_lines resolves both.
+        self.dry = False
+        self.mac_ids = 0
+        self.mac_needed = set()
+        self.mac_tags = {}
+        self.mac_live = set()
+        self.last_mac = None
         self.pairs = {}
         for off in range(0, len(code), 8):
             l = int.from_bytes(code[off:off + 4], "little")
@@ -387,6 +425,16 @@ class Gen:
             self.emit(Alt("    %s[%d] = %s[%d];" % (reg, cc, queued, cc),
                           "    vu1f::storeDest<0x%Xu>(%s, _mm_loadu_ps(%s));" % (mask, reg, queued) if n == 0 else None), out)
 
+    def mac_exit(self):
+        """ER-379: an exit or a flag read here sees the MAC last committed: that commit is live."""
+        if self.sink and not self.dry and self.last_mac is not None:
+            self.mac_live.add(self.last_mac)
+
+    def mac_pending(self, st):
+        """ER-379: the FMAC entries pending here are handed over (materialised or carried): their MAC is needed."""
+        if self.sink and not self.dry:
+            self.mac_needed.update(e.mid for e in st.q["flag"] if e and e.mid is not None)
+
     def catch_up(self, t, out=None):
         self.emit("    if (xgAct) { const uint64_t T = cyc + %du; if (T > xg) { xgAct = c.xgkickCycles(T - xg); xg = T; } }"
                   % t, out)
@@ -400,7 +448,13 @@ class Gen:
             if e and e.ready == r:
                 k = e.slot
                 if e.wm:
-                    self.emit("    s.mac = flm[%d];" % k, out)
+                    if self.sink and not self.dry:  # ER-379: resolved by tight_lines (dropped if dead)
+                        tag = len(self.mac_tags)
+                        self.mac_tags[tag] = e.mid
+                        self.last_mac = tag
+                        self.emit("    s.mac = flm[%d]; //@C%d@" % (k, tag), out)
+                    else:
+                        self.emit("    s.mac = flm[%d];" % k, out)
                 if e.ws:
                     self.emit("    s.status = vu1x::statusAfterFmac(s.status, fls[%d], flx[%d]);" % (k, k), out)
                 if e.wst:
@@ -449,6 +503,45 @@ class Gen:
         return stored
 
     # -- bookkeeping and bail-out stubs -----------------------------------------------------------------------
+    @staticmethod
+    def seg_map(seg):
+        """ER-379: a segment's bookkeeping as St.bk entries (offsets relative to the segment's base)."""
+        m = {("vf", reg, cc): v for (reg, cc), v in seg.vf.items()}
+        m.update({("vi", reg): v for reg, v in seg.vi.items()})
+        m.update({("acc", cc): v for cc, v in seg.acc.items()})
+        if seg.backup_rec:
+            m["backup"] = seg.backup_rec
+        if seg.last_upper is not None:
+            m["upper"] = seg.last_upper
+        return m
+
+    def write_bk(self, m, out):
+        """ER-379: the B writes of St.bk-style entries (offsets may be negative once carried across a base)."""
+        def at(base, n):
+            return "%s + %du" % (base, n) if n >= 0 else "%s - %du" % (base, -n)
+        for key in sorted((k for k in m if isinstance(k, tuple)), key=lambda k: ({"vf": 0, "vi": 1, "acc": 2}[k[0]],) + k[1:]):
+            rd, sq = m[key]
+            if key[0] == "vf":
+                ix = key[1] * 4 + key[2]
+                self.emit("    B.vfReady[%d] = %s; B.vfLatest[%d] = %s;" % (ix, at("cyc", rd), ix, at("seq", sq)), out)
+            elif key[0] == "vi":
+                self.emit("    B.viReady[%d] = %s; B.viLatest[%d] = %s;" % (key[1], at("cyc", rd), key[1], at("seq", sq)), out)
+            else:
+                self.emit("    B.accReady[%d] = %s; B.accLatest[%d] = %s;" % (key[1], at("cyc", rd), key[1], at("seq", sq)), out)
+        if "backup" in m:
+            self.emit("    *B.branchBackupReg = %du; *B.branchBackupValue = bbv;" % m["backup"], out)
+
+    def bookkeeping_at_exit(self, st, seg, out):
+        """The bookkeeping an exit writes: the segment's (ER-259), and with sink also what the blocks before carried and
+        the segment did not rewrite (ER-379). Returns the last upper word to write at the exit, or None."""
+        if not self.sink:
+            self.bookkeeping(seg, out)
+            return seg.last_upper
+        m = dict(st.bk)
+        m.update(self.seg_map(seg))
+        self.write_bk({k: v for k, v in m.items() if k != "upper"}, out)
+        return m.get("upper")
+
     def bookkeeping(self, seg, out):
         for (reg, cc), (rd, sq) in sorted(seg.vf.items()):
             self.emit("    B.vfReady[%d] = cyc + %du; B.vfLatest[%d] = seq + %du;" % (reg * 4 + cc, rd, reg * 4 + cc, sq),
@@ -462,6 +555,7 @@ class Gen:
 
     def materialise(self, st, seg, t, out):
         """Fill the interpreter's queues slot by slot (the state at the boundary of cycle cyc + t)."""
+        self.mac_pending(st)
         for e in st.entries():
             k = e.slot
             if e.kind == "vf":
@@ -500,15 +594,17 @@ class Gen:
             self.emit("    ++g_count.bail[%d];" % REASONS[reason], out)
             self.emit("    return vu1rc::Exit::NotHandled; // nothing done yet", out)
             return label
+        self.mac_exit()
+        self.emit(TightOnly(WRITE_BACK), out)  # ER-379: runTight's value homes into m_state first
         if st.xgk:
             self.catch_up(t, out)
-        self.bookkeeping(seg, out)
+        upper = self.bookkeeping_at_exit(st, seg, out)
         self.emit("    *B.branchBackupValid = %s;" % ("true" if st.backup else "false"), out)
         self.emit("    c.setCycle(cyc + %du);" % t, out)
         self.materialise(st, seg, t, out)
         self.emit("    *B.workingClip = wclip;", out)
-        if seg.last_upper is not None:
-            self.emit("    *B.currentUpper = 0x%08Xu;" % seg.last_upper, out)
+        if upper is not None:
+            self.emit("    *B.currentUpper = 0x%08Xu;" % upper, out)
         # ER-104's hint as the interpreter holds it at a boundary: the earliest ready cycle still queued (~0 if none);
         # runLoop may exit before its next commit pass (a bail-out at the budget end), so it must be exact
         readies = [e.ready for e in st.entries()]
@@ -580,10 +676,15 @@ class Gen:
                 tmp = "uv"
                 dst = "s.acc" if to_acc else "s.vf[%d]" % fd
                 fast = form in FAST_FORMS and srcop in FAST_SRCS
+                macarg = ""
+                if fast and self.sink and not self.dry:  # ER-379: whether it computes MAC, resolved by tight_lines
+                    flag_up.mid = self.mac_ids
+                    self.mac_ids += 1
+                    macarg = ", @M%d@" % flag_up.mid
                 if fast:  # ER-260: the fast path (vu1f, ps2_vu1_fast.h); the else branch is ER-259's text unchanged
                     self.emit_fast("{ std::memcpy(%s, %s, 16); vu1f::fmac<vu1x::FmacForm::%s, "
-                                   "vu1x::FmacSrc::%s, 0x%Xu, %du>(s.vf[%d], s.vf[%d], s.acc, s.q, s.i, %s, flm[%d], fls[%d], "
-                                   "flx[%d]); }" % (tmp, dst, form, srcop, dest, bc, fs, ft, tmp, k, k, k), out)
+                                   "vu1x::FmacSrc::%s, 0x%Xu, %du%s>(s.vf[%d], s.vf[%d], s.acc, s.q, s.i, %s, flm[%d], fls[%d], "
+                                   "flx[%d]); }" % (tmp, dst, form, srcop, dest, bc, macarg, fs, ft, tmp, k, k, k), out)
                 slow = Alt if fast else str  # with a fast path, runTight leaves ER-259's text out
                 self.emit(slow("    { vu1x::FmacLanes L; vu1x::fmac<vu1x::FmacForm::%s, vu1x::FmacSrc::%s>(0x%X, %d, s.vf[%d], "
                                "s.vf[%d], s.acc, s.q, s.i, L);" % (form, srcop, dest, bc, fs, ft)), out)
@@ -741,6 +842,7 @@ class Gen:
             if vit:
                 vi_val = "vu1x::%s(s.status, 0x%03Xu)" % (ln.lower(), imm12(l))
         elif ln in ("FMEQ", "FMAND", "FMOR"):
+            self.mac_exit()  # ER-379: reads the committed MAC
             if vit:
                 vi_val = "vu1x::%s(s.mac, s.vi[%d])" % (ln.lower(), vis)
         elif ln == "FCSET":
@@ -993,6 +1095,7 @@ class Gen:
         sink = []
         top, last, dyn = 0, 0, None
         saved = (self.stats["pairs"], self.nstub, list(self.stubs))
+        dry_before, self.dry = self.dry, True  # ER-379: no MAC ids or tags in a dry run
         for idx, pc in enumerate(pcs):
             p = self.pairs[pc]
             if lower_name(p.lower, p.i_bit) == "XGKICK" and st.xgk and st.nothing_pending(top) and idx > 0:
@@ -1003,6 +1106,7 @@ class Gen:
             self.commit_at(st, issue + 1, sink, at_top=True)
             top = issue + 1
         self.stats["pairs"], self.nstub, self.stubs = saved[0], saved[1], saved[2]
+        self.dry = dry_before
         return last, dyn
 
     def block(self, pc0, st, label, is_entry):
@@ -1014,6 +1118,7 @@ class Gen:
         seg = Seg()
         top = 0
         idx = 0
+        self.last_mac = None  # ER-379: the MAC committed before this block was handed over at the block before's end
         # segment start: the budget check (and the overlap flag if a store may have hit a packet in flight)
         last, dyn = self.static_issues(pcs, st)
         lab = self.stub(st, seg.clone(), 0, pc0, "budget", first_of_run=is_entry)
@@ -1064,7 +1169,11 @@ class Gen:
                                   % (top, top), out)
                         self.emit("      if (is + %du >= bud) goto %s;" % (rest, lab), out)
                         self.emit("      if (xgAct) { xgAct = c.xgkickCycles(is - xg); xg = is; if (xgAct) ++g_count.internal; }", out)
-                        self.bookkeeping(seg, out)
+                        if self.sink:  # ER-379: the base moves by a run-time amount here: write everything carried
+                            upper = self.bookkeeping_at_exit(st, seg, out)
+                            st.bk = {"upper": upper} if upper is not None else {}
+                        else:
+                            self.bookkeeping(seg, out)
                         self.emit("      seq += %du; cyc = is; }" % seg.nw, out)
                         st.normalise(top, seg.nw)
                         seg = Seg()
@@ -1088,12 +1197,14 @@ class Gen:
             e_pc = info
             if st.xgk:
                 self.catch_up(top, out)
-            self.bookkeeping(seg, out)
+            self.mac_exit()
+            self.bookkeeping_at_exit(st, seg, out)
             self.emit("    *B.branchBackupValid = %s;" % ("true" if st.backup else "false"), out)
             self.emit("    c.setCycle(cyc + %du);" % top, out)
             self.materialise(st, seg, top, out)
             self.emit("    *B.workingClip = wclip; *B.currentUpper = 0x%08Xu; *B.nextWriteSequence = seq + %du;"
                       % (seg.last_upper, seg.nw), out)
+            self.emit(TightOnly(WRITE_BACK), out)  # ER-379: before flushPipelines commits into m_state
             self.emit("    c.flush();", out)
             self.emit("    *B.nextCommitCycle = ~0ull;", out)
             self.emit("    s.ebit = false; s.haltAfterDelaySlot = false; s.pc = 0x%04Xu;" % ((e_pc + 16) & 0x3FFF), out)
@@ -1102,9 +1213,23 @@ class Gen:
             self.report.append("block 0x%04X %s: %d pairs, %d cycles, ends the run (state at the end: %s)"
                                % (pc0, label, len(pcs), top, st.describe()))
             return
-        self.bookkeeping(seg, out)
-        self.emit("    *B.currentUpper = 0x%08Xu;" % seg.last_upper, out)
         nst = st.clone()
+        self.mac_exit()
+        self.mac_pending(st)
+        if self.sink:
+            # ER-379: write here only what the blocks before carried and this segment did not rewrite (their offsets
+            # are still relative to this base); carry this segment's own bookkeeping to the next block, whose exits
+            # write it unless it rewrites it first. In a loop the body rewrites the same entries every pass, so the
+            # carried set is the same at the loop head each time and the loop writes nothing at its back edge.
+            mine = self.seg_map(seg)
+            stale = {k: v for k, v in st.bk.items() if k not in mine and k != "upper"}
+            self.write_bk(stale, out)
+            self.sink_stats["flushed"] += len(stale)
+            self.sink_stats["carried"] += len(mine)
+            nst.bk = mine
+        else:
+            self.bookkeeping(seg, out)
+            self.emit("    *B.currentUpper = 0x%08Xu;" % seg.last_upper, out)
         nst.normalise(top, seg.nw)
         succ = []
         if kind == "branch":
@@ -1148,22 +1273,72 @@ class Gen:
             self.block(pc, st, label, is_entry)
         return labels
 
-    def tight_lines(self, lines):
-        """runTight's text of runT's lines (ER-378): the fast paths alone, with ps2_vu1_tight.h's copies."""
+    def tight_lines(self, lines, homes=True):
+        """runTight's text of runT's lines (ER-378): the fast paths alone, with ps2_vu1_tight.h's copies.
+        homes=False: ER-378's runTight exactly (the lines only runHomes has left out). homes=True: ER-379's runHomes:
+        ER-379: the guest registers in locals (value homes): every s.vf / s.vi / s.acc / s.q / s.p / s.i / s.r / s.mac /
+        s.clip / s.status of the body reads and writes a local, loaded from m_state after `VU1State &s` and written back
+        at every exit that hands the state to other code (WRITE_BACK: each bail-out stub, the run end before c.flush());
+        the entry stubs that return NotHandled have done nothing and write nothing."""
+        if not homes:
+            lines = [l for l in lines if not isinstance(l, TightOnly)]
         text = [t for t in (getattr(l, "tight", l) for l in lines) if t is not None]
         for old, new in TIGHT_HELPERS:
             text = [t.replace(old, new) for t in text]
-        return text
+        if not homes:
+            return text
+        # ER-379: MAC liveness (sink walk): dead MAC commits go; an FMAC computes MAC only where it can be read
+        needed = set(self.mac_needed) | {self.mac_tags[t] for t in self.mac_live if self.mac_tags[t] is not None}
+        resolved = []
+        dropped = 0
+        for t in text:
+            m = re.search(r" //@C(\d+)@$", t)
+            if m:
+                if int(m[1]) not in self.mac_live:
+                    dropped += 1
+                    continue
+                t = t[:m.start()]
+            resolved.append(re.sub(r"@M(\d+)@", lambda mm: "true" if int(mm[1]) in needed else "false", t))
+        text = resolved
+        self.stats["mac"] = "MAC commits kept %d of %d, FMACs computing MAC %d of %d" % (
+            len(self.mac_tags) - dropped, len(self.mac_tags), len(needed & set(range(self.mac_ids))), self.mac_ids)
+        anchor = "    VU1State &s = *c.st;"
+        assert text.count(anchor) == 1
+        renamed = []
+        for t in text:
+            if t != anchor and t != WRITE_BACK:
+                t = re.sub(r"\bs\.vf\[", "hvf[", t)
+                t = re.sub(r"\bs\.vi\[", "hvi[", t)
+                for field, local in HOME_FIELDS:
+                    t = re.sub(r"\bs\.%s\b" % field, local, t)
+            renamed.append(t)
+        body = "\n".join(renamed)
+        vfs = sorted(set(int(n) for n in re.findall(r"\bhvf\[(\d+)\]", body)))
+        vis = sorted(set(int(n) for n in re.findall(r"\bhvi\[(\d+)\]", body)))
+        scalars = [(f, l) for f, l in HOME_FIELDS if re.search(r"\b%s\b" % l, body)]
+        load = ["    alignas(16) float hvf[32][4]; alignas(16) float hacc[4]; int32_t hvi[16];"
+                " float hq, hp, hi; uint32_t hr, hmac, hclip, hstatus; // ER-379: value homes"]
+        load += ["    std::memcpy(hvf[%d], s.vf[%d], 16);" % (n, n) for n in vfs]
+        load += ["    hvi[%d] = s.vi[%d];" % (n, n) for n in vis]
+        load += ["    %s = s.%s;" % (l, f) if f != "acc" else "    std::memcpy(hacc, s.acc, 16);" for f, l in scalars]
+        back = ["    std::memcpy(s.vf[%d], hvf[%d], 16);" % (n, n) for n in vfs]
+        back += ["    s.vi[%d] = hvi[%d];" % (n, n) for n in vis]
+        back += ["    s.%s = %s;" % (f, l) if f != "acc" else "    std::memcpy(s.acc, hacc, 16);" for f, l in scalars]
+        out = []
+        for t in renamed:
+            if t == WRITE_BACK:
+                out.extend(back)
+            else:
+                out.append(t)
+                if t == anchor:
+                    out.extend(load)
+        self.stats["homes"] = "VF %d, VI %d, %s" % (len(vfs), len(vis), " ".join(f for f, _l in scalars))
+        return out
 
-    def cpp_function(self, fn_name):
-        """The whole translated program as C++ (after generate()): runT<kFast>, runTight and the function picking one."""
-        labels = self.generate()
+    def body_lines(self, labels):
+        """The function body (from its opening brace to the blank line after it) of the walk done by generate()."""
         lines = []
         w = lines.append
-        # ER-260: one template, instantiated twice: kFast = false is ER-259's code op for op (every op through the
-        # phase-1 helpers), kFast = true takes the vu1f fast paths; fn_name picks one per run (vu1rc::fastPaths()).
-        w("template <bool kFast>")
-        w("vu1rc::Exit %sT(vu1rc::Ctx &c, uint32_t entryPc)" % fn_name)
         w("{")
         w("    if (c.dataSize != 0x4000u) // the translation assumes the VU1 data memory size (16 KiB)")
         w("        return vu1rc::Exit::NotHandled;")
@@ -1200,13 +1375,37 @@ class Gen:
         lines.extend(self.stubs)
         w("}")
         w("")
+        return lines
+
+    def cpp_function(self, fn_name):
+        """The whole translated program as C++: runT<kFast>, runTight and the function picking one."""
+        labels = self.generate()
+        lines = []
+        w = lines.append
+        # ER-260: one template, instantiated twice: kFast = false is ER-259's code op for op (every op through the
+        # phase-1 helpers), kFast = true takes the vu1f fast paths; fn_name picks one per run (vu1rc::fastPaths()).
+        w("template <bool kFast>")
+        w("vu1rc::Exit %sT(vu1rc::Ctx &c, uint32_t entryPc)" % fn_name)
+        body = self.body_lines(labels)
+        lines.extend(l for l in body if not isinstance(l, TightOnly))
         # ER-378: runT<true>'s operations again, every helper inlined into the function (VU1T_FLATTEN, ps2_vu1_tight.h)
         lines.extend(["VU1T_FLATTEN vu1rc::Exit %sTight(vu1rc::Ctx &c, uint32_t entryPc)" % fn_name]
-                     + self.tight_lines(lines[2:]))
+                     + self.tight_lines(body, homes=False))
+        # ER-379: runHomes, the tight path from a walk of its own (Gen(sink=True): the bookkeeping carried to the exits,
+        # MAC where it can be read) with the guest registers in locals (tight_lines); runT and runTight above are
+        # ER-259's walk, unchanged. vu1rc::homesPath() (PS2X_VU1_HOMES) picks it over runTight.
+        tg = Gen(self.base, self.code, self.entries, self.name, debug_bail=self.debug_bail, sink=True)
+        tight = tg.tight_lines(tg.body_lines(tg.generate()))
+        lines.extend(["VU1T_FLATTEN vu1rc::Exit %sHomes(vu1rc::Ctx &c, uint32_t entryPc)" % fn_name] + tight)
+        self.stats["tight"] = ("%d specialisations, %d stubs, %d pairs emitted; value homes %s; bookkeeping entries carried "
+                               "%d, written on an edge %d; %s" % (len(tg.specs), tg.nstub, tg.stats["pairs"], tg.stats["homes"],
+                                                                   tg.sink_stats["carried"], tg.sink_stats["flushed"], tg.stats["mac"]))
+        self.report.append("runTight's walk (ER-379): " + self.stats["tight"])
+        self.report += ["    runTight " + r for r in tg.report]
         w("vu1rc::Exit %s(vu1rc::Ctx &c, uint32_t entryPc)" % fn_name)
         w("{")
         w("    if (vu1rc::tightPath())")
-        w("        return %sTight(c, entryPc);" % fn_name)
+        w("        return vu1rc::homesPath() ? %sHomes(c, entryPc) : %sTight(c, entryPc);" % (fn_name, fn_name))
         w("    return vu1rc::fastPaths() ? %sT<true>(c, entryPc) : %sT<false>(c, entryPc);" % (fn_name, fn_name))
         w("}")
         self.stats["stubs"] = self.nstub

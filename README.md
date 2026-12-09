@@ -92,6 +92,8 @@ hardware-float tile raster (`hf`); both are proven bit-identical to Software (re
 | | `0` / `check` | the original code / both, compared at every transfer |
 | `PS2X_GS_PUBLISH` | unset or `1` | the GS thread's ring published in batches (the default, ER-370) |
 | | `0` / `check` | one publication per record (the original) / batched, every record checked on the GS thread |
+| `PS2X_VU1_HOMES` | unset or `1` | on the tight path, the VU1 programs' `runHomes` (the default, ER-379) |
+| | `0` | ER-378's `runTight`, the same results |
 
 If the Hardware renderer cannot start (no Vulkan 1.3 device, a start-up self-test difference) or loses its device
 during the run, the game falls back to Software and says so in its log. The start-up log line `[er277] renderer: ...`

@@ -1,0 +1,144 @@
+diff -ruN --binary a/ps2xRuntime/include/runtime/ps2_vu1_recomp.h b/ps2xRuntime/include/runtime/ps2_vu1_recomp.h
+--- a/ps2xRuntime/include/runtime/ps2_vu1_recomp.h	2026-12-09 17:28:10.301516300 -0500
++++ b/ps2xRuntime/include/runtime/ps2_vu1_recomp.h	2026-12-09 17:28:10.307137200 -0500
+@@ -209,6 +209,7 @@
+     {
+         extern bool g_fast;
+         extern bool g_tight; // ER-378 local
++        extern bool g_homes; // ER-379 local
+     }
+     inline bool fastPaths() { return detail::g_fast; }
+     // Tests and tools: override the fast-path switch.
+@@ -222,6 +223,14 @@
+     // Tests and tools: override the tight-path switch.
+     void setTightPath(bool on);
+ 
++    // ER-379 local: on the tight path, runHomes in place of runTight: the same operations with the guest registers in
++    // locals (written back at the exits), the scheduler bookkeeping carried to the exits instead of written at every
++    // block end, and MAC computed only where it can be read (tools/recomp/vu1recomp, design section 11.3 step 3).
++    // PS2X_VU1_HOMES unset or 1 = runHomes, 0 = ER-378's runTight; read once at start; nothing without the tight path.
++    inline bool homesPath() { return detail::g_homes; }
++    // Tests and tools: override the switch.
++    void setHomesPath(bool on);
++
+     struct Counters
+     {
+         uint64_t asked = 0;      // runs the dispatcher was asked about (mode 1, or the shadow in check mode)
+diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-12-09 17:28:10.307137200 -0500
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_recomp.cpp	2026-12-09 17:28:10.310127900 -0500
+@@ -78,6 +78,17 @@
+             return false;
+         }
+ 
++        // ER-379 local: PS2X_VU1_HOMES unset or 1 = runHomes on the tight path, 0 = ER-378's runTight.
++        bool readHomes()
++        {
++            const char *v = std::getenv("PS2X_VU1_HOMES");
++            if (!v || !*v || std::strcmp(v, "1") == 0)
++                return true;
++            if (std::strcmp(v, "0") != 0)
++                std::fprintf(stderr, "[er379] PS2X_VU1_HOMES=%s not understood (0 or 1): 0\n", v);
++            return false;
++        }
++
+         Mode g_mode = readMode();
+         uint32_t g_mask = readMask();
+         Counters g_counters;
+@@ -88,6 +99,7 @@
+         bool g_active = g_mode != Mode::Off;
+         bool g_fast = readFast(); // ER-260 local
+         bool g_tight = readTight(); // ER-378 local
++        bool g_homes = readHomes(); // ER-379 local
+     }
+ 
+     // ==============================================================================================================
+@@ -898,6 +910,7 @@
+     }
+     void setFastPaths(bool on) { detail::g_fast = on; } // ER-260 local
+     void setTightPath(bool on) { detail::g_tight = on; } // ER-378 local
++    void setHomesPath(bool on) { detail::g_homes = on; } // ER-379 local
+ 
+     Counters counters() { return g_counters; }
+     void resetCounters() { g_counters = {}; }
+@@ -906,10 +919,11 @@
+     {
+         const Counters &c = g_counters;
+         std::fprintf(out,
+-                     "[er258] VU1 recomp (%s, fast paths %s, tight path %s): asked %llu, translated %llu (ended %llu, bail-outs %llu, not handled %llu), "
++                     "[er258] VU1 recomp (%s, fast paths %s, tight path %s, homes %s): asked %llu, translated %llu (ended %llu, bail-outs %llu, not handled %llu), "
+                      "interpreted %llu; check: %llu runs compared, %llu mismatches, %llu with bookkeeping-only differences\n",
+                      g_mode == Mode::Off ? "0" : g_mode == Mode::On ? "1" : "check", detail::g_fast ? "1" : "0",
+                      tightPath() ? "1" : "0", // ER-378 local
++                     tightPath() && homesPath() ? "1" : "0", // ER-379 local
+                      static_cast<unsigned long long>(c.asked), static_cast<unsigned long long>(c.translated),
+                      static_cast<unsigned long long>(c.ended), static_cast<unsigned long long>(c.bailouts),
+                      static_cast<unsigned long long>(c.notHandled), static_cast<unsigned long long>(c.misses),
+diff -ruN --binary a/ps2xRuntime/src/lib/vu/ps2_vu1_tight.h b/ps2xRuntime/src/lib/vu/ps2_vu1_tight.h
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_tight.h	2026-12-09 17:28:10.294827400 -0500
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_tight.h	2026-12-09 17:28:10.300014000 -0500
+@@ -12,6 +12,8 @@
+ //   integer instructions only) instead of bit by bit.
+ // - divValue: the sign test of the divide-by-zero case reads the sign bits (std::signbit is a call into the C library).
+ // - eleng: the square root is the SQRTSS instruction (std::sqrt is a call there, with fenv_access on).
++// - ER-379: fmac's kMac (default true): false leaves mac unwritten, for an FMAC whose MAC nothing can read (the
++//   generator's MAC liveness); every other result is the same.
+ // Keep them in step with vu1f::fmac (and exactMasks) / ftoi and vu1x::divValue / eleng. Equal in every result bit and in
+ // the host MXCSR exception bits: ps2xTest/src/ps2_vu1_fast_tests.cpp. The interpreter and runT never call this file.
+ //
+@@ -76,8 +78,8 @@
+         return static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(bytes, _mm_setzero_si128())))) ^ 0xFu;
+     }
+ 
+-    // vu1f::fmac with vu1t::flagBytes.
+-    template <FmacForm F, FmacSrc S, unsigned Dest, unsigned Bc>
++    // vu1f::fmac with vu1t::flagBytes. ER-379: kMac = false does not write mac.
++    template <FmacForm F, FmacSrc S, unsigned Dest, unsigned Bc, bool kMac = true>
+     VU1F_INLINE void fmac(const float *vs, const float *vt, const float *acc, float q, float i, float *out,
+                           uint32_t &mac, uint32_t &status, uint32_t &extraSticky)
+     {
+@@ -161,7 +163,8 @@
+                       _mm_and_ps(over, _mm_or_ps(sign, _mm_castsi128_ps(_mm_set1_epi32(0x7F7FFFFF)))));
+         vu1f::storeDest<Dest>(out, r);
+ 
+-        mac = static_cast<uint32_t>(_mm_movemask_epi8(flags));
++        if constexpr (kMac)
++            mac = static_cast<uint32_t>(_mm_movemask_epi8(flags));
+         status = anyFlag(flags);
+         if constexpr (productSum)
+         {
+diff -ruN --binary a/ps2xRuntime/tools/er139_vu1_replay.cpp b/ps2xRuntime/tools/er139_vu1_replay.cpp
+--- a/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-12-09 17:28:10.311228200 -0500
++++ b/ps2xRuntime/tools/er139_vu1_replay.cpp	2026-12-09 17:28:10.314394900 -0500
+@@ -694,6 +694,7 @@
+               << (vu1rc::mode() == vu1rc::Mode::Off ? "0" : vu1rc::mode() == vu1rc::Mode::On ? "1" : "check")
+               << ", PS2X_VU1_FAST " << (vu1rc::fastPaths() ? "1" : "0") // ER-260 local
+               << ", tight path " << (vu1rc::tightPath() ? "1" : "0") // ER-378 local (PS2X_VU1_TIGHT)
++              << ", homes " << (vu1rc::tightPath() && vu1rc::homesPath() ? "1" : "0") // ER-379 local (PS2X_VU1_HOMES)
+               << ", PS2X_VU1_BULK " << (er377::on() ? "1" : "0") << "\n"; // ER-377 local
+     if (mutateSeed != 0u || budget != 0u) // ER-377 local
+         std::cout << "mutate: seed " << mutateSeed << ", " << mutatedQwords << " qwords changed, " << stoppedRuns
+diff -ruN --binary a/ps2xTest/src/ps2_vu1_fast_tests.cpp b/ps2xTest/src/ps2_vu1_fast_tests.cpp
+--- a/ps2xTest/src/ps2_vu1_fast_tests.cpp	2026-12-09 17:28:10.300014000 -0500
++++ b/ps2xTest/src/ps2_vu1_fast_tests.cpp	2026-12-09 17:28:10.301516300 -0500
+@@ -213,10 +213,18 @@
+     template <FmacForm Fm, FmacSrc S, unsigned D, unsigned Bc> // ER-378: runTight's
+     ER260_NOINLINE void tightFmac(const FmacIn &in, Out &o)
+     {
+-        float uv[4];
++        // ER-379: both forms. The result, status and sticky bits come from kMac = false (mac left unwritten), the MAC
++        // from kMac = true; if the two forms differ in anything else, the output is spoilt so the compare fails. The
++        // second call repeats the same operations, so the host exception flags are those of one call.
++        float uv[4], uvMac[4];
+         std::memcpy(uv, in.dst, 16);
+-        vu1t::fmac<Fm, S, D, Bc>(in.vs, in.vt, in.acc, in.q, in.i, uv, o.mac, o.st, o.sticky);
++        std::memcpy(uvMac, in.dst, 16);
++        uint32_t macUnwritten = 0xA5A5A5A5u, stMac = 0u, stickyMac = 0u;
++        vu1t::fmac<Fm, S, D, Bc, true>(in.vs, in.vt, in.acc, in.q, in.i, uvMac, o.mac, stMac, stickyMac);
++        vu1t::fmac<Fm, S, D, Bc, false>(in.vs, in.vt, in.acc, in.q, in.i, uv, macUnwritten, o.st, o.sticky);
+         std::memcpy(o.uv, uv, 16);
++        if (std::memcmp(uv, uvMac, 16) != 0 || stMac != o.st || stickyMac != o.sticky || macUnwritten != 0xA5A5A5A5u)
++            o.mac = ~o.mac;
+     }
+ 
+     using FmacFn = void (*)(const FmacIn &, Out &);

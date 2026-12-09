@@ -280,6 +280,13 @@ generator knows. Writing them at the commit cycle, rather than at issue, costs n
 point). It makes a bail-out trivial and lets check mode compare state at any block boundary, not only at the run
 end.
 
+**The tight path's form (ER-379, `runHomes`; section 11.2's weaker invariant):** at every exit that hands the state to
+other code (a bail-out stub, the run end) the interpreter's whole state is exact (`m_state` every field, data memory,
+`m_cycle`, `m_xgkick`, every queue slot, every bookkeeping field); at every runtime call during the run data memory,
+`m_cycle` and `m_xgkick` are exact; in between, the guest registers live in locals, the bookkeeping is carried in the
+walk's state and a MAC nothing can read is not computed. The `--debug-bail` build makes every pair boundary an exit, so
+it still checks the state at every pair boundary.
+
 ### 5.2 Generated code
 
 One C++ function per program; illustrative only, the final API is for build card ER-139b to settle:
@@ -733,6 +740,12 @@ A / B.
 
 **After ER-378 (Tue 8 Dec 2026):** the lane-by-lane copies and what they cost are gone already; the new estimate for the rest of this
 step is 1.1-1.3x on the VU1 part, -0.6 to -1.7 ms per frame (Unconfirmed; spike 58.6).
+
+**Built by ER-379 (Wed 9 Dec 2026, patch 47, spike 62)** as a fourth generated function, `runHomes` (switch `PS2X_VU1_HOMES`,
+default on on LuciDin's yes), so `runTight` stays: the replays 1.22-1.26x faster than `runTight` (value homes 1.13-1.15x,
+the carried bookkeeping about 7% more, MAC liveness 0-1%); the vertex loop 2,315-2,347 instructions per pass against
+3,122-3,127; Worshipping Area's game thread -1.77 ms per frame (paired A / B). The by-value `vu1f` forms were not needed:
+the homes are local arrays the flattened helpers read in place.
 
 **What** (generator work in `gen.py`, `runTight` only):
 

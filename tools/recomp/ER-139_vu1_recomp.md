@@ -106,3 +106,26 @@ or none), and `TIGHT_HELPERS` names the helpers taken from `src/lib/vu/ps2_vu1_t
 - VF / ACC commits, full LQ and full SQ copy 16 bytes at a time.
 
 Compared with the phase-1 helpers in `ps2xTest/src/ps2_vu1_fast_tests.cpp`, host exception bits included.
+
+## The homes path (ER-379, the 47th local patch `er379_vu1_homes.patch`; spike 62)
+
+Each program also gets a fourth path, `runHomes`; on the tight path `run` calls it when `vu1rc::homesPath()` says so
+(`PS2X_VU1_HOMES`: unset or `1` = on, `0` = `runTight`). `runT` and `runTight` are emitted byte for byte as before.
+`runHomes` comes from a second walk of the program (`Gen(sink=True)`) and has the tight path's operations with three
+differences:
+
+- **Value homes.** Every `s.vf` / `s.vi` / `s.acc` / `s.q` / `s.p` / `s.i` / `s.r` / `s.mac` / `s.clip` / `s.status` of
+  the body is a local (`hvf`, `hvi`, ...), loaded after `VU1State &s` and written back at every exit that hands the
+  state to other code (each bail-out stub, the run end before `c.flush()`; a `TightOnly` marker line in `gen.py`).
+  Nothing the generated code calls during a run reads those registers.
+- **Bookkeeping carried to the exits.** A block does not write its ready cycles, latest-write marks, branch backup and
+  last upper word at its end: the walk carries them in its state (`St.bk`, part of the specialisation key) to the next
+  block, whose exits write them unless it rewrites them first; at a block end only what the block before carried and
+  this block did not rewrite is written. A loop body rewrites the same entries every pass, so the loop head reaches
+  the same carried set each time (no extra specialisation in either program) and the loop writes nothing at its back
+  edge. Where the base cycle moves by a run-time amount (the second XGKICK's wait) everything carried is written.
+- **MAC liveness.** A MAC commit is kept only if it is the last before an exit or a flag read; an FMAC computes its
+  MAC (`vu1t::fmac<..., kMac>`) only if its flag entry is pending at an exit or its commit is kept.
+
+The report gives `runTight's walk (ER-379): ...` per program (specialisations, stubs, homes, bookkeeping entries carried
+and written on an edge, MAC commits kept and FMACs computing MAC) and that walk's blocks.
