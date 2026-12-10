@@ -7253,7 +7253,7 @@ next step before more speed work (62.8).
 
 ## 63. ER-414: what binds Worshipping Area at 40 FPS and the opening's first view: frame times and waits (ER-359 follow-up 5, ER-379 follow-up 1) (Wed 9 Dec 2026)
 
-Written by ER-414 (Opus 5.5, medium, Ultracode off), Wed 9 Dec 2026, 19:15 to about 20:35 Eastern; LuciDin drove the live
+Written by ER-414 (Opus 5.5, medium, Ultracode off), Wed 9 Dec 2026, 19:15 to 20:18 Eastern; LuciDin drove the live
 run (20:05). Question (handoff ER-414): after patch 47 the game thread averages 13.7 ms per frame in Worshipping Area (the
 game's name), under the about 14 ms line, yet the area shows 40 FPS with no resource full; and the NEWGAME opening's first
 view shows 49-56. Measure the frame-time distribution and each frame's split (game thread, GS thread, GPU, waits) and name
