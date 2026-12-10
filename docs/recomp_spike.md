@@ -7109,7 +7109,7 @@ against it (an unpaired run would be too noisy to show it).
 
 ## 62. ER-379: the tight VU1 path, part 2: state in locals, bookkeeping at the exits, MAC where it is read (ER-365's build card 3) (Wed 9 Dec 2026)
 
-Written by ER-379 (Opus 5.5, high, Ultracode off), Wed 9 Dec 2026, 13:52 to 17:40 Eastern, in ER-370's session; LuciDin drove
+Written by ER-379 (Opus 5.5, high, Ultracode off), Wed 9 Dec 2026, 13:52 to 17:37 Eastern, in ER-370's session; LuciDin drove
 the live runs (check runs 14:56 and 16:56, A / B 17:17). Question (design `vu1_recomp_design.md` 11.3 step 3, handoff ER-379):
 keep the generated VU1 code's guest state in locals, write the scheduler bookkeeping only at the exits and compute MAC
 only where it can be read, every result the same, behind a switch with the earlier paths kept.
@@ -7250,3 +7250,141 @@ next step before more speed work (62.8).
   13.7 ms does not give 60 FPS (62.6).
 - **Unconfirmed**: one A / B run (25 pairs); the per-pass counts (taken between the loop's budget tests in the listing).
 - **Unofficial**: `runHomes`, `PS2X_VU1_HOMES`, value homes, carried bookkeeping, MAC liveness, `kMac`, the run tags.
+
+## 63. ER-414: what binds Worshipping Area at 40 FPS and the opening's first view: frame times and waits (ER-359 follow-up 5, ER-379 follow-up 1) (Wed 9 Dec 2026)
+
+Written by ER-414 (Opus 5.5, medium, Ultracode off), Wed 9 Dec 2026, 19:15 to about 20:35 Eastern; LuciDin drove the live
+run (20:05). Question (handoff ER-414): after patch 47 the game thread averages 13.7 ms per frame in Worshipping Area (the
+game's name), under the about 14 ms line, yet the area shows 40 FPS with no resource full; and the NEWGAME opening's first
+view shows 49-56. Measure the frame-time distribution and each frame's split (game thread, GS thread, GPU, waits) and name
+the next lever. Reads only: `game_build` was not changed (its exe SHA-256 `a56826c3...44` before and after; the four
+sources read for the counters at their MD5s).
+
+**Short answer: Worshipping Area is bound by the GPU, through the StoreImage readback.** The GPU needs **16.6 ms per game
+frame** there (ER-279's timestamps; nvidia-smi agrees: 69% busy at 40 FPS, about 17 ms per frame), as much as a whole
+VBlank, so the area cannot hold 60 however fast the game thread gets. The pattern is a fixed three-VBlank cycle: one
+frame fits (game CPU 13.9 ms, readback wait 0.3, 2.2 ms idle), the next one meets a GPU still busy with the frame before,
+waits 3.1 ms at the readback (plus 1.4 ms draining the GS thread), runs 2.3 ms past the VBlank and is shown one VBlank
+late; then the GPU catches up during 16 ms of idle. Frame lengths alternate 1, 2, 1, 2 VBlanks (49% / 50%), exactly
+40 FPS. Because the game thread waits for the GPU at the readback, **game-thread cuts before the readback turn into more
+waiting** while the GPU is behind: that is why ER-379's -1.77 ms gave +3 FPS, not 60. The opening's first view (57 FPS
+here) and the beach after the opening (49 FPS; LuciDin's report in this run) are the same mechanism with less GPU
+(13.3 and 13.8 ms per frame): the readback wait is 1-3 ms per frame and the frames that miss are those where it is
+3-4 ms. **Next lever: ER-348 (the HF raster), -4.5 ms or more of GPU per frame in Worshipping Area (about -27%)**;
+ER-254 (LTCG) helps only once the GPU has room.
+
+### 63.1 Method
+
+- **Counters exe, outside `game_build`** (`C:\rs\recomp\work_er414\bin\ps2EntryRunner.exe`): four sources copied from
+  `game_build` into `work_er414\src` (`make_src.py`), the temporary header `er414_stats.h` added, compiled with
+  `game_build`'s own compile lines into `work_er414\obj`, the four members swapped in a copy of `ps2_runtime.lib`
+  (`lib /REMOVE`, then added), and the exe linked from `game_build`'s objects with the link rule's libraries
+  (`build.bat`, `link.rsp`). Patches 1-47 as shipped otherwise.
+- **One line per guest VBlank** (`PS2X_ER414_LOG`; written once a second): VBlank number and time; how late the
+  VBlankStart was processed after its host deadline; whether DISPFB1 changed (a new game frame, as ER-347's `[fps]`);
+  game-thread idle (in `EeScheduler::waitForEvent` and the pacing wait of `processDueDeadlines`); game-thread and
+  GsThread CPU (`QueryThreadCycleTime` deltas over the measured TSC rate, 3,417.6 ticks per us); StoreImage readbacks
+  (count, the drain that waits for the GS thread, the backend half that waits for the GPU's copy, as spike 50); the
+  ring's space and lag waits; GPU busy (ER-279's per-command-buffer timestamps, summed when collected, so per VBlank
+  it lags; summed over a stretch it is exact up to the edges); time in `VkHost::wait` on the game thread and on other
+  threads.
+- **Checks:** game CPU per frame from the counters against ER-347's `[fps]` `game_ms` over the same stretches: 13.97
+  against 13.92 ms (Worshipping Area), 12.01 against 12.00 (the beach); GPU busy against nvidia-smi (63.3). A 70 s
+  headless run (K1, Hardware, no pad) checked the log first (16.5 ms CPU per VBlank during the movie in both
+  counters).
+- **Runs:** the watchdog (ER-379's, its own folder) was proven on a planted `VK_ERROR_DEVICE_LOST` line before each
+  launch (20:01:53, 20:05:32) and a fresh one ran alongside; no driver event, no `DEVICE_LOST`. One GPU job at a time.
+
+| Run | Start | Kind | Route | Result |
+|---|---|---|---|---|
+| K1 | 20:01 | headless self-test, no pad | logos, movie, title, attract (70 s) | 4,515 VBlank lines; log checked |
+| R1 | 20:05 | live (LuciDin), card 1 = his save (`boot\mc0`, not imported over), card 2 = `p.ps2`, Hardware HF, muted, console hidden, secondary monitor | Worshipping Area standing (54-103 s), walking (104-126), a cave (130-140), back to the title, NEWGAME, the opening (first view 204-214), the beach after it (379-408) | 25,071 VBlank lines; closed by the script at 420 s |
+
+Stretch boundaries come from the `[fps]` log and 10 s screenshots (several screenshots of the beach came out black;
+`PrintWindow` on the swapchain). The cave at 130-140 s is a reference (Unofficial label).
+
+### 63.2 Frame lengths and the split per frame (R1; ms; medians unless stated)
+
+| Stretch | FPS | Frames of 1 / 2 / 3+ VBlanks | Game CPU per frame | GS thread CPU per frame | **GPU per frame** | Readback GPU wait (all frames) | Frames with game busy > 16.7 ms |
+|---|---|---|---|---|---|---|---|
+| Worshipping Area, standing (54-86 s) | 39.8 | 49% / 50% / 0.1% | 13.97 | 10.04 | **16.60** | 0.83 (p90 3.63) | 558 of 1,272 |
+| Worshipping Area, standing (92-103 s) | 39.9 | 50% / 50% / 0 | 13.87 | 9.89 | **16.38** | 1.37 | 133 of 438 |
+| Worshipping Area, walking (104-126 s) | 55.4 | 92% / 8% / 0 | 10.22 | 6.48 | 12.17 | 0.42 (p90 3.38) | 18 of 1,218 |
+| a cave (reference, 130-140 s) | 59.9 | 100% / 0 / 0 | 10.17 | 2.79 | 5.51 | 0.28 | 0 of 598 |
+| the opening's first view (204-214 s) | 57.0 | 95% / 5% / 0 | 10.29 | 7.09 | 13.27 | 3.21 (p90 4.94) | 11 of 570 |
+| the beach after the opening (379-408 s) | 49.2 | 83% / 17% / 0.3% | 12.01 | 8.05 | 13.83 | 0.94 (p90 3.34) | 75 of 1,425 |
+
+Columns "per frame" are sums over the stretch divided by its frames; the readback columns are per-frame medians. Ring
+waits were 0 everywhere. The time the game thread was busy but neither on CPU nor in a counted wait (preemption, locks)
+was 0.0-0.1 ms per frame median (p90 under 0.7).
+
+The VBlank intervals that end a frame, split into those that overran (no idle, and the next VBlank shows no new frame)
+and those on time:
+
+| Stretch | Overrun: game CPU + readback GPU wait + drain, then CPU past the VBlank | On time: game CPU + readback GPU wait + drain, idle left |
+|---|---|---|
+| Worshipping Area, standing | 644 x: 11.79 + **3.09** + 1.43, then 2.29 | 622 x: 13.86 + 0.33 + 0.05, idle 2.19 |
+| Worshipping Area, walking | 100 x: 11.37 + **3.63** + 1.18, then 1.01 | 1,112 x: 10.02 + 0.91 + 0.07, idle 5.60 |
+| the opening's first view | 29 x: 11.25 + **4.10** + 0.55, then 1.84 | 538 x: 10.14 + 2.75 + 0.11, idle 3.63 |
+| the beach | 238 x: 11.89 + **2.92** + 1.29, then 0.76 | 1,154 x: 11.52 + 1.09 + 0.13, idle 3.77 |
+
+Six VBlanks of Worshipping Area in a row (R1, t = 70.00-70.10 s; CPU and waits in ms):
+
+| VBlank | New frame | Idle | Game CPU | Readback GPU wait | Drain | GPU collected |
+|---|---|---|---|---|---|---|
+| 4197 | yes | 2.9 | 13.5 | 0.28 | 0.03 | 14.9 |
+| 4198 | yes | 0 | 12.8 | 3.14 | 0.63 | 12.0 |
+| 4199 | no | 16.5 | 1.1 | - | - | 4.8 |
+| 4200 | yes | 2.6 | 13.6 | 0.29 | 0.03 | 15.0 |
+| 4201 | yes | 0 | 11.5 | 3.21 | 0.53 | 11.1 |
+| 4202 | no | 15.8 | 2.3 | - | - | 5.8 |
+
+### 63.3 What binds, measured
+
+- **Worshipping Area: the GPU.** 16.6 ms of GPU per game frame (16.4 in the second stretch); nvidia-smi read 69% busy at
+  40 FPS (17.4 ms per frame; clock 2,002-2,010 MHz, so not throttled). At 60 FPS that would be 100% of the GPU with no
+  room for the gaps the readback sync leaves. The game thread meets it at the StoreImage readback (one per frame, as in
+  spike 50): when the frame before has just been sent, the GPU is about 3 ms behind and the game thread waits for it.
+- **The averages hid it:** the game thread's 13.9 ms per frame is the mean of 13.9 ms frames that fit and 11.8 + 3.1 +
+  1.4 + 2.3 ms frames that do not; ER-359's and ER-379's figures (CPU per second over FPS) did not include the waits.
+  The GS thread (10 ms per frame) and the ring are not the limit; the 1.4 ms drain in the overrun frames is the game
+  thread waiting for the GS thread to finish the queued records before the readback.
+- **The opening's first view and the beach: the readback latency, not the GPU's throughput.** The GPU needs 13.3 and
+  13.8 ms per frame; most frames fit, the readback costs 2.75 ms (first view) or 1.1 ms (beach) on time, and a frame
+  misses when the wait reaches 3-4 ms on top of 11-12 ms of game CPU. ER-359's reading for the first view (the game
+  thread and the GPU partly in series at the readback) is now measured.
+- **No CPU spikes bind:** on-time frames' game CPU is steady (Worshipping Area p10-p90 11.0-17.0 ms per frame with the
+  1 / 2 split; the cave 9.9-10.4); one frame of 36 ms in 1,272.
+
+### 63.4 The levers (estimates Unconfirmed until built)
+
+| Rank | Lever | Worshipping Area | The opening's first view, the beach | Card |
+|---|---|---|---|---|
+| 1 | **ER-348: the HF raster's per-pixel work** (the HF tile raster was 10-13 ms of the opening's GPU per frame in spike 59's C1, sampled, so most of the 13-17 ms here) | needs the GPU from 16.6 to about 12 ms per frame (the walking stretch at 12.2 ms waits 0.9 ms on time and holds 55-60): **-4.5 ms, about -27%, a 1.4x faster raster**; then game CPU 13.9 + about 1 ms of wait is about 15 ms: 60, marginal | -1.5 to -2 ms of GPU per frame takes the readback wait under 1-2 ms: 60 likely | ER-348 (Opus, high) |
+| 2 | **ER-254: LTCG** | -0.8 to -2.5 ms of game CPU (spike 50's estimate); while the GPU is behind, the part before the readback only becomes waiting; after rank 1 it is the margin under the about 14 ms line | small help now (game CPU 10-12 there) | ER-254 (Opus, medium; LuciDin's ruling) |
+| 3 | **A readback change** (new, design first): read what the game asks without waiting for the whole GPU queue (the copy depends only on the draws that wrote its source; a second queue or a copy ordered right after them), the same bytes | does not help while the GPU needs 16.6 ms per frame | the 1-4 ms wait is the whole miss: could reach 60 without rank 1 if the source's last write is early in the frame (not known: which data the game reads back each frame was not looked at) | new design card |
+| - | ER-370's batch size (ER-415), ring waits | ring waits are 0 | - | no gain here |
+
+Order: ER-348 first (it is the only lever that can bring Worshipping Area to 60); ER-254 as the margin after it; the
+readback design only if ER-348 leaves the opening or the beach short.
+
+### 63.5 Files
+
+- Recomp: this section; spike 62's end time corrected (17:37).
+- Outside git, `C:\rs\recomp\work_er414`: `scripts\` (`make_src.py`, `build.bat`, `link.rsp`, `lst.bat`, `edit_run.py`,
+  `goplay.ps1`, `run_play.ps1`, `load_play.ps1`, `watchdog.ps1`, `sheet.py`, `analyse.py`, `cycle.py`, `docs.py`),
+  `src\` (the four counter sources and `include\er414_stats.h`), `pre\` (the four sources as read, their MD5s, the exe's
+  SHA-256), `obj\`, `bin\` (the counters exe and its DLLs; never shipped), `logs\` (`build1.txt`, `R1_run.txt`,
+  `R1_analysis.txt`, `R1_cycle.txt`, `live\` K1 and R1: stderr, stdout, `_fps.txt`, `_vb.txt`, `_load.csv`),
+  `shots\`, `watchdog_*.txt`.
+- `game_build`: untouched (exe SHA-256 the same before and after; the four sources at their MD5s).
+
+### 63.6 Not verified / Unconfirmed / Unofficial
+
+- **Unconfirmed**: every estimate in 63.4; that the HF raster is most of Worshipping Area's GPU time (from the opening's
+  sampled profile, not measured here); that a readback change could be exact and early (not designed); the about 12 ms
+  GPU threshold (from one walking stretch and the opening).
+- **Not verified**: the GPU time split by command kind in Worshipping Area (no command profile run, to keep runs few);
+  what the per-frame readback reads; the counters' own cost (one cycle-time query of two threads and a few atomics per
+  VBlank, a file write once a second; the [fps] cross-check shows no visible change); Software; places other than these.
+- **Unofficial**: "the opening's first view", "the beach after the opening", "a cave", the run tags, the `er414` names.
