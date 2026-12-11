@@ -13,8 +13,10 @@
 # Muted, window forced onto the secondary monitor (x >= 1920), console hidden, no error dialogs, a screenshot of the
 # game window every -Step s (PrintWindow, into <Work>\shots), killed by PID after -Seconds.
 # Run it from PowerShell, never through Git Bash cmd.exe /c.
+# ER-418 (Fri 11 Dec 2026): -Boot <folder> (default C:\rs\recomp\boot); the second build tree runs with
+# -Exe C:\rs\recomp\game_build2\out\game\ps2xRuntime\ps2EntryRunner.exe -Boot C:\rs\recomp\boot2 (README.md, "Two build trees").
 param([string]$Work = "C:\rs\recomp\work_er347", [string]$Tag = "r1", [int]$Seconds = 600, [int]$Step = 5,
-      [string]$Exe = "C:\rs\recomp\game_build\out\game\ps2xRuntime\ps2EntryRunner.exe", [switch]$NoFps, [switch]$NoTitle,
+      [string]$Exe = "C:\rs\recomp\game_build\out\game\ps2xRuntime\ps2EntryRunner.exe", [string]$Boot = "C:\rs\recomp\boot", [switch]$NoFps, [switch]$NoTitle,
       [switch]$Pad, [switch]$Sound, [string]$Capture = "", [string]$GsThread = "", [string]$Renderer = "",
       [string]$Arith = "", [string]$Clut = "", [string]$Submit = "", [int]$ForceLost = 0, [switch]$HostTime, [switch]$Stats,
       [int]$Frames = 1, [string]$Mc0 = "", [string]$Mc1 = "", [double]$CmdProfEvery = 0, [string]$Upload = "", [string]$HfRaster = "",
@@ -61,7 +63,7 @@ Remove-Item Env:PS2X_GS_RASTER, Env:PS2X_GS_PRESENT, Env:PS2X_VU1_RECOMP, Env:PS
 if ($Mc0) { $env:PS2X_MC0_IMPORT = $Mc0 } else { Remove-Item Env:PS2X_MC0_IMPORT -ErrorAction SilentlyContinue }
 if ($Mc1) { $env:PS2X_MC1_IMPORT = $Mc1 } else { Remove-Item Env:PS2X_MC1_IMPORT -ErrorAction SilentlyContinue }
 $stderrLog = Join-Path $logDir "${Tag}_stderr.txt"
-$p = Start-Process -FilePath $Exe -ArgumentList 'C:\rs\recomp\boot\SLUS_200.15' -WorkingDirectory 'C:\rs\recomp\boot' -WindowStyle Hidden `
+$p = Start-Process -FilePath $Exe -ArgumentList (Join-Path $Boot 'SLUS_200.15') -WorkingDirectory $Boot -WindowStyle Hidden `
   -RedirectStandardOutput (Join-Path $logDir "${Tag}_stdout.txt") -RedirectStandardError $stderrLog -PassThru
 $t0 = Get-Date
 "PID=$($p.Id) start=$($t0.ToString('HH:mm:ss')) fps_log=$(if ($NoFps) { 'off' } else { 'on' }) title=$(if ($NoTitle) { 'off' } else { 'on' })"
