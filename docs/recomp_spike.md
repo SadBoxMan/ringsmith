@@ -7504,3 +7504,180 @@ tree 2; `build_er276_tests.bat` compiles by hand against `game_build`'s paths an
 - **Unconfirmed**: how `ps2_pad.cpp` came to be older than its object (the diagnostic's own "remove" writes the file
   anew; something later restored an older time stamp; not traced).
 - **Unofficial**: "tree 1" / "tree 2", the run tags K0 / K1, the `er418` script names.
+
+## 65. ER-348: the HF raster skips the entries that cover no pixel (ER-324 follow-up 4; Worshipping Area's GPU bound) (Thu 10 - Fri 11 Dec 2026)
+
+Written by ER-348 (Opus 5.5, high, Ultracode off), Thu 10 Dec 2026 12:31 Eastern (start, reading) and Fri 11 Dec 2026,
+12:32 to 13:56 Eastern (the app was closed in between); LuciDin drove the live runs (12:33, 13:03, 13:07, 13:10).
+Question (handoff ER-348, spike 63): Worshipping Area (the game's name) holds 40 FPS because the GPU needs 16.6 ms per
+game frame there; about 12 is needed. Measure its GPU time by command kind, then cut the HF tile raster's per-pixel work
+(register pressure, occupancy) with the same results bit for bit, behind a switch.
+
+**Short answer: the raster's time was not arithmetic but entries that draw nothing; skipping them gives -21 % raster
+on six captures, live -1.1 ms of GPU per frame and +2 FPS in Worshipping Area (40.3 -> 42.2), not 60.**
+- **What the GPU does there** (run M1, command profile): 15.2 ms per frame with the profile on, of it the HF tile raster
+  11.2 ms (74 %), copies into the pass buffer 2.3 ms (15 %), CLUT loads 0.9 ms. A capture of the standing view replays to
+  its live end VRAM with the same profile (raster 10.8, GPU 15.6 ms), so the work below was done offline on it.
+- **Not the arithmetic, not the registers**: diagnostic variants (not exact, timing only) without the fp64 Z
+  interpolation, without the division's integer correction, or with Z's final step moved, run within 2 % of the
+  shader; the texture sample is 1.9 ms (18 %) and the frame / Z read-modify-write 0.7 ms. Only removing every fp64 step
+  takes the shader under the 128-register cap (80), and that variant changes the work, so it says nothing.
+- **What it is**: a pass may stack 256 boxes on one 8 x 8 block (47 of the frame's 56 passes break on that budget), and
+  the subgroup runs ER-281's per-entry body for every entry whose box meets its 16 x 2 pixels. Counted on the capture:
+  **187,991 subgroup-entries walked, only 61,536 (33 %) with a pixel the triangle covers**; the other two thirds ran the
+  record loads and gsk_triRow / gsk_triPixel only for gsk_triPixel to return at its coverage test. (ER-324's
+  "pixel-primitive pairs drawn in HF" counts every in-box pixel: 2,125,250 here, of them 826,390 covered.)
+- **The change (patch 48)**: `gs_tile_hf3.glsl` runs the body's own first operations (gsk_triRow, then gsk_triPixel up
+  to the coverage test, with their range notes) per lane first, and the subgroup skips an entry no lane needs: raster
+  10.75 -> 8.32 ms, GPU 15.6 -> 13.1 ms on the Worshipping Area capture, the same end VRAM.
+- **Proofs**: replay matrix 184 Hardware replays, **184 of 184 equal to Software** (138 with the new raster at GS
+  thread 0 / 1 / check, 46 with ER-324's), check mode 0 mismatches; fuzzer 61,000 steps, 0 differences; HF optest
+  66.2 G cases, 0 mismatches; two planted errors caught; live check 0 mismatches.
+
+The forty-eighth local patch `er348_gs_hf_cover.patch` works inside the Hardware renderer (the port's default since
+ER-358): the new raster is the default; `PS2X_GS_HW_HFRASTER=ballot` keeps patch 37's (`gs_tile_hf2`), `old` patch 30's.
+
+### 65.1 Worshipping Area's GPU time by command kind (run M1)
+
+M1 (12:33, LuciDin drove; ER-414's counters exe, Hardware HF, `PS2X_GS_HW_CMDPROF_EVERY=2`, card 1 = his save (`boot\mc0`,
+not imported over), card 2 = `p.ps2`, console hidden, muted, secondary monitor; F9 at 12:34:28; `work_er348\scripts\goplay.ps1
+-Tag M1`). Standing view, 57-105 s (24 windows, 1,909 frames, 39.8 FPS), per game frame:
+
+| Kind (command profile; a command's time includes its barrier wait) | Count | GPU ms | Share |
+|---|---|---|---|
+| HF tile raster, round-toward-zero / to-nearest | 51.3 / 4.0 | 10.84 / 0.39 | 71.3 % / 2.6 % |
+| copy into the pass buffer | 55.3 | 2.31 | 15.2 % |
+| CLUT loads (`gs_clut_par`) | 225.7 | 0.94 | 6.2 % |
+| `gs_pass_aux`, readback copies, `gs_tile_defer`, uploads, scratch fills, the rest | - | 0.73 | 4.8 % |
+| **total** | 514 commands, 55.3 passes, 43,656 draws | **15.21** | GS thread waits on the GPU 3.74 ms |
+
+With the profile on the GPU reads 15.2 ms per frame (spike 63 without it: 16.6 ms; the two runs' views and timers
+differ, Unconfirmed which accounts for it). The capture (`E:\Claude\Project Ringsmith\captures\gs\er348\
+gs_20261211_123428_0`, one frame, 8,920 ops) replays to its live end VRAM (`e6c5b7b4...`) through Hardware: 56 passes
+(47 budget breaks), 43,383 tile primitives, raster 10.81 ms, copies into the pass buffer 2.31 ms, GPU 15.60 ms.
+
+### 65.2 Where the raster's time goes (the capture; interleaved rounds, minima)
+
+Variants of `gs_tile_hf2.glsl` loaded late through `PS2X_GS_HW_SPVDIR` (`work_er348\scripts\variants.py`, `mkvar.py`,
+`exp.sh`); the base variant compiles byte-identical to the built-in module. Registers from the driver
+(`PS2X_GS_HW_PIPESTATS=1`).
+
+| Variant (D = diagnostic, not exact) | Registers | Raster ms | End VRAM |
+|---|---|---|---|
+| ER-324's raster (patch 37) | 128 | 10.73-10.79 | live |
+| D: Z's fp64 interpolation removed | 125 | 10.66 | differs |
+| D: every per-pixel fp64 step removed | 80 | 15.40 (the wrong Z changes the work) | differs |
+| D: the division's integer correction removed | 128 | 10.52 | live (never corrected here) |
+| Z's final add and conversion moved right after its interpolation (exact) | 128 | 10.71 | live |
+| D: no texture sample (a constant texel) | 128 | 8.89 | differs |
+| D: point instead of bilinear | 128 | 9.45 | differs |
+| D: no frame / Z read-modify-write | 128 | 10.06 | differs |
+| D: counters (the per-entry atomics cost time) | - | - | live: 187,991 entries walked, 61,536 with a covered lane |
+| **the coverage test first (patch 48)** | 128 | **8.32** | **live** |
+
+### 65.3 The change (patch 48)
+
+- **`gs_tile_hf3.glsl`** (new, with `gs_tile_hf3_rte.comp` / `_rtz.comp`): ER-324's raster; for each entry the ballot
+  gives, a lane whose pixel is in the box, whose primitive the host cleared for HF and is a triangle first runs
+  gsk_triRow and gsk_triPixel's operations up to the coverage test (the same functions on the same record words, with
+  hf_reset and their notes). The lane runs the body if the pixel is covered or a result was out of range; otherwise it
+  counts the pair as drawn (what the body did) and runs nothing. A sprite, a pixel the host's flag defers and a pixel
+  out of the box behave as before. If no lane runs the entry (a ballot) the subgroup skips it: its key is 0 on every
+  lane, so there is no atomicMax, as before.
+- **Why it is exact**: for such a lane the body's state loads and per-pixel globals are set again before every use, and
+  gsk_triPixel returns at the coverage test before reading or writing anything, so the body's only effects for an
+  uncovered pixel were `++drawn` and, if a result of those first operations was out of range, the deferral; the test
+  computes the same pure functions and keeps both. Every other entry runs the body unchanged for the same pixels in
+  list order. The subgroup operations stay in uniform control flow.
+- **Host** (`gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`, `CMakeLists.txt`): pipelines `gs_tile_hf3_rte` /
+  `_rtz`; `PS2X_GS_HW_HFRASTER` unset = `gs_tile_hf3`, `ballot` = `gs_tile_hf2`, `old` = `gs_tile_hf`; the start-up line
+  `[er324] HF tile raster: gs_tile_hf3 (ballot walk, coverage test first: ER-348), workgroups per tile 4/4`; the start-up
+  self-test's pass path runs the raster chosen. The 20 earlier modules are byte-identical (their SHA-256 in the start-up
+  lines before and after); the new modules equal the timed variant byte for byte. Registers 128, as before.
+
+### 65.4 Proofs
+
+| Check | Result |
+|---|---|
+| GS replay matrix, Software half (46 captures x GS thread 0 / 1 / check, 4 jobs; `matrix_sw.sh`) | 138 rows; 135 identical to ER-379's matrix, 3 new (one capture ER-379 did not have, this card's) |
+| GS replay matrix, Hardware half (one replay at a time, the watchdog proven 13:13:28; `gpu_matrix.sh`) | **184 of 184 equal to Software** (end VRAM and frames digest): 138 with `gs_tile_hf3` at thread 0 / 1 / check, 46 with `ballot`; check mode 46 x 0 mismatches; exit code 1 on the same 11 captures and latch 1 on ER-270 beach 6, as in ER-379's matrix |
+| Fuzzer (`er276_gs_fuzz --hw --xfer`, ER-324's shape at half the steps, seeds 3481-3489: `--clut --runs 40 --mx game`, `--clut --mx game`, `--runs 200`, `--clut --big --spread`, SF, `--stack 40`, `--stack 200 --mx game`, one with `PS2X_GS_HW_HFRASTER=ballot`, one with `PS2X_GS_HW_CLUT=serial`) | **61,000 steps, 0 differences** |
+| HF optest (`er281_hf_optest --seed 3482`; its code unchanged) | **66,244,509,696 cases, 0 mismatches** |
+| Planted P1: the coverage test one pixel to the right | the start-up self-test **refuses** (Hardware does not start); **caught** by all 6 captures (late); fuzz seed 3490 `--big --spread`: **caught**, step 59 |
+| Planted P2: an out-of-range result in the test no longer runs the body | self-test passes; **caught** by the ER-141 corridor capture (late; the other 5 have no such pixel); fuzz seed 3490, 3,000 steps: **not caught** (as ER-324's N3: the fuzzer seldom makes an HF-cleared primitive whose coverage test leaves the range) |
+| Live check L1 (13:03, `PS2X_GS_THREAD=check`, Hardware HF, the new raster; title, CONTINUE, Worshipping Area standing and walking, 200 s) | **10,549 presented frames, 13,200 VRAM + state compares, 2,651 returned values, 0 mismatches** (3 padding-only state differences, not counted, as before); picture normal |
+| Headless check K1 (13:48, `game_build`'s exe with patch 48, no pad, 45 s) | Hardware HF with `gs_tile_hf3`, self-tests pass, 54 `[fps]` lines |
+| Headless Software boots T1 / T2 (13:53, 45 s, no pad: `game_build`'s exe after the `ps2_pad` rebuild on `boot`; `game_build2`'s on `boot2`) | both boot; the stderr lines equal but for timings and one IOP printf ("sif hasn't been init") that T2 printed and T1 did not in its 45 s (not looked into; ER-418's 70 s boots matched) |
+
+GPU safety: one GPU job at a time; every live run and the offline work under the watchdog, each proven on a planted
+`DEVICE_LOST` line (12:32:55, 12:37:46, 13:02:59, 13:06:58, 13:10:01, 13:13:28, 13:48:13); 0 `nvlddmkm` events, 0
+`DEVICE_LOST`. The offline watchdog of 12:37 also read the live runs' planted lines and exited at 13:02:59; no GPU job
+ran without a watchdog. The matrix and fuzz ran unattended on LuciDin's yes (13:13-13:47).
+
+### 65.5 Speed
+
+**Replays** (the per-command profile, three interleaved rounds, minima; every replay ended with the same end VRAM):
+
+| Capture | Raster ms, `ballot` -> new | GPU ms, `ballot` -> new |
+|---|---|---|
+| Worshipping Area (this card) | 10.71 -> 8.29 | 15.50 -> 13.05 |
+| ER-270 beach 6 | 7.99 -> 5.59 | 10.64 -> 8.21 |
+| ER-141 corridor | 5.61 -> 4.25 | 8.63 -> 7.26 |
+| cutscene (ship) | 9.45 -> 7.34 | 12.44 -> 10.32 |
+| beach (ER-276) | 9.24 -> 8.11 | 12.53 -> 11.60 |
+| ER-280 cutscene 1 | 7.05 -> 6.17 | 10.54 -> 9.69 |
+| **6 captures** | **50.05 -> 39.74 (-21 %)** | **70.28 -> 60.14 (-14 %)** |
+
+**Live A / B** (LuciDin drove; the final exe, command profile every 2 s, card 1 save, the standing view of
+Worshipping Area):
+
+| Run | Raster | Stretch | FPS | GPU ms per frame | HF raster ms per frame | Draws per frame |
+|---|---|---|---|---|---|---|
+| A1 (13:07) | `ballot` (patch 37) | 51-59 s | 40.3 | 15.26 | 11.38 | 42,273 |
+| B1 (13:10) | new (patch 48) | 116-150 s | 42.2 | 14.15 | 9.87 | 43,950 |
+
+Live the raster gains 1.5 ms per frame and the GPU 1.1 ms (B1's view carried 4 % more draws and passes, so the like-for-like
+gain is a little larger; Unconfirmed), against 2.4 ms on the capture. **Worshipping Area stays below 60**: the GPU needs
+about 14 ms per frame with the profile on, still over the about 12 ms of spike 63, and the readback wait still decides
+the 1 / 2-VBlank pattern. In A1 the game fell to about 25 FPS from 61 s (the presenter at 35-37, the GPU 40 % busy): not
+looked into (outside the game, Unconfirmed); only its first standing stretch is used.
+
+### 65.6 What is left
+
+- The rest of the per-entry body: 61,536 useful subgroup-entries carry 13.4 covered lanes of 32 on average. Lanes could
+  take different, pixel-disjoint entries at once (each pixel still in list order): up to about half the body runs
+  again (Unconfirmed; divergent record loads and branches cost some of it).
+- The copies into the pass buffer: 2.3 ms per frame, one per pass (ER-325's blob dedup).
+- The pass budget: 47 budget breaks a frame (256 boxes on one 8 x 8 block); a dispatch ends with its slowest tile.
+- The readback (ER-417), and the game thread (ER-254), once the GPU fits.
+
+### 65.7 Files
+
+- Recomp: `patches/er348_gs_hf_cover.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 48, this section.
+- Patch 48's files (in `game_build\ps2xRuntime`): new `shaders/gs/gs_tile_hf3.glsl`, `gs_tile_hf3_rte.comp`,
+  `gs_tile_hf3_rtz.comp`; changed `CMakeLists.txt`, `src/lib/gs/gpu/gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`.
+- Outside git, `C:\rs\recomp\work_er348\`: `a\` (the four files before, `a_md5.txt`), `scripts\` (goplay, run_play,
+  load_play, watchdog, startdog, prof, stretch, rep, exp, minsum, stats, variants, mkvar, mkplants48, edit48, build,
+  make_patch48, matrix_sw, gpu_matrix, cmp48, fuzz_campaign, chain), `var\` and `spv\` (the variants), `neg\` (the
+  plants), `logs\` (`live\` M1, L1, A1, B1, K1; `rep\`, `gpu\`, the builds, the chain), `results\`, `fuzz_logs\`,
+  `matrix_sw.txt`, `matrix_hw.txt`, `fuzz_campaign.txt`, `optest_full.txt`, `shots\`, `watchdog_*.txt`; capture
+  `E:\Claude\Project Ringsmith\captures\gs\er348\`.
+- `game_build`: patch 48 applied, `er142_gs_replay`, `ps2EntryRunner`, `er276_gs_fuzz` rebuilt at 12:47 (exe SHA-256
+  `9ca2a75e...`; before: `a56826c3...`); then, on DISP-13's word (ER-418's finding, 64.4), `src/lib/ps2_pad.cpp` touched and
+  the three rebuilt at 13:52: the build log names `ps2_pad.cpp.obj`, ER-335's `PS2X_ER335_AUTOSTART` string is gone from
+  the exe; final exe SHA-256 `0557ecce...`.
+- `game_build2` (ER-418 follow-up 2: the two-tree rule's first patch, and it worked): its four files equal the files
+  before (`work_er348\a`), patch 48 applied with `patch -p1 --binary`, the seven files' SHA-256 equal in both trees,
+  `tools\recomp\build_game2.bat ps2EntryRunner er142_gs_replay er276_gs_fuzz` (13:52; the log names the two new shaders,
+  `er277_vk.cpp.obj` and `gs_gpu_backend.cpp.obj`), exe SHA-256 `90fa1ac9...` (before `7bc5b7fd...`); headless Software
+  boot T2 (65.4). No GPU run in tree 2.
+
+### 65.8 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: Worshipping Area at 60 (it is not); `game_build2` in Hardware (no GPU run there); the beach after the opening and the opening's first view live
+  (the replays suggest -1 to -2.4 ms of GPU on beaches and cutscenes); the GPU time without the command profile; places
+  other than these.
+- **Unconfirmed**: why A1 slowed from 61 s; the like-for-like live gain; that lane packing would help (65.6); which of
+  the profile or the view accounts for 15.2 against spike 63's 16.6 ms.
+- **Unofficial**: `PS2X_GS_HW_HFRASTER=ballot`, "coverage test first", `gs_tile_hf3`, the variant and plant names, the
+  run tags M1 / L1 / A1 / B1 / K1 / T1 / T2.

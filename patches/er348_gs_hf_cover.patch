@@ -1,0 +1,375 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-11 13:14:15.837551500 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-11 13:14:15.896595500 -0500
+@@ -663,9 +663,10 @@
+         "${ER277_SHADER_SRC}/gs_hardfloat.glsl" # ER-281
+         "${ER277_SHADER_SRC}/gs_tile_hf.glsl"   # ER-281
+         "${ER277_SHADER_SRC}/gs_tile_hf2.glsl"  # ER-324
++        "${ER277_SHADER_SRC}/gs_tile_hf3.glsl"  # ER-348
+         "${ER277_SHADER_SRC}/gs_hftest.glsl")   # ER-281
+     set(ER277_SHADER_HEADERS "")
+-    foreach(ER277_NAME gs_sftest gs_upload gs_copy gs_readback gs_clear gs_clut gs_draw gs_draw_par gs_draw_aux gs_tile gs_lead gs_pass_aux gs_tile_hf_rte gs_tile_hf_rtz gs_tile_defer gs_hftest_rte gs_hftest_rtz gs_clut_par gs_tile_hf2_rte gs_tile_hf2_rtz) # ER-278: gs_draw_par, gs_draw_aux; ER-279: gs_tile, gs_lead, gs_pass_aux; ER-281: gs_tile_hf_rte .. gs_hftest_rtz; ER-313: gs_clut_par; ER-324: gs_tile_hf2_rte, gs_tile_hf2_rtz
++    foreach(ER277_NAME gs_sftest gs_upload gs_copy gs_readback gs_clear gs_clut gs_draw gs_draw_par gs_draw_aux gs_tile gs_lead gs_pass_aux gs_tile_hf_rte gs_tile_hf_rtz gs_tile_defer gs_hftest_rte gs_hftest_rtz gs_clut_par gs_tile_hf2_rte gs_tile_hf2_rtz gs_tile_hf3_rte gs_tile_hf3_rtz) # ER-278: gs_draw_par, gs_draw_aux; ER-279: gs_tile, gs_lead, gs_pass_aux; ER-281: gs_tile_hf_rte .. gs_hftest_rtz; ER-313: gs_clut_par; ER-324: gs_tile_hf2_rte, gs_tile_hf2_rtz; ER-348: gs_tile_hf3_rte, gs_tile_hf3_rtz
+         set(ER277_OUT "${ER277_SHADER_OUT}/er277_spv_${ER277_NAME}.h")
+         add_custom_command(OUTPUT "${ER277_OUT}"
+             COMMAND glslang-standalone -V --target-env vulkan1.3
+diff -ruN a/ps2xRuntime/shaders/gs/gs_tile_hf3.glsl b/ps2xRuntime/shaders/gs/gs_tile_hf3.glsl
+--- a/ps2xRuntime/shaders/gs/gs_tile_hf3.glsl	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_tile_hf3.glsl	2026-12-11 13:14:16.950016700 -0500
+@@ -0,0 +1,210 @@
++// ER-348 local (Ringsmith): ER-324's HF tile raster (gs_tile_hf2.glsl, which stays built and is used with
++// PS2X_GS_HW_HFRASTER=ballot) with the coverage test first. In Worshipping Area two thirds of the subgroup-entries the
++// ballot walk runs cover no pixel of the subgroup (ER-348's count on its capture: 187,991 walked, 61,536 with a covered
++// lane): the subgroup ran the per-entry body for them only for gsk_triPixel to return at its coverage test. Here each
++// lane first runs the body's own first operations for a triangle (gsk_triRow, then gsk_triPixel up to the coverage test,
++// with their range notes), and the subgroup skips an entry for which no lane is covered, deferred or out of range.
++//
++// Why it is exact: for a lane whose pixel is in the box, whose primitive is cleared for HF (the host's flag) and is a
++// triangle, ER-324's body does: the state loads and per-pixel globals (set again before every use), hf_reset,
++// gsk_triRow, gsk_triPixel; when the pixel is not covered gsk_triPixel returns before reading or writing anything, and
++// hf_bad() then holds only the notes of those first operations. The test here is the same operations on the same
++// values (pure functions of the record and the pixel), so: covered or out of range -> the lane runs the body, unchanged;
++// otherwise the body would only have counted the pair as drawn (++drawn; key 0), which the test does instead. A sprite,
++// a primitive the host's flag defers and a pixel out of the box behave as in ER-324's body. An entry no lane runs has
++// key 0 on every lane (no atomicMax), as before. Every other entry runs the body for the same pixels in the same order.
++// The subgroup operations stay in uniform control flow (the skip is a ballot).
++#define ER277_ATOMIC
++#define ER279_TILE
++#define ER281_HF
++#include "gs_common.glsl"
++
++layout(local_size_x = 16, local_size_y = 16) in;
++layout(push_constant) uniform Pc
++{
++    uint tileWord;    // as gs_tile_hf.glsl
++    uint primWord;
++    uint lastWord;
++    uint leadWord;
++    uint leadKeyWord;
++    uint statWord;
++    uint lowerBound;
++    uint deferWord;
++    uint listWord;
++    uint hfStatWord;
++} pc;
++
++void hf_defer(uint j, uint lx, uint ly)
++{
++    uint e = atomicAdd(scratch[pc.deferWord], 1u);
++    if ((e & 63u) == 0u)
++        atomicAdd(scratch[pc.deferWord + 1u], 1u); // gs_tile_defer.comp runs 64 pixels per workgroup
++    scratch[pc.listWord + 2u * e] = gl_WorkGroupID.x;
++    scratch[pc.listWord + 2u * e + 1u] = lx | (ly << 4) | (j << 8);
++}
++
++void main()
++{
++    uint t = gl_WorkGroupID.x >> 2;
++    uint q = gl_WorkGroupID.x & 3u;
++    uint h = pc.tileWord + t * 4u;
++    uint xy = passBuf[h];
++    uint start = passBuf[h + 1u];
++    uint count = passBuf[h + 2u];
++    int32_t x = int32_t((xy & 0xFFFFu) + (q & 1u) * 16u + gl_LocalInvocationID.x);
++    int32_t y = int32_t((xy >> 16) + (q >> 1) * 16u + gl_LocalInvocationID.y);
++    bool lead = pc.leadWord != 0xFFFFFFFFu && scratch[pc.leadWord] != 0u;
++    uint leadPrim = lead ? scratch[pc.leadWord + 1u] : 0u;
++    bool deferred = false;
++    uint drawn = 0u, byFlag = 0u, byRange = 0u;
++    // the rectangle of this subgroup's pixels
++    int32_t sx0 = subgroupMin(x);
++    int32_t sx1 = subgroupMax(x);
++    int32_t sy0 = subgroupMin(y);
++    int32_t sy1 = subgroupMax(y);
++    for (uint j0 = 0u; j0 < count; j0 += gl_SubgroupSize)
++    {
++        // lane k: entry j0 + k, its primitive and box, and whether the box meets the subgroup's rectangle
++        uint jl = j0 + gl_SubgroupInvocationID;
++        uint pl = 0u;
++        int32_t lbx0 = 0, lbx1 = -1, lby0 = 0, lby1 = -1;
++        if (jl < count)
++        {
++            pl = passBuf[start + jl];
++            uint wl = pc.primWord + pl * 128u;
++            lbx0 = int32_t(passBuf[wl + 117u]);
++            lbx1 = int32_t(passBuf[wl + 118u]);
++            lby0 = int32_t(passBuf[wl + 119u]);
++            lby1 = int32_t(passBuf[wl + 120u]);
++        }
++        uvec4 meets = subgroupBallot(jl < count && lbx0 <= sx1 && lbx1 >= sx0 && lby0 <= sy1 && lby1 >= sy0);
++        while (subgroupBallotBitCount(meets) != 0u)
++        {
++            // the next entry that meets it, in list order
++            uint b = subgroupBallotFindLSB(meets);
++            meets[b >> 5] &= ~(1u << (b & 31u));
++            uint j = j0 + b;
++            uint p = subgroupShuffle(pl, b);
++            uint w = pc.primWord + p * 128u;
++            int32_t bx0 = subgroupShuffle(lbx0, b);
++            int32_t bx1 = subgroupShuffle(lbx1, b);
++            int32_t by0 = subgroupShuffle(lby0, b);
++            int32_t by1 = subgroupShuffle(lby1, b);
++            // ER-348: the coverage test first (the body's own first operations), so that an entry that covers no
++            // pixel of the subgroup, defers none and has no result out of range is skipped
++            bool inBox = !deferred && x >= bx0 && x <= bx1 && y >= by0 && y <= by1;
++            bool run = inBox;
++            if (inBox && (passBuf[w + 121u] & ER281_CLASS) != 0u && passBuf[w + 1u] != GSK_PRIM_SPRITE)
++            {
++                uint32_t mx = passBuf[w];
++                uint32_t fx2 = passBuf[w + 96u], fy2 = passBuf[w + 97u];
++                uint32_t e0x = passBuf[w + 98u], e0y = passBuf[w + 99u], e1x = passBuf[w + 100u], e1y = passBuf[w + 101u];
++                uint32_t winding = passBuf[w + 102u], inv = passBuf[w + 103u];
++                hf_reset();
++                // gsk_triRow
++                uint32_t py = sf32_add(gsk_i2f(y, mx), GSK_F_HALF, mx);
++                uint32_t dy = sf32_sub(py, fy2, mx);
++                uint32_t row0 = sf32_mul(dy, e0y, mx);
++                uint32_t row1 = sf32_mul(dy, e1y, mx);
++                // gsk_triPixel up to its coverage test
++                uint32_t px = sf32_add(gsk_i2f(x, mx), GSK_F_HALF, mx);
++                uint32_t dx = sf32_sub(px, fx2, mx);
++                uint32_t w0 = sf32_mul(sf32_mul(sf32_add(sf32_mul(dx, e0x, mx), row0, mx), winding, mx), inv, mx);
++                uint32_t w1 = sf32_mul(sf32_mul(sf32_add(sf32_mul(dx, e1x, mx), row1, mx), winding, mx), inv, mx);
++                uint32_t w2 = sf32_sub(sf32_sub(GSK_F_ONE, w0, mx), w1, mx);
++                bool covered = !(sf32_gt(GSK_F_NEG_EDGE_EPS, w0, mx) || sf32_gt(GSK_F_NEG_EDGE_EPS, w1, mx) || sf32_gt(GSK_F_NEG_EDGE_EPS, w2, mx));
++                run = covered || hf_bad();
++                if (!run)
++                    ++drawn; // the body counts such a pixel as drawn (gsk_triPixel's false is not looked at there)
++            }
++            if (subgroupBallotBitCount(subgroupBallot(run)) == 0u)
++                continue; // no lane runs it: nothing drawn or deferred, its key 0 for every lane
++            // from here ER-281's per-entry body (gs_tile_hf.glsl), unchanged, for the lanes that run it
++            uint key = 0u;
++            if (run)
++            {
++                if ((passBuf[w + 121u] & ER281_CLASS) == 0u)
++                {
++                    deferred = true;
++                    ++byFlag;
++                    hf_defer(j, gl_LocalInvocationID.x, gl_LocalInvocationID.y);
++                }
++                else
++                {
++                    GskState S = er279_state(w);
++                    g_clutSlot = passBuf[w + 116u];
++                    uint i = uint(y - by0) * (uint(bx1 - bx0) + 1u) + uint(x - bx0);
++                    g_pixKey = i << 2;
++                    g_tap = 0u;
++                    g_texRead = false;
++                    g_leadLimit = 0u;
++                    if (lead && p >= pc.lowerBound)
++                    {
++                        if (p < leadPrim)
++                            g_leadLimit = 0xFFFFFFFFu;
++                        else if (p == leadPrim)
++                            g_leadLimit = passBuf[pc.leadKeyWord + p];
++                    }
++                    uint leadReads0 = g_leadReads;
++                    uint staleReads0 = g_staleReads;
++                    hf_reset();
++                    if (S.primType == GSK_PRIM_SPRITE)
++                    {
++                        GskSpr P = er279_spr(w + 96u);
++                        GskVtx v1 = er279_vtx(w + 68u);
++                        uint32_t sampleV = 0u;
++                        uint32_t rowT = 0u;
++                        gsk_sprRow(S, P, y, sampleV, rowT);
++                        gsk_sprPixel(S, P, v1, x, y, sampleV, rowT);
++                    }
++                    else
++                    {
++                        GskTri T = er279_tri(w + 96u);
++                        GskVtx v0 = er279_vtx(w + 54u);
++                        GskVtx v1 = er279_vtx(w + 68u);
++                        GskVtx v2 = er279_vtx(w + 82u);
++                        uint32_t row0 = 0u;
++                        uint32_t row1 = 0u;
++                        gsk_triRow(S, T, y, row0, row1);
++                        gsk_triPixel(S, T, v0, v1, v2, x, y, row0, row1);
++                    }
++                    if (hf_bad())
++                    {
++                        // nothing was written (gsk_pixel's guard); the counters of this primitive's reads go back, SF counts them
++                        g_leadReads = leadReads0;
++                        g_staleReads = staleReads0;
++                        deferred = true;
++                        ++byRange;
++                        hf_defer(j, gl_LocalInvocationID.x, gl_LocalInvocationID.y);
++                    }
++                    else
++                    {
++                        ++drawn;
++                        if (g_texRead)
++                            key = ((i + 1u) << 9) | g_texPage;
++                    }
++                }
++            }
++            key = subgroupMax(key);
++            if (subgroupElect() && key != 0u)
++                atomicMax(passBuf[pc.lastWord + p], key);
++        }
++    }
++    if (g_leadReads != 0u)
++    {
++        atomicAdd(scratch[pc.statWord], g_leadReads);
++        atomicAdd(scratch[pc.statWord + 1u], g_staleReads);
++    }
++    drawn = subgroupAdd(drawn);
++    byFlag = subgroupAdd(byFlag);
++    byRange = subgroupAdd(byRange);
++    if (subgroupElect())
++    {
++        if (drawn != 0u)
++            atomicAdd(scratch[pc.hfStatWord], drawn);
++        if (byFlag != 0u)
++            atomicAdd(scratch[pc.hfStatWord + 1u], byFlag);
++        if (byRange != 0u)
++            atomicAdd(scratch[pc.hfStatWord + 2u], byRange);
++    }
++}
+diff -ruN a/ps2xRuntime/shaders/gs/gs_tile_hf3_rte.comp b/ps2xRuntime/shaders/gs/gs_tile_hf3_rte.comp
+--- a/ps2xRuntime/shaders/gs/gs_tile_hf3_rte.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_tile_hf3_rte.comp	2026-12-11 13:14:17.101726800 -0500
+@@ -0,0 +1,15 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_spirv_intrinsics : require
++// ER-348 local (Ringsmith): ER-348's hardware-float tile raster (gs_tile_hf3.glsl; a copy of ER-324's gs_tile_hf2_rte.comp) for primitives drawn under MXCSR
++// round-to-nearest, as ER-281's gs_tile_hf_rte.comp: SPIR-V float controls RoundingModeRTE (capability 4467, mode 4462) and
++// SignedZeroInfNanPreserve (capability 4466, mode 4461) for 64-bit floats here; the host adds the same modes for 32-bit
++// floats to the module before creating it (er277_vk.cpp er281AddFloatControls32).
++spirv_execution_mode(capabilities = [4467], 4462, 64);
++spirv_execution_mode(capabilities = [4466], 4461, 64);
++#define ER281_CLASS 1u
++#include "gs_tile_hf3.glsl"
+diff -ruN a/ps2xRuntime/shaders/gs/gs_tile_hf3_rtz.comp b/ps2xRuntime/shaders/gs/gs_tile_hf3_rtz.comp
+--- a/ps2xRuntime/shaders/gs/gs_tile_hf3_rtz.comp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/shaders/gs/gs_tile_hf3_rtz.comp	2026-12-11 13:14:17.241913300 -0500
+@@ -0,0 +1,16 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_spirv_intrinsics : require
++// ER-348 local (Ringsmith): ER-348's hardware-float tile raster (gs_tile_hf3.glsl; a copy of ER-324's gs_tile_hf2_rtz.comp) for primitives drawn under MXCSR
++// round-toward-zero, as ER-281's gs_tile_hf_rtz.comp: SPIR-V float controls RoundingModeRTZ (capability 4468, mode 4463) and
++// SignedZeroInfNanPreserve (capability 4466, mode 4461) for 64-bit floats here; the host adds the same modes for 32-bit
++// floats to the module before creating it (er277_vk.cpp er281AddFloatControls32).
++spirv_execution_mode(capabilities = [4468], 4463, 64);
++spirv_execution_mode(capabilities = [4466], 4461, 64);
++#define ER281_RTZ
++#define ER281_CLASS 2u
++#include "gs_tile_hf3.glsl"
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-11 13:14:16.754864400 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-11 13:14:16.785384200 -0500
+@@ -22,6 +22,8 @@
+ #include "er277_spv_gs_clut_par.h"    // ER-313
+ #include "er277_spv_gs_tile_hf2_rte.h" // ER-324
+ #include "er277_spv_gs_tile_hf2_rtz.h" // ER-324
++#include "er277_spv_gs_tile_hf3_rte.h" // ER-348
++#include "er277_spv_gs_tile_hf3_rtz.h" // ER-348
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -79,6 +81,8 @@
+             {"gs_clut_par", er277_spv_gs_clut_par, sizeof(er277_spv_gs_clut_par), false},         // ER-313
+             {"gs_tile_hf2_rte", er277_spv_gs_tile_hf2_rte, sizeof(er277_spv_gs_tile_hf2_rte), true}, // ER-324
+             {"gs_tile_hf2_rtz", er277_spv_gs_tile_hf2_rtz, sizeof(er277_spv_gs_tile_hf2_rtz), true}, // ER-324
++            {"gs_tile_hf3_rte", er277_spv_gs_tile_hf3_rte, sizeof(er277_spv_gs_tile_hf3_rte), true}, // ER-348
++            {"gs_tile_hf3_rtz", er277_spv_gs_tile_hf3_rtz, sizeof(er277_spv_gs_tile_hf3_rtz), true}, // ER-348
+         };
+ 
+         // ER-281 local: glslang (GL_EXT_spirv_intrinsics) keeps one width per execution mode, so the hardware-float
+@@ -152,7 +156,8 @@
+         // of a quarter
+         bool er324TilePipe(uint32_t i)
+         {
+-            return i == kPipeTileHfRte || i == kPipeTileHfRtz || i == kPipeTileHf2Rte || i == kPipeTileHf2Rtz;
++            return i == kPipeTileHfRte || i == kPipeTileHfRtz || i == kPipeTileHf2Rte || i == kPipeTileHf2Rtz ||
++                   i == kPipeTileHf3Rte || i == kPipeTileHf3Rtz; // ER-348
+         }
+         bool er324Late()
+         {
+@@ -992,7 +997,8 @@
+         const char *kPipeNames[kPipeCount] = {"gs_sftest", "gs_upload", "gs_copy", "gs_readback", "gs_clear", "gs_clut",
+                                               "gs_draw", "gs_draw_par", "gs_draw_aux", "gs_tile", "gs_lead", "gs_pass_aux",
+                                               "gs_tile_hf_rte", "gs_tile_hf_rtz", "gs_tile_defer", "gs_hftest_rte", "gs_hftest_rtz",
+-                                              "gs_clut_par", "gs_tile_hf2_rte", "gs_tile_hf2_rtz"}; // ER-313; ER-324
++                                              "gs_clut_par", "gs_tile_hf2_rte", "gs_tile_hf2_rtz", "gs_tile_hf3_rte",
++                                              "gs_tile_hf3_rtz"}; // ER-313; ER-324; ER-348
+     }
+ 
+     bool VkHost::dryRun() { return dryFile() != nullptr; }
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-11 13:14:16.452109400 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-11 13:14:16.515153100 -0500
+@@ -48,6 +48,8 @@
+         kPipeClutPar,   // ER-313: one CLUT load as one workgroup
+         kPipeTileHf2Rte, // ER-324: ER-281's HF tile raster with the subgroup's ballot walk of the list, round-to-nearest
+         kPipeTileHf2Rtz, // ER-324: the same, round-toward-zero
++        kPipeTileHf3Rte, // ER-348: ER-324's raster with the coverage test first (entries that cover no pixel skipped), round-to-nearest
++        kPipeTileHf3Rtz, // ER-348: the same, round-toward-zero
+         kPipeCount
+     };
+ 
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-11 13:14:16.159793100 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-11 13:14:16.208328300 -0500
+@@ -841,6 +841,18 @@
+         // ER-324: the HF tile raster's list walk: true (default) gs_tile_hf2 (the subgroup reads the list a subgroup-width
+         // at a time and draws only the entries whose box meets its pixels); PS2X_GS_HW_HFRASTER=old: ER-281's gs_tile_hf
+         bool m_hfRaster2 = true;
++        // ER-348: with m_hfRaster2, gs_tile_hf3 (default: gs_tile_hf2 with the coverage test first) or gs_tile_hf2
++        // (PS2X_GS_HW_HFRASTER=ballot, ER-324's raster)
++        bool m_hfRaster3 = true;
++        // ER-348: the HF tile pipeline for a pass's rounding mode (1 round-to-nearest, else round-toward-zero)
++        Pipe hfPipe(uint32_t mode) const
++        {
++            if (!m_hfRaster2)
++                return mode == 1u ? kPipeTileHfRte : kPipeTileHfRtz;
++            if (!m_hfRaster3)
++                return mode == 1u ? kPipeTileHf2Rte : kPipeTileHf2Rtz;
++            return mode == 1u ? kPipeTileHf3Rte : kPipeTileHf3Rtz;
++        }
+         bool m_zPagesZte = false;         // ER-304: PS2X_GS_HW_ZPAGES=zte (Z pages whenever ZTE is set, patch 32's rule)
+         bool m_clutPar = true;            // ER-313: CLUT loads as one workgroup (PS2X_GS_HW_CLUT=serial: ER-277's one invocation)
+         // ER-323: uploads the rectangle rule cannot prove disjoint (PS2X_GS_HW_UPLOAD=ordered: ER-277's one-invocation
+@@ -1657,12 +1669,16 @@
+         }
+         // ER-324: the HF tile raster's walk (Unofficial switch name): new (default) or old (ER-281's shader); the same
+         // result, the start-up self-test's pass path runs the one chosen
++        // ER-348: new (default) is gs_tile_hf3, ballot ER-324's gs_tile_hf2 (Unofficial switch value)
+         if (const char *hr = std::getenv("PS2X_GS_HW_HFRASTER"); hr && std::strcmp(hr, "old") == 0)
+             m_hfRaster2 = false;
++        else if (hr && std::strcmp(hr, "ballot") == 0)
++            m_hfRaster3 = false;
+         log += std::string("[er324] HF tile raster: ") +
+-               (m_hfRaster2 ? "gs_tile_hf2 (ballot walk of the list)" : "gs_tile_hf (ER-281's walk)") + ", workgroups per tile " +
+-               std::to_string(m_vk.tileHfGroups(m_hfRaster2 ? kPipeTileHf2Rte : kPipeTileHfRte)) + "/" +
+-               std::to_string(m_vk.tileHfGroups(m_hfRaster2 ? kPipeTileHf2Rtz : kPipeTileHfRtz)) + "\n"; // ER-324: the effective dispatch shape
++               (!m_hfRaster2 ? "gs_tile_hf (ER-281's walk)"
++                             : (m_hfRaster3 ? "gs_tile_hf3 (ballot walk, coverage test first: ER-348)" : "gs_tile_hf2 (ballot walk of the list)")) +
++               ", workgroups per tile " + std::to_string(m_vk.tileHfGroups(hfPipe(1u))) + "/" + std::to_string(m_vk.tileHfGroups(hfPipe(2u))) +
++               "\n"; // ER-324: the effective dispatch shape
+         log += std::string("[er281] tile raster arithmetic: ") +
+                (m_arithHf ? "hf (hardware float where proven, soft float for the rest; " : "sf (soft float; ") + arWhy + ")\n";
+         m_vk.fill(m_vk.scratch, static_cast<VkDeviceSize>(kHfDeferWord + 2u) * 4u, 8u, 1u); // ER-281: indirect y = z = 1
+@@ -2938,9 +2954,8 @@
+                 m_vk.reserve(estHf);
+                 // ER-324: gs_tile_hf2 unless PS2X_GS_HW_HFRASTER=old; workgroups per tile from the module's own workgroup
+                 // size (4 for both shaders)
+-                const Pipe hfPipe = m_hfRaster2 ? (Q.hfMode == 1u ? kPipeTileHf2Rte : kPipeTileHf2Rtz)
+-                                                : (Q.hfMode == 1u ? kPipeTileHfRte : kPipeTileHfRtz);
+-                m_vk.dispatchEst(hfPipe, pc, sizeof(pc), m_vk.tileHfGroups(hfPipe) * (e - k), estHf);
++                const Pipe hp = hfPipe(Q.hfMode); // ER-348: gs_tile_hf3 unless PS2X_GS_HW_HFRASTER=ballot or old
++                m_vk.dispatchEst(hp, pc, sizeof(pc), m_vk.tileHfGroups(hp) * (e - k), estHf);
+                 m_vk.reserve(est);
+                 m_vk.dispatchIndirect(kPipeTileDefer, pc, sizeof(pc), m_vk.scratch, static_cast<VkDeviceSize>(kHfDeferWord + 1u) * 4u,
+                                       est);
