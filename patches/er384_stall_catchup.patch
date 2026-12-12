@@ -1,0 +1,49 @@
+diff -ruN a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-12-12 15:54:13.512629900 -0500
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-12-12 16:13:35.312176300 -0500
+@@ -4,6 +4,7 @@
+ #include "ps2_log.h"
+ #include "ps2_runtime_macros.h"
+ #include "runtime/er347_fps.h" // ER-347 local (Ringsmith)
++#include "ps2x/iop/iop_subsystem.h" // ER-384
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -82,6 +83,23 @@
+     // rest of the stall is skipped (guest time pauses), so no storm of
+     // VBlanks follows a long pause. 250 ms = 15 fields. Unofficial choice.
+     constexpr uint64_t kMaxHostCatchUpCycles = EeScheduler::kEeClockHz / 4ull;
++
++    // ER-384: the catch-up moves the IOP, and with the sound chip on the sound, forward in one go, before the game can run.
++    // Eternal Ring refills its 128 ms movie sound ring about every 33 ms, so a catch-up near 90 ms plays the ring once more.
++    // The console's two processors run side by side and never do this. A longer stall of the PC therefore becomes a pause of
++    // the whole console. PS2X_EE_CATCHUP_MS (1 to 250) decides by hand; without the chip it stays 250 ms.
++    uint64_t maxHostCatchUpCycles()
++    {
++        static const uint64_t s_cycles = []
++        {
++            const char *v = std::getenv("PS2X_EE_CATCHUP_MS");
++            const int asked = v != nullptr ? std::atoi(v) : 0;
++            const uint64_t milliseconds = asked > 0 ? std::min<uint64_t>(static_cast<uint64_t>(asked), 250u)
++                                                    : (ps2x::iop::spu2Enabled() ? 50u : 250u);
++            return std::min<uint64_t>(EeScheduler::kEeClockHz / 1000ull * milliseconds, kMaxHostCatchUpCycles);
++        }();
++        return s_cycles;
++    }
+     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
+ 
+     template <typename Map>
+@@ -2246,10 +2264,10 @@
+         return;
+     }
+     uint64_t behind = target - m_eeCycle;
+-    if (behind > kMaxHostCatchUpCycles)
++    if (const uint64_t limit = maxHostCatchUpCycles(); behind > limit) // ER-384
+     {
+-        shiftHostAnchor(eeCyclesToHostDuration(behind - kMaxHostCatchUpCycles));
+-        behind = kMaxHostCatchUpCycles;
++        shiftHostAnchor(eeCyclesToHostDuration(behind - limit));
++        behind = limit;
+     }
+     // accountCycles also advances the EE timers and the IOP by the same
+     // amount, so they run at the console rate in host time as well.

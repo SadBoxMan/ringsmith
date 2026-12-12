@@ -7928,6 +7928,35 @@ raster, no file in common) came in afterwards, and the rows below them ran with 
   `proof_movie.py`, `movies.py`, `cost.py`; the temporary key presser `er384_keys.py`, not in the patch), `iop_tests\`, `logs\`,
   `notes\for_S3_ER386.md`; recordings (disc audio) in `E:\Claude\Project Ringsmith\captures\audio\`.
 
+### 67.9 Follow-up: a stall of the PC repeated the movie's sound (patch 56, the same day)
+
+Found in the check after patch 52: twice in one run the game thread stood still for about 100 ms, and each time the opening's
+sound ring played once more (128 ms heard twice). What stalled that run is not known (other cards' load, or the recording's own
+writes to a USB hard disk).
+
+- **Cause.** After a stall the runtime catches up by up to 250 ms in one go. That moves the IOP and the chip, but the game cannot
+  refill its 128 ms ring until it is over. The console's two processors run side by side and never do this.
+- **Change** (`EeScheduler.cpp`): with the chip on, the catch-up is at most 50 ms; the rest of the stall becomes a pause of the
+  whole console. Without the chip it stays 250 ms. `PS2X_EE_CATCHUP_MS` (1 to 250) decides by hand.
+
+| Forced stalls during the opening (temporary diagnostic) | 250 ms | 50 ms |
+|---|---|---|
+| 120 ms, every 7 s | the ring repeats at every stall (9 of 9) | **never** |
+| 400 ms, every 7 s | not run | 1 of 9 |
+| 200 ms, every 2 s | the ring repeats at every stall (with the picture change in; more than 50 times in 63 s) | about every fourth stall |
+| VBlanks per second, Cliff Forest, 30-49 FPS in Software | 59.97 | 59.93 |
+| the same, NEWGAME's boat scene, 17-19 FPS in Software | 59.93 | **59.45** |
+
+- **Open: many stalls in one movie still repeat the ring.** Each costs the game's own player about one picture. Letting late pictures
+  catch up in `sceMpegGetPicture`, and a limit of 33 ms, were tried and did not help; neither was kept.
+- **Open: picture against sound after a stall is not measured on the screen.** The sound keeps its place. The port then hands every later
+  picture to the player one frame (33 ms) late for good (the old limit: 100 ms after a 100 ms stall, 234 ms after one of 250 ms). The
+  player keeps a queue of finished pictures, so this may not show until several stalls have used it up.
+- **The price:** in a scene below about 20 FPS the game's clock runs 0.8% slow with the chip on. For S6, with the output buffer.
+- **What is heard** (two planted stalls in the opening, sound card at volume 0): 50 ms, nothing; 100 ms, one gap of 51 and 57 ms;
+  250 ms, one gap of 200 and 209 ms. The sound then goes on where it stopped. With the old limit the gaps are 40 to 191 ms, and
+  128 or 256 ms are heard twice as well.
+
 ## 69. ER-437: the Hardware renderer checks the device's subgroup operations (ER-420 follow-up) (Sat 12 Dec 2026)
 
 Written by ER-437 (Opus 5.5, high, Ultracode off; in ER-420's session), Sat 12 Dec 2026, 15:13 to 15:45 Eastern. Question
