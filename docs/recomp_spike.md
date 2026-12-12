@@ -7693,8 +7693,9 @@ entries at once, bit-exact, after estimating the saving.
 the Worshipping Area capture) and takes the raster from 8.35 to 6.30 ms. With the bodies packed, most of what was left was
 the coverage walk: one entry after another, each waiting for its own record loads. Fetching a window's 32 entries at once
 and dropping the entries that cannot cover a pixel by an exact corner test takes the raster to 3.20 ms. Six captures: raster
-40.5 -> 16.2 ms (-60 %), GPU 61.4 -> 37.1 ms (-40 %), the same end VRAM. **Live numbers (Worshipping Area,
-the opening's first view, the beach after the opening) are still to come.**
+40.5 -> 16.2 ms (-60 %), GPU 61.4 -> 37.1 ms (-40 %), the same end VRAM. **Live (12 Dec, 17:24): GPU per frame
+in Worshipping Area 13.7 -> 8.1 ms and in the opening's first view 11.7 -> 7.8 ms, the first view at 60.0 FPS. Worshipping Area
+still showed 40 FPS, now limited by the game thread, under foreign load that also spoiled the beach: not counted.**
 
 ### 66.1 The estimate (counters on ER-348's capture, late-loaded shaders, the same end VRAM)
 
@@ -7767,11 +7768,39 @@ GPU safety: one GPU job at a time under the watchdog (proven 13:54:35); 0 `nvldd
 | beach (ER-276) | 8.18 / 11.51 | 4.01 / 7.84 |
 | ER-280 cutscene 1 | 6.22 / 9.72 | 3.27 / 6.75 |
 
-**Live: still to come.** Nothing is measured in gameplay yet: not Worshipping Area, not the opening's first view, not the
-beach after the opening (the two rows that settle ER-421, whether ER-417's readback change is still needed). L1 (12 Dec,
-15:02-15:06, Hardware HF, the counters exe) was started before LuciDin was ready and nobody drove it: it ran only the logos,
-movie, title and demo loop for 228 s, without a fault, and its numbers are not used. The run is prepared (`goplay.ps1
--RasterAb 5:140`: patch 48's and patch 49's raster alternate every 5 s in the first 140 s, then patch 49's; `live.py`).
+**Live run L2** (12 Dec, 17:24:24 to about 17:30; LuciDin drove; START line in `live_gate_log.txt`; the counters exe with
+patches 1-49, Hardware HF, card 1 = LuciDin's save, not imported over, unchanged by hash; muted, secondary monitor). In the first
+140 s patch 48's raster (`hf3`) and patch 49's (`hf4`) alternated every 5 s in the same view; the first half second after each
+change is left out. GPU ms are the GPU's own timestamps.
+
+| Counted | Raster | FPS | Late frames | GPU ms per frame | Game CPU ms | Readback GPU wait, median / p90 |
+|---|---|---|---|---|---|---|
+| Worshipping Area, 55-94 s (GPU and waits only) | hf3 | see below | see below | **13.71** | 15.25 | 0.50 / 2.81 |
+| same | hf4 | see below | see below | **8.14** | 15.50 | 0.49 / 0.93 |
+| the opening's first view, 125-135 s (other programs 7-13 % of the CPU) | hf3 | 56.2 | 6.7 % | **11.74** | 10.80 | 0.61 / 4.38 |
+| same | hf4 | **60.0** | **0.0 %** | **7.83** | 10.88 | 0.31 / 0.42 |
+
+The first view's pieces are short (4.5 and 4.0 s); the 20 s of the opening that follow (141-161 s, hf4, other programs 7-28 %)
+ran at 59.8 FPS with 0.3 % late frames. ER-414 on 9 Dec: 57.0 FPS, 5.1 % late, GPU 13.3 ms in the same view.
+
+**Seen under foreign load, not counted** (CPU used by other programs from the load log; ER-414's run had 4-7 %):
+
+| Stretch | Other programs | FPS | Late frames | GPU ms | Game CPU ms |
+|---|---|---|---|---|---|
+| Worshipping Area, hf3 / hf4 | 12-20 %, 38 % at 80-90 s | 37.9 / 40.0 | 57.9 / 49.7 % | 13.71 / 8.14 | 15.25 / 15.50 |
+| the opening, 224-247 s, hf4 | up to 96 % | 30.0 | 99.9 % | 6.26 | 18.97 |
+| the beach after the opening, 311-333 s, hf4 | 52-70 % | 30.8 | 94.5 % | 7.85 | 20.85 |
+
+The log names no programs. Several builds, scripts and games of another project ran right after the run, some started during
+it: the likely cause (Unconfirmed). The game thread's CPU rises with the load (the beach 12.0 ms on 9 Dec, 20.9 here).
+
+- **Worshipping Area is no longer bound by the GPU**: the readback wait is under 1 ms at p90. What fills its frame is the game
+  thread, 15.5 ms here and 13.9 ms on the quieter PC of 9 Dec; whether it holds 60 on a quiet PC is open.
+- **ER-421**: the opening's first view holds 60 without a readback change (ER-417). The beach needs a run on a quiet PC; its
+  readback wait was 0.36 / 0.53 ms, so the readback is unlikely to be what it lacks (Unconfirmed).
+
+**L1** (15:02-15:06) was started before LuciDin was ready and nobody drove it: logos, movie, title and demo loop for 228 s,
+without a fault; its numbers are not used.
 
 L1's watchdog proof stopped every process named `ps2EntryRunner`, as the copies of earlier cards do, and so probably ended a
 run of ER-384 (discarded and repeated there). This card's copy now stops only its own game PID and tree 1's offline tools, and
@@ -7784,10 +7813,8 @@ next GPU lever there is the copies (ER-325), then the pass budget (ER-422). Not 
 
 ### 66.7 Not verified / Unconfirmed / Unofficial
 
-- **Not verified**: every live number (Worshipping Area, the opening's first view, the beach), the live check mode;
-  `game_build2`. The deferral path is proven by the fuzzer only.
-- **Not checked by the host**: the rasters need subgroup ballot and arithmetic, `gs_tile_hf2` on also shuffle;
-  `er277_vk.cpp` does not ask the device for them.
+- **Not verified**: FPS in Worshipping Area and on the beach on a quiet PC; the live check mode. The deferral path is proven by the fuzzer only.
+- The host's check of the device's subgroup operations came after this card: patch 52 (section 69).
 - **Unofficial**: `PS2X_GS_HW_HFRASTER=cover`, "corner cull", `gs_tile_hf4`, the variant and plant names.
 
 ### 66.8 Files
