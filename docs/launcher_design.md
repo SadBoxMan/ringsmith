@@ -352,7 +352,7 @@ into its own folder, `C:\rs\recomp\launcher_build`.
 | Q3 | Settings file | beside the launcher |
 | Q4 | First start | Windowed, 1280 x 960, 4:3, Crisp, vsync off. **Widescreen is to be pursued** (passed to the dispatcher) |
 | Q5 | Fullscreen | the desktop's resolution |
-| Q6 | Esc | asked by ER-419 (`docs/input_design.md`) |
+| Q6 | Esc | asked by ER-419: opens the menu when walking, goes back in menus, **never closes the game** (built by ER-419's first card, `docs/input_design.md`) |
 | Q7 | ISO or disc | the player chooses: run from disc, or extracted. Test the speed first; if the disc is below console speed, extraction is required, with our extractor if needed (4.3, card W3) |
 
 ## 7. Not verified

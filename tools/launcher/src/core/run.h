@@ -33,6 +33,21 @@ Verdict judge(const Ended &e, std::string_view log);
 // "" when the run used what was asked; else why the Hardware renderer gave way to Software.
 std::string softwareFallback(std::string_view log);
 
+// One game at a time: two would write the same memory cards. Held by the watcher for the whole run.
+class RunLock
+{
+public:
+    RunLock();
+    ~RunLock();
+    RunLock(const RunLock &) = delete;
+    RunLock &operator=(const RunLock &) = delete;
+    bool held() const { return m_handle != nullptr; }
+
+private:
+    void *m_handle = nullptr;
+};
+bool gameIsRunning();
+
 // Starts the game for these settings and waits for its end. Its output goes to logs/last_run.txt.
 Ended runGame(const Settings &s);
 

@@ -1,7 +1,7 @@
 // Ringsmith (ER-424): ringsmith_watch.exe. Starts the game for the launcher, sleeps until it ends and, after a crash,
 // saves the log and says briefly what happened. No window of its own until then, no raylib, no OpenGL. GPL-3.0.
 //   ringsmith_watch.exe <settings file> [--quiet]     (--quiet: no message, for tests)
-// Exit code: 0 the game ended normally, 1 it crashed, 2 wrong use.
+// Exit code: 0 the game ended normally, 1 it crashed, 2 wrong use, 3 a game is already running.
 #include "../core/run.h"
 
 #include <windows.h>
@@ -23,7 +23,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     settings.load(file);
     Ended ended;
     Verdict verdict;
-    ended = runGame(settings);
+    {
+        const RunLock lock; // free again before the message, so that the player can start the game once more
+        if (!lock.held())
+            return 3;
+        ended = runGame(settings);
+    }
     verdict = judge(ended, readFile(Folders(file).lastLog(), 64u * 1024u * 1024u).value_or(""));
     if (!verdict.crashed)
         return 0;

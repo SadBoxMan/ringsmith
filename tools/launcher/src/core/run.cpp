@@ -133,6 +133,35 @@ std::string softwareFallback(std::string_view log)
     return out.empty() ? "no reason given" : out;
 }
 
+namespace
+{
+constexpr const wchar_t *kLockName = L"Local\\RingsmithGameRunning";
+}
+
+RunLock::RunLock()
+{
+    m_handle = CreateMutexW(nullptr, FALSE, kLockName);
+    if (m_handle && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle(m_handle);
+        m_handle = nullptr;
+    }
+}
+
+RunLock::~RunLock()
+{
+    if (m_handle)
+        CloseHandle(m_handle);
+}
+
+bool gameIsRunning()
+{
+    const HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, kLockName);
+    if (h)
+        CloseHandle(h);
+    return h != nullptr;
+}
+
 Ended runGame(const Settings &s)
 {
     Ended out;
