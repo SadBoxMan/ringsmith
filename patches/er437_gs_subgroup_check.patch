@@ -1,0 +1,148 @@
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-12 12:00:00.000000000 +0000
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-12 12:00:00.000000000 +0000
+@@ -151,6 +151,50 @@
+             }
+             return 0u;
+         }
++        // ER-437 local: the subgroup operations a compute module uses, from its own OpCapability lines (GroupNonUniform*)
++        uint32_t er437SubgroupNeeds(const uint32_t *w, size_t words)
++        {
++            uint32_t need = 0u;
++            for (size_t i = 5; i < words;)
++            {
++                const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFFu;
++                if (n == 0u || i + n > words || op == 54u) // OpFunction: no capability after it
++                    break;
++                if (op == 17u && n == 2u)
++                {
++                    switch (w[i + 1])
++                    {
++                    case 61u: need |= VK_SUBGROUP_FEATURE_BASIC_BIT; break;
++                    case 62u: need |= VK_SUBGROUP_FEATURE_VOTE_BIT; break;
++                    case 63u: need |= VK_SUBGROUP_FEATURE_ARITHMETIC_BIT; break;
++                    case 64u: need |= VK_SUBGROUP_FEATURE_BALLOT_BIT; break;
++                    case 65u: need |= VK_SUBGROUP_FEATURE_SHUFFLE_BIT; break;
++                    case 66u: need |= VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT; break;
++                    case 67u: need |= VK_SUBGROUP_FEATURE_CLUSTERED_BIT; break;
++                    case 68u: need |= VK_SUBGROUP_FEATURE_QUAD_BIT; break;
++                    default: break;
++                    }
++                }
++                i += n;
++            }
++            return need;
++        }
++        constexpr struct
++        {
++            uint32_t bit;
++            const char *name;
++        } kEr437Ops[] = {{VK_SUBGROUP_FEATURE_BASIC_BIT, "basic"},           {VK_SUBGROUP_FEATURE_VOTE_BIT, "vote"},
++                         {VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, "arithmetic"}, {VK_SUBGROUP_FEATURE_BALLOT_BIT, "ballot"},
++                         {VK_SUBGROUP_FEATURE_SHUFFLE_BIT, "shuffle"},       {VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT, "shuffle-relative"},
++                         {VK_SUBGROUP_FEATURE_CLUSTERED_BIT, "clustered"},   {VK_SUBGROUP_FEATURE_QUAD_BIT, "quad"}};
++        std::string er437Names(uint32_t ops)
++        {
++            std::string s;
++            for (const auto &o : kEr437Ops)
++                if (ops & o.bit)
++                    s += (s.empty() ? "" : ", ") + std::string(o.name);
++            return s.empty() ? "none" : s;
++        }
+         // ER-324: workgroups per 1024-pixel tile for a module of that size (0: not a size the tile rasters may have)
+         uint32_t er324TileGroups(uint32_t localSize)
+         {
+@@ -441,6 +485,34 @@
+               << p12.shaderDenormPreserveFloat64 << ", shaderFloat64 " << pf.shaderFloat64 << ": hardware float "
+               << (m_hfSupported ? "available" : "not available") << "\n";
+         }
++        // ER-437 local: the subgroup operations the device has in compute shaders. A module that needs one it lacks is not
++        // created (createPipelines); the HF raster then steps down to one that exists (gs_gpu_backend.cpp), and without the
++        // ones every tile raster needs (gs_tile.comp: basic, arithmetic) the Hardware renderer does not start.
++        // PS2X_GS_HW_SUBGROUP_WITHOUT=<basic,arithmetic,ballot,shuffle> (diagnostic, Unofficial name): as if the device lacked them
++        {
++            VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
++            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
++            p2.pNext = &p11;
++            vkGetPhysicalDeviceProperties2(m_phys, &p2);
++            m_subgroupOps = (p11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ? p11.subgroupSupportedOperations : 0u;
++            L << "[er437] subgroup operations in compute shaders: " << er437Names(m_subgroupOps) << " (subgroup size " << p11.subgroupSize << ")\n";
++            if (const char *wo = std::getenv("PS2X_GS_HW_SUBGROUP_WITHOUT"); wo && *wo)
++            {
++                const std::string list = std::string(",") + wo + ",";
++                uint32_t out = 0u;
++                for (const auto &o : kEr437Ops)
++                    if (list.find(std::string(",") + o.name + ",") != std::string::npos)
++                        out |= o.bit;
++                m_subgroupOps &= ~out;
++                L << "[er437] PS2X_GS_HW_SUBGROUP_WITHOUT=" << wo << ": treated as missing: " << er437Names(out) << "\n";
++            }
++            const uint32_t need = er437SubgroupNeeds(kModules[kPipeTile].code, kModules[kPipeTile].bytes / 4u);
++            if ((need & ~m_subgroupOps) != 0u)
++            {
++                why = "the device lacks subgroup operations in compute shaders that the tile raster needs: " + er437Names(need & ~m_subgroupOps);
++                return false;
++            }
++        }
+         if (m_hfSupported)
+             f2.features.shaderFloat64 = VK_TRUE;
+         // ER-281 local (diagnostic, off by default): PS2X_GS_HW_PIPESTATS=1 prints the driver's statistics of every
+@@ -684,6 +756,11 @@
+                 bytes = spvFile.size() * 4u;
+                 L << "[er324] module " << m.name << ": replaced by " << spvPath << "\n";
+             }
++            if (const uint32_t miss = er437SubgroupNeeds(code, bytes / 4u) & ~m_subgroupOps; miss != 0u) // ER-437
++            {
++                L << "[er437] module " << m.name << ": not created (the device lacks subgroup " << er437Names(miss) << ")\n";
++                continue;
++            }
+             if (er324TilePipe(i)) // ER-324: the dispatch's workgroups per tile follow the module
+             {
+                 m_tileGroups[i] = er324TileGroups(er324LocalSize(code, bytes / 4u));
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-12 12:00:00.000000000 +0000
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-12 12:00:00.000000000 +0000
+@@ -85,6 +85,7 @@
+         // ER-281: the group count read by the GPU from `args` at byte `argsOff` (x, y, z), written by an earlier dispatch
+         void dispatchIndirect(Pipe p, const void *push, uint32_t pushBytes, const Buf &args, VkDeviceSize argsOff, double estMs);
+         bool hfSupported() const { return m_hfSupported; } // ER-281: the hardware-float pipelines exist
++        bool hasPipe(Pipe p) const { return m_pipes[p] != VK_NULL_HANDLE; } // ER-437: false when the device lacks what the shader needs
+         double gpuMs();                // ER-279: GPU busy time of every finished submission so far (timestamps)
+         double worstSubmitEstMs() const { return m_worstEst; } // ER-279: the largest estimate a submission carried
+         void resetStats() // ER-279: GPU time and the worst estimate count from here (after the start-up self-test)
+@@ -164,6 +165,7 @@
+         bool createPipelines(std::string &log, std::string &why);
+         void printPipeStats(VkPipeline p, const char *name, std::ostringstream &L); // ER-281 (diagnostic)
+         bool m_hfSupported = false; // ER-281
++        uint32_t m_subgroupOps = 0u; // ER-437: the device's subgroup operations in compute shaders (VkSubgroupFeatureFlags)
+         bool m_pipeStats = false;   // ER-281: PS2X_GS_HW_PIPESTATS
+         VkCommandBuffer cmd();
+ 
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-12 12:00:00.000000000 +0000
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-12 12:00:00.000000000 +0000
+@@ -1682,6 +1682,24 @@
+             m_hfRaster3 = false;
+         else if (hr && std::strcmp(hr, "cover") == 0)
+             m_hfRaster4 = false;
++        // ER-437: a raster whose pipelines the device cannot have (subgroup ballot or shuffle missing) is not used: the next
++        // older one that exists is, every one the same picture; with none of them, soft float
++        if (m_arithHf && !VkHost::dryRun())
++        {
++            const auto exists = [this] { return m_vk.hasPipe(hfPipe(1u)) && m_vk.hasPipe(hfPipe(2u)); };
++            const bool asked = exists();
++            if (!exists())
++                m_hfRaster4 = false; // gs_tile_hf3
++            if (!exists())
++                m_hfRaster3 = false; // gs_tile_hf2
++            if (!exists())
++                m_hfRaster2 = false; // gs_tile_hf
++            if (!exists())
++                m_arithHf = false;
++            if (!asked)
++                log += std::string("[er437] the HF tile raster chosen needs subgroup operations this device lacks: ") +
++                       (!m_arithHf ? "soft float" : !m_hfRaster2 ? "gs_tile_hf" : !m_hfRaster3 ? "gs_tile_hf2" : "gs_tile_hf3") + " instead\n";
++        }
+         log += std::string("[er324] HF tile raster: ") +
+                (!m_hfRaster2 ? "gs_tile_hf (ER-281's walk)"
+                              : (!m_hfRaster3 ? "gs_tile_hf2 (ballot walk of the list)"

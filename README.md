@@ -131,7 +131,10 @@ hardware-float tile raster (`hf`); both are proven bit-identical to Software (re
 | `PS2X_VU1_HOMES` | unset or `1` | on the tight path, the VU1 programs' `runHomes` (the default, ER-379) |
 | | `0` | ER-378's `runTight`, the same results |
 
-If the Hardware renderer cannot start (no Vulkan 1.3 device, a start-up self-test difference) or loses its device
+A graphics card without Vulkan's subgroup ballot or shuffle operations gets the older, slower tile raster (the same picture,
+ER-437); the log names what is missing.
+
+If the Hardware renderer cannot start (no Vulkan 1.3 device, no subgroup arithmetic, a start-up self-test difference) or loses its device
 during the run, the game falls back to Software and says so in its log. The start-up log line `[er277] renderer: ...`
 and the window title (`Eternal Ring | Hardware (HF) | 60 FPS (VBlank 60)`) name the renderer and arithmetic in use.
 The offline tools (`er142_gs_replay`, `er276_gs_fuzz`) keep Software as their default, so they never start GPU work

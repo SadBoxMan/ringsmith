@@ -7927,3 +7927,72 @@ raster, no file in common) came in afterwards, and the rows below them ran with 
 - Outside git, `C:\rs\recomp\work_er384\`: `base\` (the files before), `out_old\`, `out_new\` (generated code), `scripts\` (the edits; `er384_run.ps1`;
   `proof_movie.py`, `movies.py`, `cost.py`; the temporary key presser `er384_keys.py`, not in the patch), `iop_tests\`, `logs\`,
   `notes\for_S3_ER386.md`; recordings (disc audio) in `E:\Claude\Project Ringsmith\captures\audio\`.
+
+## 69. ER-437: the Hardware renderer checks the device's subgroup operations (ER-420 follow-up) (Sat 12 Dec 2026)
+
+Written by ER-437 (Opus 5.5, high, Ultracode off; in ER-420's session), Sat 12 Dec 2026, 15:13 to 15:45 Eastern. Question
+(DISP-14, reading patch 49): the tile rasters use subgroup arithmetic, ballot and shuffle, but nothing asks the graphics card
+whether it has them; another player's card may not.
+
+**Short answer: it asks now, and steps down.** Without ballot or shuffle the renderer uses ER-281's raster (`gs_tile_hf`),
+the same picture, slower; without basic or arithmetic, which every tile raster needs, the game uses Software. This
+machine's card has all of them, so its raster does not change. Each case was forced here: 322 replays equal to Software.
+
+### 69.1 What each shader needs (read from its SPIR-V)
+
+| Shaders | Subgroup operations |
+|---|---|
+| `gs_tile` (soft float), `gs_tile_hf` (ER-281), `gs_hftest` | basic, arithmetic |
+| `gs_tile_hf2`, `gs_tile_hf3`, `gs_tile_hf4` (ER-324, ER-348, ER-420) | basic, arithmetic, ballot, shuffle |
+| the other 13 modules | none |
+
+### 69.2 The change (patch 52)
+
+- `er277_vk.cpp`, start-up: the device's subgroup operations in compute shaders (`VkPhysicalDeviceVulkan11Properties`) are
+  read and logged (`[er437] subgroup operations ...`). Each module's needs come from its own OpCapability lines, so a later
+  shader is covered without a list to keep. A module that needs a missing one is not created, and the log says so. If
+  `gs_tile` cannot be made the Hardware renderer does not start and says why (the existing way to Software).
+- `gs_gpu_backend.cpp`: if the HF raster chosen has no pipelines, the next older one that exists is used
+  (`gs_tile_hf4`, `hf3`, `hf2`, `gs_tile_hf`), with a log line.
+- `PS2X_GS_HW_SUBGROUP_WITHOUT=<basic,arithmetic,ballot,shuffle>` (diagnostic, Unofficial name): as if the device lacked them.
+
+### 69.3 Proofs (15:14-15:43)
+
+| Case (forced on this card) | Not created | Raster / renderer | Replay matrix against Software |
+|---|---|---|---|
+| nothing missing | 0 | `gs_tile_hf4` / Hardware | 92 of 92 equal (GS thread 1 / check) |
+| shuffle missing | 6 | `gs_tile_hf` / Hardware | 138 of 138 equal (0 / 1 / check) |
+| ballot missing | 6 | `gs_tile_hf` / Hardware | 46 of 46 equal (1) |
+| ballot and shuffle missing | 6 | `gs_tile_hf` / Hardware | one capture, equal |
+| arithmetic missing | - | Software, with the reason in the log | 46 of 46 equal (1) |
+| basic missing | - | Software, with the reason in the log | one capture, equal |
+
+Check mode 0 mismatches. Fuzzer: 18,000 steps, 0 differences (seed 4371 nothing missing, 4372 shuffle, 4373 ballot and
+shuffle). A separate reading of the 24 modules (capabilities and the subgroup instructions used; `needs.py`) names the same
+modules as the host's "not created" lines in the four cases where the renderer starts. Watchdog proven 15:14:20; 0
+`nvlddmkm` events.
+
+### 69.4 What the fall-back costs (this card; raster / GPU ms, three rounds, minima, the same end VRAM)
+
+| Capture | all operations | without shuffle |
+|---|---|---|
+| Worshipping Area | 3.19 / 8.04 | 15.88 / 20.94 |
+| ER-270 beach 6 | 1.04 / 3.69 | 11.62 / 14.26 |
+| ER-141 corridor | 2.04 / 5.08 | 7.71 / 10.96 |
+| cutscene (ship) | 2.65 / 5.63 | 13.15 / 16.12 |
+| beach (ER-276) | 4.22 / 7.53 | 12.28 / 15.78 |
+| ER-280 cutscene 1 | 3.27 / 6.83 | 9.06 / 12.57 |
+
+### 69.5 Not verified / Unofficial
+
+- **Not verified**: any other graphics card. The missing operations are pretended here: the step-down is proven, a real card
+  without them is not. No live run.
+- **Not covered**: the rasters of patches 37, 48 and 49 also expect every lane of a subgroup to be active (256 pixels per
+  workgroup, subgroup sizes that are powers of two). Vulkan does not promise full subgroups unless asked; the start-up
+  self-test would catch a wrong picture only where its primitives show it.
+- **Unofficial**: `PS2X_GS_HW_SUBGROUP_WITHOUT`, the `[er437]` lines.
+
+### 69.6 Files
+
+- Recomp: `patches/er437_gs_subgroup_check.patch`, `patches/README.md` row 52, this section.
+- Patch 52's files: `src/lib/gs/gpu/er277_vk.h`, `er277_vk.cpp`, `gs_gpu_backend.cpp`. Outside git: `C:\rs\recomp\work_er437\`.
