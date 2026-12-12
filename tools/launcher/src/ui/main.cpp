@@ -105,12 +105,15 @@ void applyStyle(const App &a)
     s.WindowBorderSize = 0;
     s.FramePadding = ImVec2(10, 6);
     s.ItemSpacing = ImVec2(10, 8);
+    s.CellPadding = ImVec2(0, 6);
     s.FrameRounding = s.PopupRounding = s.ChildRounding = s.GrabRounding = a.theme.rounding;
     s.ScaleAllSizes(a.scale);
     ImVec4 *c = s.Colors;
     const ImVec4 clear(0, 0, 0, 0);
     c[ImGuiCol_WindowBg] = a.background.id ? clear : colour(a, Background);
-    c[ImGuiCol_ChildBg] = clear;
+    c[ImGuiCol_ChildBg] = c[ImGuiCol_ScrollbarBg] = clear;
+    c[ImGuiCol_ScrollbarGrab] = colour(a, Control);
+    c[ImGuiCol_ScrollbarGrabHovered] = c[ImGuiCol_ScrollbarGrabActive] = colour(a, ControlHover);
     c[ImGuiCol_PopupBg] = c[ImGuiCol_TableHeaderBg] = colour(a, Panel);
     c[ImGuiCol_Text] = colour(a, Text);
     c[ImGuiCol_TextDisabled] = colour(a, DimText);
@@ -228,6 +231,7 @@ void settingRow(App &a, const Row &r)
         ImGui::TextDisabled("Set to \"%s\" by %s, outside the launcher", outside->c_str(), s.variable);
     else if (!r.help.empty())
     {
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - a.px(4)); // closer to its own control than to the next
         ImGui::PushStyleColor(ImGuiCol_Text, colour(a, DimText));
         ImGui::TextWrapped("%s", r.help.c_str());
         ImGui::PopStyleColor();
@@ -339,7 +343,7 @@ void filesPage(App &a)
     }
     if (a.ready.files.empty())
         ImGui::TextWrapped("Complete: the US release, SLUS-20015.");
-    else
+    else if (!folder.empty()) // with none chosen the line above already says so
         for (const Finding &f : a.ready.files)
             warning(a, f.message);
     ImGui::TextDisabled("The port comes without the game. You need the files of your own US disc.");
@@ -383,8 +387,10 @@ void crashPage(App &a)
         ImGui::PushID(i);
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(c.time.c_str());
         ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
         ImGui::TextWrapped("%s", c.reason.c_str());
         ImGui::TableNextColumn();
         if (ImGui::Button("Open"))
@@ -454,7 +460,7 @@ void draw(App &a)
         rlImGuiImageSize(&a.logo, static_cast<int>(static_cast<float>(a.logo.width) * titleHeight / static_cast<float>(a.logo.height)), static_cast<int>(titleHeight));
         ImGui::SameLine();
     }
-    ImGui::PushFont(a.titleFont, 0.0f);
+    ImGui::PushFont(a.titleFont, a.theme.titleSize * a.scale);
     ImGui::TextUnformatted(a.theme.title.c_str());
     ImGui::PopFont();
 
