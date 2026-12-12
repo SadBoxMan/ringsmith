@@ -7803,3 +7803,127 @@ next GPU lever there is the copies (ER-325), then the pass budget (ER-422). Not 
 - Outside git, `C:\rs\recomp\work_er420\`: `a\` (the four files before), `hf4\` (v1-v4 and the final shader), `scripts\`,
   `var\`, `spv\`, `neg\` (plants, the cull check), `results\`, `logs\`, `fuzz_logs\`, `matrix_sw.txt`, `matrix_hw.txt`,
   `fuzz_campaign.txt`, `optest_full.txt`, `ctr\` (the counters exe for the live run; never shipped).
+
+## 67. ER-384: sound S1, movie sound and the IOP memory fix (sound_design.md) (Sat 12 Dec 2026)
+
+Written by ER-384 (Opus 5.5, high, Ultracode off), Sat 12 Dec 2026, 13:53 to 15:39 (the listening run still to come) Eastern. Question (`sound_design.md` section 7,
+card S1): free and reuse IOP memory (B4), give the port a minimal sound chip with real PCM timing, and let the movies use
+the shipped remote-sound code.
+
+**Short answer: movies have sound, and it is the disc's, sample for sample.** With `PS2X_AUDIO=1` the opening movie and the
+attract loop's demo movie play their PCM track times the volumes the game sets; a recording of the demo movie (2,769,920 stereo
+samples) equals that with no difference. Nothing changes for muted runs except the memory fix.
+- **B4 was worse than predicted.** Not only music banks failed: after the first movie the game's own system bank (694 KB)
+  no longer fitted either, and by the fourth cycle the movies' sound buffer failed too. Now the heap returns to the same state
+  after every movie, and a music bank loads in the game (67.1).
+- **A third fault had to be fixed, in the movie demuxer.** The HLE threw away audio packets the game had no room for; with
+  sound played at its real rate that turned the track into noise after 1.5 s (67.4).
+- **The Agetec logo movie is silent on the disc**: its whole PCM track is zeros. There is nothing to hear there.
+
+### 67.1 B4: IOP memory is freed and reused
+
+- `sceSifFreeIopHeap@0x001D3378` is bound (`make_configs.py`, `EXTRA_STUBS`): the analyzer had bound init and alloc only, and
+  the shipped free returned at once because the bound init never sets its "ready" flag.
+- `IopMemory::allocate` takes the lowest block that fits (it only moved forward); `QueryMaxFreeMemSize` and
+  `QueryTotalFreeMemSize` answer from the real block list.
+- `PS2X_IOP_FREE=0` runs the original of both. `PS2X_IOP_HEAP_LOG=1` prints every request.
+
+| Request (headless, Software) | `PS2X_IOP_FREE=0` | fixed |
+|---|---|---|
+| System bank at boot, 0xAD7F0 bytes | fits | fits, freed after its upload |
+| System bank again, after the first movie | **fails** (0xC610 left) | fits, the same address |
+| Movie buffer, 0x6000, fourth movie | **fails** | fits |
+| CONTINUE to Cliff Forest: effect bank 0x35DF0 | never asked for: its header (0xBD0) fails | fits |
+| CONTINUE to Cliff Forest: **music bank 0xB3B60** and its sequence | **fails**: its header fails | **fits**; MODMIDI then checks the sequence's chunks |
+
+The design's fear that a scripted music change waits for ever was not tested: no such script was run.
+
+### 67.2 The chip (new `ps2xIOP/src/emulator/core/iop_spu2.h` / `.cpp`)
+
+| Part | What |
+|---|---|
+| Registers | 16 bits wide, 0x1F900000-0x1F900FFF, and the two DMA channels (0x1F8010C0, 0x1F801500) |
+| Clock | one sample per 768 IOP cycles. Every register access, DMA access and event brings the chip up to date first, so results do not depend on when the host looks |
+| PCM input ("AutoDMA") | per core a buffer of two 256-sample halves, read round and round; when the mixer enters one half the other is filled by DMA (1,024 bytes: 256 left, then 256 right). MADR moves with it: that is the play position the game reads |
+| End of a transfer | interrupt 0x24 / 0x28; LIBSD's own handler starts the other half of the ring |
+| Reset and status | status clears when the core is off or no transfer is selected, so LIBSD's reset no longer times out (no `SPU:T/O`) |
+| Mixer | input volume, mixer gates, core 0's main volume, through core 1's external input, core 1's main volume; 16-bit clamps |
+| Ordinary sound DMA | timed as before, data dropped (S3) |
+| Out | `IopHost::audioSamples`; the host keeps about 60 ms in a lock-free ring read by raylib's audio callback, which runs up to 0.5% fast or slow to stay there |
+
+**The IOP clock had to be corrected for this.** An RPC or a module start runs its instructions at once, outside the IOP's time
+slices, and each used to push the IOP clock ahead of the console's for good. With the chip on that time is taken out of the
+next slices. The sound card confirms the rate: through the 62 s opening movie the ring stayed between 47 and 58 ms with no stretching.
+
+### 67.3 `sceSdRemote` as shipped
+
+`sceSdRemoteInit` / `sceSdTransToIOP` / `sceSdRemote` (0x001E2788, 0x001E2850, 0x001E28D0) are recompiled (`DROP_STUBS`), so the
+player's commands reach the disc's SDRDRV and LIBSD. Without the chip they get the HLE versions back at start-up (a game
+override in `Stubs/Audio.cpp`), because the real ones need a chip that answers.
+
+**Regenerated code:** the old config reproduces tree 2's generated files byte for byte; the new one changes
+`func_001D3378`, `func_001E2788`, `func_001E2850`, `func_001E28D0`, `register_functions.cpp` and `ps2_recompiled_stubs.h`, nothing else.
+Every tree needs these six files with the patch. They are game-derived and outside git, in `C:\rs\recomp\work_er384\out_new\`: the
+four functions and `register_functions.cpp` go into `ps2xRuntime\src\runner`, `ps2_recompiled_stubs.h` into `ps2xRuntime\include`.
+Tree 2 has them; ER-420 and ER-429 put them into trees 1 and 3.
+
+### 67.4 The demuxer dropped packets
+
+The player copies an audio packet only if its 48 KB ring has room, and returns 0 if not. The shipped libmpeg
+(`func_001DAD18`, C in our decomp) then stops and returns the bytes up to the last accepted packet, so the game offers the rest
+again. The HLE took everything and ignored the answer. While the play position was invented nobody could notice. Now the HLE
+keeps refused packets and reports what the shipped code reports. On with the chip only (`PS2X_MPEG_CB_RESULT` decides by hand):
+with the invented position the movies would starve.
+
+### 67.5 Proofs
+
+Tree 2, Software renderer, hands off, console hidden. The first three rows ran on patches 1-48 plus this card; patch 49 (the GPU
+raster, no file in common) came in afterwards, and the rows below them ran with it.
+
+| Proof | Result |
+|---|---|
+| Recording against the disc (F_on, 10 minutes; `proof_movie.py` takes the PCM out of the `.PSS`, applies the logged volumes and compares) | `ERDEMO.PSS` three times in full: **2,769,920 stereo samples each, 0 differ**. `EROPEN.PSS` three times in full: equal up to 62.58-62.59 s, then 1,750 to 1,877 samples of the ring repeating (67.7); a fourth, cut off by the end of the run: 834,624, 0 differ. `AGETEC.PSS` seven times: silent on the disc, silent here. Outside movies: no sample other than 0 |
+| ER-335's hands-off test (the same run) | 13 movies ended in 10 minutes; every ring given back; **no PCM block late**; no `SPU:T/O` |
+| ER-335's skip test (Start at 17 to 73 s, ten runs) | 10 of 10: the movie and its sound stop, the title follows |
+| Sound card open, volume 0 (90 s) | 0 gaps; ring 47-58 ms while the movie plays |
+| Known-answer tests (`ps2_iop_spu2_tests`) | 6 of 6: heap reuse, registers and reset, DMA timing, the paced PCM ring on each core against computed samples, an interrupt found by a register read. With `PS2X_IOP_FREE=0` the heap test fails, as it must. Upstream's four IOP test programs pass with the chip off and on |
+| Muted run, chip off | 5 minutes on the patch-49 build: seven movies, seven rings taken and given back; the sound model is the original (its `SPU:T/O` lines are there too) |
+| NEWGAME's story movie (`TEXT0.PSS`) | 114 s, 5,470,464 stereo samples, **0 differ**; the game goes on into the boat scene |
+| Frame cost | Standing in Cliff Forest (game-thread CPU per VBlank, medians of 28 s, two pairs in turn): off 2.754 and 3.103 ms, on 2.758 and 3.063 ms. No measurable cost; the runs differ among themselves by 0.35 ms. The chip alone: 1.1 ms per second of sound while a movie plays (0.02 ms per frame), 0.1 ms otherwise. Movies: not comparable, the player spins on the game thread in both |
+| LuciDin's ears | still to come |
+
+### 67.6 Switches
+
+| Variable | Value | Effect |
+|---|---|---|
+| `PS2X_AUDIO` | unset or `0` | muted, and the original sound model (no chip): as before |
+| | `1` | the chip, the shipped `sceSdRemote`, and the sound card |
+| `PS2X_SPU2` | `1` / `0` | the chip on without a sound card / off whatever else is set |
+| `PS2X_AUDIO_WAV` | a file | records the chip's exact output (turns the chip on) |
+| `PS2X_AUDIO_BUFFER_MS`, `PS2X_AUDIO_VOLUME` | 60; percent | the ring's size; the volume of what is heard, not of the recording |
+| `PS2X_IOP_FREE` | `0` | B4's original behaviour |
+| `PS2X_MPEG_CB_RESULT` | `0` / `1` | 67.4 off / on |
+| `PS2X_SPU2_LOG`, `PS2X_SPU2_PROF`, `PS2X_IOP_HEAP_LOG` | `1` | logs |
+
+### 67.7 Not verified / Unconfirmed / Unofficial
+
+- **No comparison with a console or PCSX2.** The proof is against the disc's data and our own arithmetic.
+- **Unconfirmed:** rounding down after each volume (each 0x7FFF step costs one unit on half the samples); the 256 to 512 samples
+  (up to 11 ms) before the first block is heard; that the input falls silent when it is switched off (the game mutes first);
+  the meaning of status bit 7; core 0's main volume coming before core 1's input.
+- **The last 44 ms of the opening movie repeat the ring** (peak 99 of 32,768): the player refills its buffer only while it
+  asks for pictures, and mutes a little after the last one. The console's player is the same code, but its exact tail is unknown.
+- **After a Start skip** the ring repeats for about 50 ms before the mute, there at the music's own level (measured in one skip). The
+  same shipped code as above; whether the console does it as long is unknown.
+- Main volume sweeps are asked for when the driver closes (0xFFFF, then 0): not modelled, reported once (S5).
+- Not run: the Hardware renderer; the ending's movie (`STAFF.PSS`); NEWGAME's second story movie (`TEXT1.PSS`); voice lines.
+- **Unofficial:** "held" packets, the switch names, the run tags.
+
+### 67.8 Files
+
+- Patch 50 is made on top of patch 49. Applied to copies of tree 1's files (patches 1-49) it gives tree 2's 19 files byte for byte.
+
+- Recomp: `patches/er384_sound_s1.patch` and its README row (50), `tools/recomp/make_configs.py`, `README.md` (sound settings), this section.
+- Outside git, `C:\rs\recomp\work_er384\`: `base\` (the files before), `out_old\`, `out_new\` (generated code), `scripts\` (the edits; `er384_run.ps1`;
+  `proof_movie.py`, `movies.py`, `cost.py`; the temporary key presser `er384_keys.py`, not in the patch), `iop_tests\`, `logs\`,
+  `notes\for_S3_ER386.md`; recordings (disc audio) in `E:\Claude\Project Ringsmith\captures\audio\`.

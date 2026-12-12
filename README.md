@@ -137,6 +137,21 @@ and the window title (`Eternal Ring | Hardware (HF) | 60 FPS (VBlank 60)`) name 
 The offline tools (`er142_gs_replay`, `er276_gs_fuzz`) keep Software as their default, so they never start GPU work
 unless asked. The live-run script `tools/recomp/run_live.ps1` takes `-Renderer software` and `-Arith sf`.
 
+## Sound settings (ER-384, Sat 12 Dec 2026)
+
+Movies have sound (`docs/sound_design.md`, S1); voice lines, music and effects are still to come. Sound is off unless asked
+for; whether it becomes the default is not decided.
+
+| Environment variable | Value | Effect |
+|---|---|---|
+| `PS2X_AUDIO` | unset or `0` | muted, with the original sound model |
+| | `1` | the sound chip and the sound card (`run_live.ps1 -Sound`) |
+| `PS2X_SPU2` | `1` / `0` | the sound chip without a sound card / off whatever else is set |
+| `PS2X_AUDIO_WAV` | a file | records the chip's exact output; turns the chip on (disc audio: never into git) |
+| `PS2X_AUDIO_VOLUME`, `PS2X_AUDIO_BUFFER_MS` | 0 to 100; 10 to 500 (60) | volume of what is heard; output buffer |
+| `PS2X_IOP_FREE` | unset or `1` | IOP memory is freed and reused (the default) |
+| | `0` | the original: nothing is ever freed |
+
 ## Licence
 
 GPL-3.0 (see `LICENSE`), the licence of PS2Recomp, whose runtime the port links and patches (decided by the project

@@ -12,6 +12,10 @@ import pathlib, sys
 EXTRA_STUBS = [
     'sceMpegIsEnd@0x001DBC30',           # lw v1,0x40(a0); lw v0,0(v1): returns sys[0]
     'sceMpegIsRefBuffEmpty@0x001DBC40',  # lw v1,0x40(a0); lw v0,4(v1); sltiu v0,v0,1: returns sys[1] == 0
+    # ER-384: the SDK's IOP heap free. The analyzer bound init and alloc (0x001D3278, 0x001D3308) but not this one;
+    # the shipped code tests a "heap ready" flag that only the shipped init sets, so it returned at once and no IOP
+    # memory was ever freed (docs/sound_design.md 3.3, docs/recomp_spike.md section 67). PS2X_IOP_FREE=0: as before.
+    'sceSifFreeIopHeap@0x001D3378',
 ]
 
 # ER-074: analyzer stubs left out, so the shipped code is recompiled instead (as shipped first). The runtime's
@@ -38,6 +42,12 @@ DROP_STUBS = [
     'sceVu0RotMatrixX@0x001D7778',         # (25)   9th-order sine series on pi/2 -+ angle and sqrt(1 - sin^2), valid
     'sceVu0RotMatrixY@0x001D7820',         # (27)   for |angle| <= pi; the HLE uses std::cos / std::sin
     'sceVu0RotMatrix@0x001D78C8',          # (0) Z, then Y, then X through the three above
+    # ER-384: "remote libsd", through which the movie player sets volumes, starts its sound and asks for the play
+    # position. The HLE drops the volumes and invents the position; the shipped code calls the disc's own SDRDRV /
+    # LIBSD on the IOP (docs/recomp_spike.md section 67). The HLE stays reachable at run time (PS2X_SPU2=0).
+    'sceSdRemoteInit@0x001E2788',
+    'sceSdTransToIOP@0x001E2850',
+    'sceSdRemote@0x001E28D0',
 ]
 # The three clip functions (sceVu0ClipScreen / ClipScreen3 / ClipAll) also differ, but their shipped code reads
 # the VU0 sticky status flags, which PS2Recomp's macro-mode vsub never sets; they stay bound to handlers rewritten
