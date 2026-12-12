@@ -7837,7 +7837,7 @@ next GPU lever there is the copies (ER-325), then the pass budget (ER-422). Not 
 
 ## 67. ER-384: sound S1, movie sound and the IOP memory fix (sound_design.md) (Sat 12 Dec 2026)
 
-Written by ER-384 (Opus 5.5, high, Ultracode off), Sat 12 Dec 2026, 13:53 to 15:39 (the listening run still to come) Eastern. Question (`sound_design.md` section 7,
+Written by ER-384 (Opus 5.5, high, Ultracode off), Sat 12 Dec 2026, 13:53 to 17:56 Eastern. Question (`sound_design.md` section 7,
 card S1): free and reuse IOP memory (B4), give the port a minimal sound chip with real PCM timing, and let the movies use
 the shipped remote-sound code.
 
@@ -7921,7 +7921,7 @@ raster, no file in common) came in afterwards, and the rows below them ran with 
 | Muted run, chip off | 5 minutes on the patch-49 build: seven movies, seven rings taken and given back; the sound model is the original (its `SPU:T/O` lines are there too) |
 | NEWGAME's story movie (`TEXT0.PSS`) | 114 s, 5,470,464 stereo samples, **0 differ**; the game goes on into the boat scene |
 | Frame cost | Standing in Cliff Forest (game-thread CPU per VBlank, medians of 28 s, two pairs in turn): off 2.754 and 3.103 ms, on 2.758 and 3.063 ms. No measurable cost; the runs differ among themselves by 0.35 ms. The chip alone: 1.1 ms per second of sound while a movie plays (0.02 ms per frame), 0.1 ms otherwise. Movies: not comparable, the player spins on the game thread in both |
-| LuciDin's ears | still to come |
+| LuciDin's ears (L1, 17:37, build tree 2 with patches 1-50, 52 and 56, Software, the opening movie) | **"Sound right and in sync"**. No gap at the sound card; the run's recording equals the disc as above |
 
 ### 67.6 Switches
 
@@ -7978,11 +7978,14 @@ writes to a USB hard disk).
 | VBlanks per second, Cliff Forest, 30-49 FPS in Software | 59.97 | 59.93 |
 | the same, NEWGAME's boat scene, 17-19 FPS in Software | 59.93 | **59.45** |
 
-- **Open: many stalls in one movie still repeat the ring.** Each costs the game's own player about one picture. Letting late pictures
-  catch up in `sceMpegGetPicture`, and a limit of 33 ms, were tried and did not help; neither was kept.
-- **Open: picture against sound after a stall is not measured on the screen.** The sound keeps its place. The port then hands every later
-  picture to the player one frame (33 ms) late for good (the old limit: 100 ms after a 100 ms stall, 234 ms after one of 250 ms). The
-  player keeps a queue of finished pictures, so this may not show until several stalls have used it up.
+- **Open (S6): each stall leaves the picture one frame (33 ms) behind the sound until the movie ends.** The sound keeps its place. Six
+  stalls of 100 ms made the opening 0.2 s longer, and 250 ms ones no more than that. After about ten the stored sound runs out and the
+  ring repeats once, then at about every fourth stall.
+- **Where the frame is lost:** not in the handing over. Three ways were measured with the player's own queue and its counter of missed
+  pictures: the HLE's schedule as it is, late pictures catching up, and no schedule at all (as the shipped library). In all three the
+  queue holds 4 of 5 pictures before and after every stall and the counter stays at 0. So the player's display step
+  (`func_001C6E30`, run at each VBlank) loses the time itself, probably because the caught-up VBlanks arrive in one burst
+  (**Unconfirmed**). None of the changes was kept, nor a limit of 33 ms, which did not help either.
 - **The price:** in a scene below about 20 FPS the game's clock runs 0.8% slow with the chip on. For S6, with the output buffer.
 - **What is heard** (two planted stalls in the opening, sound card at volume 0): 50 ms, nothing; 100 ms, one gap of 51 and 57 ms;
   250 ms, one gap of 200 and 209 ms. The sound then goes on where it stopped. With the old limit the gaps are 40 to 191 ms, and
