@@ -50,6 +50,7 @@ Details and every measurement: `docs/recomp_spike.md`.
 | `docs/vu1_recomp_design.md` | the design for recompiling the game's VU1 microprograms (ER-139) |
 | `docs/gs_compute_design.md` | the design for the Hardware rendering mode: an exact compute-shader GS renderer (ER-144) |
 | `docs/controls.md` | controllers: the game's pad code, the pad mapping and options (ER-178) |
+| `docs/input_design.md` | the design for keyboard, mouse with free-look, stick controls and rebinding (ER-419) |
 | `LICENSE` | GPL-3.0 |
 
 ## What it needs from the decomp repository
