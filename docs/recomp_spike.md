@@ -7681,3 +7681,125 @@ looked into (outside the game, Unconfirmed); only its first standing stretch is 
   the profile or the view accounts for 15.2 against spike 63's 16.6 ms.
 - **Unofficial**: `PS2X_GS_HW_HFRASTER=ballot`, "coverage test first", `gs_tile_hf3`, the variant and plant names, the
   run tags M1 / L1 / A1 / B1 / K1 / T1 / T2.
+
+## 66. ER-420: the HF raster, part 2: each lane on its own pixel's entries, and an exact corner cull (ER-348 follow-up) (Sat 12 Dec 2026)
+
+Written by ER-420 (Opus 5.5, high, Ultracode off), Sat 12 Dec 2026, 13:52 to 15:10
+Eastern (offline part). Question (spike 65.6): after
+patch 48 the subgroup-entries that draw carry 13.4 covered lanes of 32; let the lanes work on different, pixel-disjoint
+entries at once, bit-exact, after estimating the saving.
+
+**Short answer: it pays, and the larger gain was somewhere else.** Lane packing halves the body runs (61,536 -> 33,231 on
+the Worshipping Area capture) and takes the raster from 8.35 to 6.30 ms. With the bodies packed, most of what was left was
+the coverage walk: one entry after another, each waiting for its own record loads. Fetching a window's 32 entries at once
+and dropping the entries that cannot cover a pixel by an exact corner test takes the raster to 3.20 ms. Six captures: raster
+40.5 -> 16.2 ms (-60 %), GPU 61.4 -> 37.1 ms (-40 %), the same end VRAM. **Live numbers (Worshipping Area,
+the opening's first view, the beach after the opening) are still to come.**
+
+### 66.1 The estimate (counters on ER-348's capture, late-loaded shaders, the same end VRAM)
+
+| Body runs (subgroup iterations) per frame | Count |
+|---|---|
+| patch 48: one entry at a time | 61,536 |
+| each lane its own entries, window of 32 list entries | 33,231 |
+| window of 128 / 256 / the whole list | 30,346 / 29,730 / 29,439 |
+| floor: covered pairs / 32 | 25,825 |
+
+The window of 32 (one bit per entry in a word, one entry per lane) takes most of it, so it was kept.
+
+### 66.2 The steps (the same capture; interleaved rounds, minima; D = diagnostic, wrong pixels)
+
+| Variant | Raster ms | GPU ms |
+|---|---|---|
+| patch 48 (`gs_tile_hf3`) | 8.35 | 13.15 |
+| v1: bodies per lane | 6.30-6.32 | 11.08-11.10 |
+| D: v1 without the bodies (the coverage walk alone) | 4.74-4.76 | 9.50 |
+| D: the box loads and the ballot only / no list at all | 0.63 / 0.32 | 5.37 / 5.08 |
+| v2: the coverage tests per lane too (loads diverge) | 7.08 | 11.84 |
+| v3: the window's operands fetched by 32 lanes at once, then shuffled | 4.59 | 9.35 |
+| **v4: v3 with the corner cull (patch 49)** | **3.20** | **7.99** |
+
+A dispatch has about 17 tiles here, so few subgroups run at once and each one's chain of loads sets the time (a reading
+from these rows, Unconfirmed by a GPU profiler). 187,991 subgroup-entries meet the rectangle; 77,799 are left after the
+cull (61,536 cover a pixel). Registers 128, as before.
+
+### 66.3 The change (patch 49)
+
+- **`gs_tile_hf4.glsl`** (new, with `gs_tile_hf4_rte.comp` / `_rtz.comp`). Per window of 32 list entries: (1) each lane
+  fetches one entry's box and coverage operands; (2) the same lane tests that triangle at the corners of its box within the
+  subgroup's rectangle; (3) the entries left get patch 48's coverage test per pixel, operands by shuffle, and each lane
+  keeps a bit mask of the entries its pixel runs; (4) each lane runs ER-281's body for its own entries, lowest bit first.
+- **Why it is exact** (the shader's header has the full argument): a pixel stays with one lane, which runs its entries in
+  list order. The computed barycentrics are monotone in x and y because rounding keeps order, so the corners bound every
+  pixel; the cull is used only where the operands' range proves that no pixel could leave the hardware-float range. The
+  last-read key is stored for the subgroup's last reading primitive only, the one `gs_pass_aux.comp` looks at.
+- **Host**: pipelines `gs_tile_hf4_rte` / `_rtz`; `PS2X_GS_HW_HFRASTER` unset = `gs_tile_hf4`, `cover` = `gs_tile_hf3`,
+  `ballot` = `gs_tile_hf2`, `old` = `gs_tile_hf`. The 22 earlier modules keep their SHA-256.
+
+### 66.4 Proofs (12 Dec, 14:03-14:56)
+
+| Check | Result |
+|---|---|
+| Replay matrix, Software (46 captures x GS thread 0 / 1 / check) | 138 rows, all as ER-348's |
+| Replay matrix, Hardware | **184 of 184 equal to Software**: 138 `gs_tile_hf4`, 46 `cover` |
+| Fuzzer campaign (seeds 4201-4204, 4206-4210) | 79,000 steps, 0 differences (71,000 `gs_tile_hf4`, 8,000 `cover`) |
+| HF optest (seed 4202) | 66,244,509,696 cases, 0 mismatches |
+| Corner cull against the per-pixel test (variant CK: culled entries walked too), 46 captures | 0 entries wrongly dropped; with P1 planted the check fires on 6 of 6 |
+| Control: the real shader on the plants' seeds (4290, 4291, 4302, 4303) | 27,000 steps, 0 differences |
+
+| Planted error | Captures (6) | Fuzzer | Start-up self-test |
+|---|---|---|---|
+| P1 the cull uses the wrong corner | caught, 6 of 6 | caught (4290, 4291) | refuses |
+| P2 a lane runs its entries last first | caught, 6 of 6 | caught by 4291 (`--stack 40`), not by 4290 | refuses |
+| P3 the last-read key of the first primitive | not caught | caught by 4302 (`--runs 200`) and 4303 (`--stack 40`); not by 4290, 4291, 4301 | passes |
+| P4 a deferral does not end the lane's list | not caught (no deferred pixel in any capture) | caught by 4291, not by 4290 | passes |
+
+GPU safety: one GPU job at a time under the watchdog (proven 13:54:35); 0 `nvlddmkm` events, 0 `DEVICE_LOST`.
+
+### 66.5 Speed
+
+| Capture (raster / GPU ms; three interleaved rounds, minima; same end VRAM) | patch 48 | patch 49 |
+|---|---|---|
+| Worshipping Area (ER-348) | 8.37 / 13.52 | 3.20 / 8.07 |
+| ER-270 beach 6 | 5.97 / 8.60 | 1.05 / 3.68 |
+| ER-141 corridor | 4.31 / 7.62 | 2.06 / 5.08 |
+| cutscene (ship) | 7.45 / 10.42 | 2.66 / 5.65 |
+| beach (ER-276) | 8.18 / 11.51 | 4.01 / 7.84 |
+| ER-280 cutscene 1 | 6.22 / 9.72 | 3.27 / 6.75 |
+
+**Live: still to come.** Nothing is measured in gameplay yet: not Worshipping Area, not the opening's first view, not the
+beach after the opening (the two rows that settle ER-421, whether ER-417's readback change is still needed). L1 (12 Dec,
+15:02-15:06, Hardware HF, the counters exe) was started before LuciDin was ready and nobody drove it: it ran only the logos,
+movie, title and demo loop for 228 s, without a fault, and its numbers are not used. The run is prepared (`goplay.ps1
+-RasterAb 5:140`: patch 48's and patch 49's raster alternate every 5 s in the first 140 s, then patch 49's; `live.py`).
+
+L1's watchdog proof stopped every process named `ps2EntryRunner`, as the copies of earlier cards do, and so probably ended a
+run of ER-384 (discarded and repeated there). This card's copy now stops only its own game PID and tree 1's offline tools, and
+`goplay.ps1` does not launch while another game runs.
+
+### 66.6 What is left on the capture (patch 49, GPU 8.3 ms with the profile)
+
+Raster 3.17, copies into the pass buffer 2.68, CLUT loads 0.95, readback copies 0.59, copy into local memory 0.35 ms. The
+next GPU lever there is the copies (ER-325), then the pass budget (ER-422). Not started.
+
+### 66.7 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: every live number (Worshipping Area, the opening's first view, the beach), the live check mode;
+  `game_build2`. The deferral path is proven by the fuzzer only.
+- **Not checked by the host**: the rasters need subgroup ballot and arithmetic, `gs_tile_hf2` on also shuffle;
+  `er277_vk.cpp` does not ask the device for them.
+- **Unofficial**: `PS2X_GS_HW_HFRASTER=cover`, "corner cull", `gs_tile_hf4`, the variant and plant names.
+
+### 66.8 Files
+
+- Recomp: `patches/er420_gs_hf_lanes.patch` (+ `C:\rs\recomp\patches\`), `patches/README.md` row 49, `README.md` (the
+  raster's switch), this section.
+- The patch file's SHA-1 is `729578e8...`. DISP-14 approved it as `5feb9a13...`; the file was written again before the commit,
+  which changed the timestamps in its header lines only (both give the same seven files, byte for byte).
+- Patch 49's files (in `game_build\ps2xRuntime`): new `shaders/gs/gs_tile_hf4.glsl`, `gs_tile_hf4_rte.comp`,
+  `gs_tile_hf4_rtz.comp`; changed `CMakeLists.txt`, `src/lib/gs/gpu/gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`.
+- `game_build`: patch 49 applied, `ps2EntryRunner`, `er142_gs_replay`, `er276_gs_fuzz`, `er281_hf_optest` rebuilt (exe SHA-256
+  `cdd334c8...`; before `0557ecce...`). `game_build2`: not touched by this card (ER-384 applies it there).
+- Outside git, `C:\rs\recomp\work_er420\`: `a\` (the four files before), `hf4\` (v1-v4 and the final shader), `scripts\`,
+  `var\`, `spv\`, `neg\` (plants, the cull check), `results\`, `logs\`, `fuzz_logs\`, `matrix_sw.txt`, `matrix_hw.txt`,
+  `fuzz_campaign.txt`, `optest_full.txt`, `ctr\` (the counters exe for the live run; never shipped).

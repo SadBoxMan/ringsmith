@@ -116,6 +116,8 @@ hardware-float tile raster (`hf`); both are proven bit-identical to Software (re
 | | `software` | Software, the CPU renderer the proofs run against |
 | `PS2X_GS_HW_ARITH` (Hardware only) | unset or `hf` | hardware float where proven, soft float for the rest (the default) |
 | | `sf` | soft float throughout (much slower) |
+| `PS2X_GS_HW_HFRASTER` (Hardware with `hf` only) | unset | the fastest tile raster (the default, ER-420) |
+| | `cover` / `ballot` / `old` | the rasters before it (ER-348 / ER-324 / ER-281), the same picture |
 | `PS2X_GS_HW_HOST` (Hardware only) | unset or `new` | the GS thread's faster host code (the default, ER-316) |
 | | `old` | the original host code, the same picture |
 | `PS2X_VU1_BULK` | unset or `1` | the VU1 programs' packet transfers in bulk (the default, ER-377) |
