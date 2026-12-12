@@ -134,7 +134,8 @@ cannot be written (Program Files), the launcher says so and asks the player to m
 
 **Format.** UTF-8 INI: `[section]`, `key = value`, whole-line comments with `;`. A parser of about 150 lines, one
 source file used by both programs. JSON allows no comments and is easy to break by hand; TOML needs another library in
-the runtime. INI is enough for key lists too: `cross = X, Space`.
+the runtime. INI is enough for key lists too: `cross = X, Space`. Key names may
+contain dots (`walk.attack`, ER-419).
 
 ```ini
 ; Ringsmith settings. The launcher writes this file; you can also edit it by hand.
@@ -220,6 +221,11 @@ values into a new file (section 6, Q4), so a player can get a better first pictu
 **Recommendation: raylib + Dear ImGui.** It adds nothing new to the port's licences, and the settings code is written
 and tested once. WPF is the honest second choice if looks mattered more than one shared code base.
 
+**Decided: raylib + Dear ImGui** (LuciDin, 12 Dec 2026, "If raylib is best then so be it"). LuciDin will theme the
+launcher later with in-game assets and their own graphics. raylib suits that, since it draws like a game does.
+**In-game assets may not be shipped** (our rule), so a theme names them and the launcher reads them from the player's
+own files; only LuciDin's own graphics go in the theme folder. Which asset formats that needs is a later card.
+
 ### 4.2 The screen
 
 One window, about 760 x 520, usable with mouse, keyboard or pad.
@@ -251,28 +257,45 @@ One window, about 760 x 520, usable with mouse, keyboard or pad.
 - It redraws only on input, so it costs the GPU nothing while idle.
 - The word "ETERNAL RING" is plain text. No logo or art from the game is shipped.
 
-**Play** saves the file and starts the game hidden-console, with its log going to `logs\last_run.txt` (the run before
-is kept). The launcher hides, and closes when the game ends normally. If the game stops within a few seconds or ends
-with an error, the launcher comes back with the reason and an "Open log" button. If the log says Hardware fell back to
-Software, it tells the player why.
+**Play** saves the file, starts the game with its console hidden, and **closes the launcher** (LuciDin, 12 Dec 2026).
+
+**Crashes** (LuciDin, 12 Dec 2026): save a log, show a window that says briefly why the game crashed, and give the
+launcher a **Crash list** page to open old crash logs quickly.
+
+- Each crash gets a file in `crashes\`: date and time, the exit code in words, the last error line, the settings used,
+  then the game's log. The page lists them with Open, Open folder and Delete. The newest 20 are kept.
+- Normal exit is code 0 without an error line. The log must be read too: today the program also ends with code 0 when
+  the game's own thread stops on an error (`rt`, `run()`; `src/main.cpp`) **[R]**.
+- If the log says Hardware fell back to Software, the launcher says so at its next start.
+- **Who watches.** A sudden crash cannot report itself, so something must outlive the game: a separate tiny program,
+  `ringsmith_watch.exe`, with no window, no raylib and no OpenGL, asleep until the game ends. The launcher itself is
+  then really gone. **Decided: yes** (LuciDin, 12 Dec 2026, after ER-424's measurement with a stand-in for the game:
+  1.2 MB of its own memory, 6.6 MB counting shared Windows pages, 0.016 s of processor time in all, one thread, no
+  wake-up between 30 and 60 s). At the end of a run it reads the log, so it briefly needs as much memory as the log.
 
 ### 4.3 The player's game files
 
 No game data is shipped. The player points at their own copy:
 
-1. **A folder** with the disc's files, or a **disc drive**: the launcher looks for `SYSTEM.CNF` by itself on each drive.
-2. **An ISO image**: copied out into a folder (card L3).
+1. **Extracted:** a folder with the disc's files. The launcher can make it from a disc or an ISO image (about 1.3 GB,
+   card L3).
+2. **From the disc:** the game reads the disc drive, or an ISO image mounted as a drive (LuciDin, 12 Dec 2026: the
+   player's choice, if it keeps console speed; otherwise the launcher makes the player extract first).
 
-From a disc or an ISO the files are copied (about 1.3 GB), because the game writes its memory cards beside them.
+Running from a disc does not work today: the game writes its memory cards beside its own files (`rt:1083`), and a disc
+cannot be written. It needs a small patch (a save folder of its own) and a speed test against the extracted files: card
+W3. LuciDin expects slower loading and the same game speed. The second half needs the test: the disc reads
+happen inside the game's own call (`readCdSectors` in `Helpers/Support.h`) **[R]**, so a drive that spins up could also hold up the
+game for that moment **[U]**.
 
 | Check | Message if it fails |
 |---|---|
 | `SYSTEM.CNF` names `SLUS_200.15` | "This is another game, or another region. The port needs the US release (SLUS-20015)." |
-| `SLUS_200.15` has the right SHA-1 (`3bd68188...`, the decomp's pinned hash) | "The game's main file differs from the US release: modified or damaged." |
+| `SLUS_200.15` has the right SHA-1 (`6087a8ca...`, the `elf` line of the decomp's `tools/regress_baseline.txt`) | "The game's main file differs from the US release: modified or damaged." |
 | `ERDATA.BIN`, `VOICE\VOICEALL.ADX`, `IOPRP165.IMG`, the nine files in `IOP\` | a list of exactly what is missing |
 | the six `.PSS` movies | the same list |
 | sizes of the files above | "This file is incomplete: copy it again." |
-| the folder can be written | "The game saves here. Choose a folder you can write to, or let me copy the files." |
+| the folder can be written (extracted files) | "The game saves here. Choose a folder you can write to, or let me copy the files." |
 | the path is plain ASCII | the game's start-up reads its path in the system code page **[R]**, so other letters may fail **[U]**; say so until it is fixed |
 | the game program itself is there | "The game program was not found" with a button to point at it |
 
@@ -301,11 +324,12 @@ The dispatcher gave the ER numbers on Sat 12 Dec 2026 (L4 gets its codes later).
 
 | Card | What | Files | Done when | Size, model | Offline? |
 |---|---|---|---|---|---|
-| **L1 = ER-424. Launcher core** | settings file (read, write, versions, odd values), game-file checks, command that starts the game; a command-line test program | Recomp `tools/launcher/CMakeLists.txt`, `src/core/`, `tests/`, build script | tests pass for every row of both tables in 3 and 4.3, with made-up files; our own boot folder checks as complete, read only | 600-800 lines, 2-3 h, Opus medium | **yes, all** |
+| **L1 = ER-424. Launcher core** | settings file (read, write, versions, odd values), game-file checks, starting the game, the crash watcher and crash list (4.2); a command-line test program | Recomp `tools/launcher/CMakeLists.txt`, `src/core/`, `tests/`, build script | tests pass for every row of both tables in 3 and 4.3, with made-up files; our own boot folder checks as complete, read only; crash cases proven with a stand-in program; the watcher's memory and processor time measured for LuciDin | 600-800 lines, 2-3 h, Opus medium | **yes, all** |
 | **L2 = ER-425. Launcher window** | the screen, theme folder, Play, log and error handling. Until W1 is in, it passes today's existing variables (renderer, arithmetic, title) to the game | `src/ui/`, `theme/`, README | LuciDin picks each option, presses Play and sees it applied; closing and reopening keeps the choices; a missing file is named | 500-700 lines, 2-3 h, Opus medium | build and logic yes; its own window needs a moment of screen, the Play test a live run |
-| **W1 = ER-427. Window modes and the settings reader** | 2.1 and 3; the shared parser copied into the runtime; Esc by Q6 | `game_build`: new `er345_window.*`, `er345_settings.*`, hooks in `main.cpp`, `ps2_runtime.cpp`; `ps2_pad.cpp` (Alt+Enter, with ER-419); one patch | unset = same start-up log and same window place as before; a table of modes, both monitors, Alt+Enter, Alt+Tab, driven by LuciDin; a variable beats the file; scripts ignore the file | 400-500 lines, 3-4 h, Opus medium | build and reader tests yes; modes need live runs |
+| **W1 = ER-427. Window modes and the settings reader** | 2.1 and 3; the shared parser copied into the runtime | `game_build`: new `er345_window.*`, `er345_settings.*`, hooks in `main.cpp`, `ps2_runtime.cpp`; `ps2_pad.cpp` (Alt+Enter, with ER-419); one patch | unset = same start-up log and same window place as before; a table of modes, both monitors, Alt+Enter, Alt+Tab, driven by LuciDin; a variable beats the file; scripts ignore the file | 400-500 lines, 3-4 h, Opus medium | build and reader tests yes; modes need live runs |
 | **W2 = ER-428. Picture options** | 2.2 | `ps2_runtime.cpp`, `er345_window.*`; one patch | unset = the same presented picture; screenshots of each shape and filter; frame times with vsync off / on at one GPU-bound spot | 150-200 lines, 2-3 h, Opus medium | build yes; the rest live |
 | **L3 = ER-426. Read an ISO** | copy the files out of the player's ISO image or disc, with progress and a check | `src/core/iso.*` | files copied from LuciDin's own ISO equal `disc\extract` byte for byte | 250-350 lines, 1-2 h, Opus medium | **yes, all** |
+| **W3 (no code yet). Run from the disc** | a save folder apart from the game files; compare loading times and frame rate from disc, mounted ISO and extracted files | `ps2_runtime.cpp`, `main.cpp`; one patch; the launcher's file check | LuciDin sees the numbers and decides: allowed, or extract first | 60-100 lines, 2 h, Opus medium; needs a disc drive with LuciDin's disc | build yes; the test live |
 | **L4. Later pages** | Sound (after ER-389), Controls (after ER-419's cards), internal resolution (after ER-218) | `src/ui/`, `src/core/` | each applied in the game | small, with or right after those cards | partly |
 
 **Order.** L1, L2 and L3 need no build tree and can start at once, in that order (L3 only needs L1). W1 needs a build
@@ -318,17 +342,18 @@ another card measures frame times: take the slot for those minutes. Live Play te
 Library sources come from `C:\rs\recomp\PS2Recomp\out\rel\_deps`, read only, as the game builds do; the launcher builds
 into its own folder, `C:\rs\recomp\launcher_build`.
 
-## 6. Questions for LuciDin
+## 6. LuciDin's answers (Sat 12 Dec 2026, about 14:05-14:12 Eastern)
 
-| # | Question | Recommendation |
+| # | Question | Answer |
 |---|---|---|
-| Q1 | Toolkit: raylib + Dear ImGui, or WPF? | **raylib + Dear ImGui** |
-| Q2 | The form: one window with pages (4.2), closing itself while you play? | **yes** |
-| Q3 | Settings file beside the launcher (`ringsmith.ini`), or in your Windows user folder? | **beside the launcher** |
-| Q4 | What should a new player start with? Our tests keep today's window either way | **Windowed, 1280 x 960, 4:3, Crisp, vsync off** |
-| Q5 | Fullscreen: keep the desktop's resolution, or offer others? | **keep the desktop's** |
-| Q6 | What should Esc do? Today it closes the game at once and is also Circle | **never close the game; close with Alt+F4 or the window's X** |
-| Q7 | May the launcher copy the files out of the player's own ISO (L3)? | **yes** |
+| Q1 | Toolkit | raylib + Dear ImGui; in-game assets and LuciDin's own graphics later (4.1) |
+| Q2 | The form | one window with pages; it **closes when the game starts**; crash log, a short explanation window, and a Crash list page (4.2) |
+| Q2b | A small unseen program that watches for crashes | measure its resources first; measured by ER-424, then **yes** (about 14:30) |
+| Q3 | Settings file | beside the launcher |
+| Q4 | First start | Windowed, 1280 x 960, 4:3, Crisp, vsync off. **Widescreen is to be pursued** (passed to the dispatcher) |
+| Q5 | Fullscreen | the desktop's resolution |
+| Q6 | Esc | asked by ER-419 (`docs/input_design.md`) |
+| Q7 | ISO or disc | the player chooses: run from disc, or extracted. Test the speed first; if the disc is below console speed, extraction is required, with our extractor if needed (4.3, card W3) |
 
 ## 7. Not verified
 
@@ -339,4 +364,5 @@ into its own folder, `C:\rs\recomp\launcher_build`.
 - The exact TV shape of the picture (2.2).
 - Paths with non-ASCII letters.
 - Whether a pad alone keeps the screen awake.
+- Running from a disc; the crash window itself (the tests run the watcher without it).
 - Line counts and session times.
