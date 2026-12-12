@@ -7986,6 +7986,9 @@ writes to a USB hard disk).
   queue holds 4 of 5 pictures before and after every stall and the counter stays at 0. So the player's display step
   (`func_001C6E30`, run at each VBlank) loses the time itself, probably because the caught-up VBlanks arrive in one burst
   (**Unconfirmed**). None of the changes was kept, nor a limit of 33 ms, which did not help either.
+- **It happens without planted stalls on a busy PC.** In the closing check (final4, 17:57, other cards at work) four seconds of the
+  opening lost about 12 pictures between them (0.4 s) and the ring repeated once, at 46.4 s. The listening run and the two checks before
+  it lost none. Not tried, for S6: letting the game run between the caught-up VBlanks, or a limit of one VBlank (17 ms).
 - **The price:** in a scene below about 20 FPS the game's clock runs 0.8% slow with the chip on. For S6, with the output buffer.
 - **What is heard** (two planted stalls in the opening, sound card at volume 0): 50 ms, nothing; 100 ms, one gap of 51 and 57 ms;
   250 ms, one gap of 200 and 209 ms. The sound then goes on where it stopped. With the old limit the gaps are 40 to 191 ms, and
