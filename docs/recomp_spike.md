@@ -7796,6 +7796,10 @@ it: the likely cause (Unconfirmed). The game thread's CPU rises with the load (t
 
 - **Worshipping Area is no longer bound by the GPU**: the readback wait is under 1 ms at p90. What fills its frame is the game
   thread, 15.5 ms here and 13.9 ms on the quieter PC of 9 Dec; whether it holds 60 on a quiet PC is open.
+  LuciDin saw "minimal slowdown" there in ER-429's live run the same day (16:17; tree 3's exe with keyboard and mouse,
+  `gs_tile_hf4`), and its `[fps]` log agrees: the same bridge view, 137-190 s, 53.2 FPS on average (about 40 before patch 49),
+  59.3 over 160-170 s with 14.0 ms of game CPU per frame; it dipped (42-48, once 30 for 4 s) in the seconds when the game CPU
+  rose to 15-23 ms. No load log in that run, so what caused the dips is not known.
 - **ER-421**: the opening's first view holds 60 without a readback change (ER-417). The beach needs a run on a quiet PC; its
   readback wait was 0.36 / 0.53 ms, so the readback is unlikely to be what it lacks (Unconfirmed).
 
