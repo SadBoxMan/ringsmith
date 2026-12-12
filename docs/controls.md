@@ -1,10 +1,65 @@
-# Controls: host pads in the port (ER-178)
+# Controls: pads, keyboard and mouse in the port (ER-178, ER-429)
 
 Written by ER-178 (Opus 5.5, high), Mon 23 Nov 2026. The port's controller input: which pads it reads, how they map to
 the DualShock 2 the game expects, and what the game itself asks of the pad. Patch: `patches/er178_native_pads.patch`
 (the fifteenth local patch; notes in `tools/recomp/ER-178_native_pads.md`). Run record: `docs/recomp_spike.md`
-section 20. Rule followed (roadmap, "Port controls"): DualShock-family pads first, as shipped; Xbox too; mouse and
-keyboard later as an option.
+section 20. Rule followed (roadmap, "Port controls"): DualShock-family pads first, as shipped; Xbox too.
+
+**Keyboard and mouse** were added by ER-429 (Sat 12 Dec 2026): the next section. Their specification, with every
+address, is `docs/input_design.md`; patch `patches/er429_keyboard_mouse.patch` (the fifty-first local patch); run record
+`docs/recomp_spike.md` section 68.
+
+## Keyboard and mouse (patch 51, the default)
+
+The keyboard and mouse work beside the pads at all times. A key does one thing while walking and another in menus; the
+port knows which applies. Keys are taken by their position, so W A S D stays in the same place on every keyboard.
+
+| While walking | Keys and mouse |
+|---|---|
+| Forward, back, step left, step right | W, S, A, D |
+| Turn left, right; look up, down | the arrow keys (and the mouse, with free-look on) |
+| Attack / magic | left click / right click |
+| Magic ring 1 to 5 | 1 to 5 (an empty slot does nothing) |
+| Next / previous ring | wheel down or R / wheel up |
+| Talk, open, look at an object | E or Space |
+| Walk slowly | Left Shift, held |
+| Quick item | Q |
+| Level the view | middle click |
+| Main menu | Esc or Tab |
+
+| In menus, conversations, movies | Keys and mouse |
+|---|---|
+| Move | W A S D, arrows, wheel |
+| Choose, next message, skip a movie | left click, Enter, Space, E |
+| Back | right click, Esc, Backspace |
+| Details (Triangle) / go ahead in ring making (Square) / set the quick item (Select) / Start | F / R / Q / Tab |
+
+* **Changing rings restarts the charge**, as on the PS2.
+* **Cross on a pad** still walks slowly and acts, as shipped; on the keyboard the two are split (Shift and E).
+* **Esc never closes the game.** It closes by its window button or Alt+F4.
+* F1 (debug panel), F9 (capture) and F12 (screenshot) stay as they were. With Alt or a Windows key held no key reaches
+  the game.
+* **A key or click held while the context changes counts as released** until it is pressed again, so the click that ends
+  a conversation does not swing the sword. Only held movement keys and Shift go on when walking starts again.
+* **When the window loses the focus every key is released.** Pads go on working in the background, as before. The click
+  that brings the window back is not given to the game.
+* **Free-look** (off by default) turns the view with the mouse, the same angle for the same hand movement at any frame
+  rate. While it is on and you are walking, the pointer is hidden and held; a menu, a conversation, Alt, a Windows key
+  or another window let it go. The view is limited up and down as with the pad (57 degrees).
+* It is ignored, and not saved up, whenever the game itself ignores the pad: conversations, cutscenes, death.
+
+| Variable | Values | Effect |
+|---|---|---|
+| `PS2X_KBM` | `on` (default) | the keys above |
+| | `old` | the runtime's keyboard mapping from before ER-429 (the last column of the table further down), no mouse |
+| | `off` | no keyboard and no mouse; the game's function table is untouched |
+| `PS2X_FREELOOK` | `on`, `off` (default) | free-look |
+| `PS2X_MOUSE_SENS` | 0.1 to 10, default 1 | free-look speed: 1 = 0.04 degrees per mouse count |
+| `PS2X_MOUSE_SENS_Y` | 0.1 to 10, default 1 | an extra factor for up and down |
+| `PS2X_MOUSE_INVERT_Y` | `on`, `off` (default) | mouse forward looks down |
+| `PS2X_KBM_RECORD` | a file | for tests: writes the keys and mouse movement given to the game, with their step, as text |
+
+`PS2X_NO_PAD_INPUT=1` reads nothing at all, and `PS2X_PAD=raylib` keeps the runtime's original pad and keyboard code.
 
 ## What the game asks of the pad (from the code)
 
@@ -25,12 +80,12 @@ address names or Unofficial labels, offsets are Unconfirmed readings unless a ru
   game's reader (`func_001CA8D8`) then returns -1 and the manager runs its detection again (seen: after the PS press
   the game set the actuator align a second time).
 * **Pressure mode on an options toggle.** `D_001FF890+0x73` (default 0, set in `func_001BAF58`; toggled by an options
-  screen, `func_00173A20`; its on-screen label is Unconfirmed) makes the per-frame pad code (`func_001014F8`) ask for
+  screen, `func_00173A20`; on screen "DUALSHOCK 2 Analog", ER-419) makes the per-frame pad code (`func_001014F8`) ask for
   analog, then pressure (`func_001CB4C0` sets +0x17F = 2), which the manager turns into libpad's
   `scePadEnterPressMode`, here the game's own copy at 0x1D7060 (`scePadSetButtonInfo(port, slot, 0xFFF)`; 0x1D7080 is
   the exit, with 0). With the toggle off and pressure on, it asks for plain analog again.
 * **The pressure bytes it reads**: `func_00119FE0` reads `D_001F6590` bytes 8, 9, 0xA, 0xB (right, left, up, down)
-  and 0x10..0x13 (L1, R1, L2, R2), shuffled by a four-way setting (probably the control type: Unconfirmed). Never
+  and 0x10..0x13 (L1, R1, L2, R2), shuffled by the game's option Controller Configuration, Type-A to Type-D (ER-419). Never
   the face buttons' pressures (0xC..0xF).
 * **Vibration.** The manager sets the actuator align `00 01 FF FF FF FF` (byte 0 = small motor, byte 1 = large; seen
   in the run) and then sends the six bytes at +0x174 with `scePadSetActDirect` every frame. Those bytes are set by
@@ -42,18 +97,18 @@ address names or Unofficial labels, offsets are Unconfirmed readings unless a ru
 
 ## The port's pad path (patch 15, the default)
 
-Every connected pad is read; **the pad pressed last drives pad 1** (LuciDin's choice); the keyboard's keys are added
-to it at all times. Pads can be plugged in, paired, unplugged or switched off while the game runs.
+Every connected pad is read; **the pad pressed last drives pad 1** (LuciDin's choice); the keyboard and mouse are
+added to it at all times. Pads can be plugged in, paired, unplugged or switched off while the game runs.
 
 | Pads | How | Hot-plug |
 |---|---|---|
 | Sony DualShock 4 (both models, the USB wireless adapter), DualSense, DualSense Edge | the Windows HID API directly, up to 4 at once, one reader thread each (adapted from Project Twinblade's `pc/win/sony_pad.c`, same author, LuciDin's permission) | new pads looked for every 2 s; a failed read closes the pad |
 | Xbox pads (anything XInput) | XInput (`xinput1_4.dll`, else 1_3, else 9_1_0), slots 0..3 | connected slots read every frame, empty ones probed once a second |
-| Keyboard | raylib, the runtime's own mapping (unchanged) | always on |
+| Keyboard and mouse | Windows raw input (ER-429, above); with `PS2X_KBM=old` raylib and the runtime's own mapping | always on |
 
 ### Mapping to the DualShock 2
 
-| DualShock 2 | Sony pad | Xbox pad | Keyboard (unchanged) |
+| DualShock 2 | Sony pad | Xbox pad | Keyboard, only with `PS2X_KBM=old` |
 |---|---|---|---|
 | D-pad | d-pad | d-pad | arrows or W A S D |
 | Cross / Circle / Square / Triangle | the same | A / B / X / Y | X or Space / C or Esc / Z or keypad 0 / V or keypad 1 |
@@ -109,6 +164,5 @@ burst was felt on the DualShock 4 (Bluetooth output report 0x11 with its CRC). L
   of the protocol), the USB wireless adapter, several Sony pads at once, pressure mode (the options toggle was not
   turned on) and the three EX options.
 * Lock 0 read as unlocked; what libpad leaves in the stick and pressure bytes in digital mode (given centred / 0);
-  a flip of ANALOG dropping pressure mode; the label of the `D_001FF890+0x73` option; the four-way setting in
-  `func_00119FE0`. A real DualShock 2's large motor may not turn at the small values the game sends (25 at most in
+  a flip of ANALOG dropping pressure mode. A real DualShock 2's large motor may not turn at the small values the game sends (25 at most in
   the burst seen); the port passes the values on unchanged.

@@ -484,3 +484,19 @@ live run becomes the next offline test. The file holds key presses made in the g
 - That our function runs exactly once per step (3.2). The runtime may pause just before a call and come back through the
   same table slot; by reading, ours has not run yet then. K1's offline test counts the calls against the steps.
 - How raw input behaves beside raylib's own message handling on LuciDin's PC (3.4).
+
+## 9. Card K1 is built (ER-429, Sat 12 Dec 2026)
+
+Patch 51, record in `docs/recomp_spike.md` section 68. Where it differs from the text above:
+
+- 2.1: held movement keys and Shift go on when walking starts again; everything else held counts as released.
+- 2.5: with Alt or a Windows key held no key reaches the game (not only Enter).
+- 3.2: the input pause counts as over at 1, because the game counts it down before its own test.
+- 2.2: middle click is one step of both look buttons, however long it is held.
+
+Answered by the runs: plus pitch is up; the masks of 1.2 are right; our function runs once per step; a text can show
+while the player can walk (the name of a gem picked up).
+
+LuciDin's wishes from the live run, for later cards: point at menu entries with the mouse (2.3: each screen's line
+positions are needed; the wheel already scrolls menus), and a mouse sensitivity slider in the launcher, later in the
+game's own menu (5.2, 5.4).

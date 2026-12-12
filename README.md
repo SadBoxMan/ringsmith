@@ -29,6 +29,7 @@ live game's own VRAM hash every time, so GS speed work can be proven pixel-ident
 ER-178 reads PlayStation pads (DualShock 4, DualSense; USB or Bluetooth, through the Windows HID API) and Xbox pads
 (XInput) directly: the pad pressed last drives the game, as a DualShock 2 with its ANALOG button, pressure and
 vibration (`docs/controls.md`).
+ER-429 added keyboard and mouse beside the pads, with mouse free-look as an option (`PS2X_FREELOOK=1`).
 ER-200 fixed mirrored sprites (the menu boxes' corner and border pieces now face the right way); the shake on
 menus, logos and movies is traced but not fixed (`docs/recomp_spike.md` section 22).
 ER-141 runs the CPU GS backend on its own host thread (an MTGS-style command ring; `PS2X_GS_THREAD=0` runs the
@@ -42,14 +43,14 @@ Details and every measurement: `docs/recomp_spike.md`.
 
 | Path | What |
 |---|---|
-| `tools/recomp/` | our scripts (`syms_to_csv.py`, `make_configs.py`, `opcode_scan.py`, `ps2mc.py`, the two build `.bat` files and `build_game2.bat` for the second build tree (ER-418); the ER-104 profiler `er104_sampler.cpp` with `er104_report.py` and `er104_fps.py`; the ER-037 A/B scripts `er037_ab_*`; `build_gs_replay.bat` for the ER-142 replay tool) and one note per runtime patch (`ER-*.md`) |
+| `tools/recomp/` | our scripts (`syms_to_csv.py`, `make_configs.py`, `opcode_scan.py`, `ps2mc.py`, the two build `.bat` files and `build_game2.bat` / `build_game3.bat` for the second and third build tree (ER-418, ER-429); the ER-104 profiler `er104_sampler.cpp` with `er104_report.py` and `er104_fps.py`; the ER-037 A/B scripts `er037_ab_*`; `build_gs_replay.bat` for the ER-142 replay tool) and one note per runtime patch (`ER-*.md`) |
 | `tools/recomp/optest/` | the opcode test harness (ER-037): kernel ELF generator, PCSX2 PINE runner, recomp runner, `compare.py` |
 | `patches/` | the local PS2Recomp patches, apply order and method in `patches/README.md` |
 | `docs/recomp_spike.md` | the port's main record: the spike, every boot fix, runs, what is not verified |
 | `docs/recomp_opcodes.md` | the EE opcode audit (ER-020) |
 | `docs/vu1_recomp_design.md` | the design for recompiling the game's VU1 microprograms (ER-139) |
 | `docs/gs_compute_design.md` | the design for the Hardware rendering mode: an exact compute-shader GS renderer (ER-144) |
-| `docs/controls.md` | controllers: the game's pad code, the pad mapping and options (ER-178) |
+| `docs/controls.md` | controls: keyboard and mouse (ER-429), pads (ER-178), their options, the game's pad code |
 | `docs/input_design.md` | the design for keyboard, mouse with free-look, stick controls and rebinding (ER-419) |
 | `LICENSE` | GPL-3.0 |
 
@@ -71,36 +72,37 @@ spaces). Steps: `docs/recomp_spike.md` section 6 (run the Python steps from this
 decomp paths above), then the patches in order (`patches/README.md`). Native Windows: Visual Studio 2022 (MSVC
 14.41) with its bundled CMake and Ninja, MSYS2 for `patch`.
 
-## Two build trees (ER-418, Fri 11 Dec 2026)
+## Three build trees (ER-418, Fri 11 Dec 2026; ER-429, Sat 12 Dec 2026)
 
-Two independent build trees of the game, so that two port cards can build and test at the same time (LuciDin's yes,
-Fri 11 Dec 2026). Both hold PS2Recomp e563698 with patches 1-47, the same generated C++ and the same CMake options;
-`game_build2` was made by the documented steps and checked against `game_build` (`docs/recomp_spike.md` section 64).
+Independent build trees of the game, so that port cards can build and test at the same time (LuciDin's yes, Fri 11 Dec
+2026 for the second, Sat 12 Dec 2026 for the third). All hold PS2Recomp e563698 with the patches of `patches/README.md`,
+the same generated C++ and the same CMake options; the second and third were made by the documented steps and checked
+against `game_build` (`docs/recomp_spike.md` sections 64 and 68.4).
 
-| | Tree 1 | Tree 2 |
-|---|---|---|
-| Sources and build output | `C:\rs\recomp\game_build` (`out\game`) | `C:\rs\recomp\game_build2` (`out\game`) |
-| Build | `tools\recomp\build_game.bat`, and the target scripts (`build_gs_replay.bat`, ...) | `tools\recomp\build_game2.bat [targets]` (default `ps2EntryRunner`; e.g. `er142_gs_replay er276_gs_fuzz`) |
-| Boot files and memory cards | `C:\rs\recomp\boot`; its card 1 (`boot\mc0`) is LuciDin's port save | `C:\rs\recomp\boot2`, a copy made on 11 Dec; its card 1 is a copy of that save |
-| Runs | `tools\recomp\run_live.ps1` as before | `run_live.ps1 -Exe C:\rs\recomp\game_build2\out\game\ps2xRuntime\ps2EntryRunner.exe -Boot C:\rs\recomp\boot2` |
+| | Tree 1 | Tree 2 | Tree 3 |
+|---|---|---|---|
+| Sources and build output | `C:\rs\recomp\game_build` (`out\game`) | `C:\rs\recomp\game_build2` (`out\game`) | `C:\rs\recomp\game_build3` (`out\game`) |
+| Build | `tools\recomp\build_game.bat`, and the target scripts (`build_gs_replay.bat`, ...) | `tools\recomp\build_game2.bat [targets]` (default `ps2EntryRunner`; e.g. `er142_gs_replay er276_gs_fuzz`) | `tools\recomp\build_game3.bat [targets]` |
+| Boot files and memory cards | `C:\rs\recomp\boot`; its card 1 (`boot\mc0`) is LuciDin's port save | `C:\rs\recomp\boot2`, a copy made on 11 Dec; its card 1 is a copy of that save | `C:\rs\recomp\boot3`, a copy made on 12 Dec, the same |
+| Runs | `tools\recomp\run_live.ps1` as before | `run_live.ps1 -Exe C:\rs\recomp\game_build2\out\game\ps2xRuntime\ps2EntryRunner.exe -Boot C:\rs\recomp\boot2` | the same with `game_build3` and `boot3` |
 
-The dispatcher names in each card the tree it may build in; a card builds only in that tree. Rules across both trees:
+The dispatcher names in each card the tree it may build in; a card builds only in that tree. Rules across the trees:
 
-- **One GPU job at a time across both trees** (a Hardware run, a GPU replay or matrix, a GPU test), each under the
+- **One GPU job at a time across all trees** (a Hardware run, a GPU replay or matrix, a GPU test), each under the
   watchdog, proven before the run as the cards do now. **One live run at a time** (LuciDin drives one game).
 - Each card keeps its own work folder, logs and pipeline cache file (`PS2X_GS_HW_PIPECACHE` pointing into its own
   folder; the game writes none unless that variable names a file).
-- `boot\mc0` is never written, imported over or cleared from either tree. A memory-card import (`PS2X_MC0_IMPORT`,
+- `boot\mc0` is never written, imported over or cleared from any tree. A memory-card import (`PS2X_MC0_IMPORT`,
   `PS2X_MC1_IMPORT`) writes `mc*_import` into the boot folder of that run.
-- Read by both trees and changed by neither while one builds: `C:\rs\recomp\PS2Recomp\out\rel\_deps` (raylib, imgui,
+- Read by all trees and changed by none while one builds: `C:\rs\recomp\PS2Recomp\out\rel\_deps` (raylib, imgui,
   rlImGui sources), `C:\rs\recomp\work_er277\deps` (Vulkan headers, volk, glslang), `C:\rs\recomp\patches`, the decomp's
   `disc\extract\SLUS_200.15`. Builds stay at `-j 4` each.
-- **A new patch, once approved**, goes into the other tree too: apply it there by the same method
-  (`patches/README.md`, "How to apply"; in both trees `ps2xRuntime/src/lib/ps2_runtime.cpp` is LF and the patches'
-  hunks for it are LF), check that every file the patch touches has the same SHA-256 in both trees, rebuild, and check
+- **A new patch, once approved**, goes into the other trees too: apply it there by the same method
+  (`patches/README.md`, "How to apply"; in every tree `ps2xRuntime/src/lib/ps2_runtime.cpp` is LF and the patches'
+  hunks for it are LF), check that every file the patch touches has the same SHA-256 in all trees, rebuild, and check
   that the build log names the changed objects (after restoring a source with `cp -p`, touch it: spike 60.5). A patch
-  that changes the translator or the VU1 generator needs the generated C++ regenerated (or copied) in both trees.
-- The two trees' exes are not byte-identical: the build embeds the tree's path (anonymous-namespace names in RTTI, the
+  that changes the translator or the VU1 generator needs the generated C++ regenerated (or copied) in all trees.
+- The trees' exes are not byte-identical: the build embeds the tree's path (anonymous-namespace names in RTTI, the
   PDB path, the PCH symbol) and links incrementally. To compare builds across trees, compare objects or deterministic
   relinks (spike 64.3), not the exes' SHA-256.
 

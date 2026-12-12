@@ -7957,6 +7957,85 @@ writes to a USB hard disk).
   250 ms, one gap of 200 and 209 ms. The sound then goes on where it stopped. With the old limit the gaps are 40 to 191 ms, and
   128 or 256 ms are heard twice as well.
 
+## 68. ER-429: keyboard and mouse with free-look, and a third build tree (Sat 12 Dec 2026)
+
+Written by ER-429 (Opus 5.5, high, Ultracode off), Sat 12 Dec 2026, 15:06 to about 16:50 Eastern. Specification:
+`docs/input_design.md` (ER-419), its card K1. Patch 51, `patches/er429_keyboard_mouse.patch`.
+
+**Short answer: the port plays with keyboard and mouse.** Attack, magic, the five rings on 1 to 5 and the wheel, E to
+interact, Shift to walk slowly, the menus, and free-look as an option (off by default). LuciDin played it on Sat 12 Dec
+("Done, looks good"). `PS2X_KBM=old` is the mapping from before, `PS2X_KBM=off` leaves the keyboard, the mouse and
+the function table alone. How to use it: `docs/controls.md`.
+
+### 68.1 How it is built
+
+| Part | File (in the tree's `ps2xRuntime`) | What it does |
+|---|---|---|
+| Logic | `kbm_map.h` / `.cpp` | time-stamped events in, DualShock 2 buttons out, once per pad read; two contexts; the layout as a table (ready for ER-430's file). No Windows, no game memory |
+| Host | `ps2_host_kbm.h` / `.cpp` | raw input (`WM_INPUT`) on its own thread; focus; holds and frees the pointer; the settings `PS2X_KBM` |
+| In the step | `er_free_look.h` / `.cpp` | our functions in front of `func_00119FE0` and `func_00126338`: mouse turning, rings, the two meanings of Cross; the record (`PS2X_KBM_RECORD`) |
+| Start | `er_free_look_install.cpp` | reads the settings, puts the two functions into the table, starts the reader; logs `[kbm]` lines |
+| Changed | `ps2_pad.cpp`, `ps2_runtime.cpp`, `ps2_debug_panel.cpp`, `CMakeLists.txt` | the pad read asks the new code; `SetExitKey(KEY_NULL)`; the pointer once per drawn frame; the F1 panel frees the pointer |
+
+No generated file changes. One step: pad read (context and buttons), later `func_00119FE0` (rings, then the view, then
+Cross = "Shift or a pad's Cross"), later `func_00126338` (Cross = "E, Space or a pad's Cross").
+
+### 68.2 Where it differs from the design
+
+- **Held movement keys go on when walking starts again** (after a conversation or a menu). The design released every
+  held key; W would then have died after every message. Only the eight movement actions and Shift do this, as a held
+  d-pad does on the console; a held click, E or Esc still counts as released.
+- **The input pause (0x1FF4FC) counts as over at 1**, not at 0: `func_00119FE0` counts it down before it tests it, and
+  our function runs before that.
+- **Any key is ignored while Alt or a Windows key is held**, not only Enter: Alt+Tab would otherwise have opened the menu.
+- **Middle click gives both look buttons for one step**, however long it is held (held on a pad they also push the view
+  while the game levels it).
+- **At most 16 wheel notches wait in a menu**; scrolling back takes back what is still waiting.
+- The test on the ring slot is the game's own (the ring's record starts with 0xFF), not "id is 0".
+
+### 68.3 Proof
+
+| Check | Result |
+|---|---|
+| Offline tests (`tools/recomp/er429_kbm_tests.cpp`, the same sources as the tree) at 60, 30 and 20 steps a second | 6,574 checks, 0 failed: every key in both contexts and all four Controller Configurations; short, double and held presses; wheel; focus loss; every guard; yaw wrap, pitch limit; next / previous / direct ring for all 32 ways to fill the slots and all 5 selections, "next" against the decomp's own code; the two meanings of Cross |
+| The tests can fail | 23 deliberate breaks of the sources, 23 noticed |
+| Once per step | in the game, 3,580 steps compared in two scripted runs: one run of our function per pad read |
+| Scripted runs in the game (Software, tree 3, a temporary event player, not in the patch) | loads a save by itself; the view turns right and up as the hand does; 4,500 counts = half a turn; stops at +-1.0 up and down; levels; Shift walks at half speed; keys 1 to 5 and the wheel select the five rings (the ring window shows them) and the charge restarts; magic costs MP, the sword swings; Esc opens and closes the menu; E opens the save stone; mouse movement made in the menu is dropped |
+| `PS2X_KBM=off` | both table slots hold the game's own functions (logged as places in the exe, the same as those our functions call with `on`); 70 s of boot: the log equals the base exe's (patches 1-49) but for our one line, frame times and one "sif" line of the IOP that comes and goes in older runs too |
+| Live run L1 (LuciDin, Hardware, 16:17 to 16:23, 5.6 minutes, free-look on, sensitivity 1) | Worshipping Area and caves: 43 sword clicks, 13 magic, 79 ring changes over all five slots, 26 changes between walking and menus, the window left 6 times with every key released; 59 steps a second (median), slowest 1 % 30; no GPU fault |
+| The recording of L1 replayed offline | 19,280 pad reads and 13,022 walking steps, 0 differences |
+
+The recording is the next offline test: `E:\Claude\Project Ringsmith\captures\kbm\er429_L1_kbm.txt` (SHA-256
+`36e4ccc11d49...`); `er429_kbm_tests.exe <file>` replays it.
+
+Confirmed for the design's open points: plus pitch is up; the masks are as its table says; our function runs once per
+step; a text can show while the player can walk (the name of a gem picked up).
+
+### 68.4 Tree 3
+
+`C:\rs\recomp\game_build3` with `C:\rs\recomp\boot3`, made by section 64.2's steps (script `tree3_make.py`): clone at
+e563698, patches 1-49 (all applied), the 3,616 generated files and `register_functions.cpp` copied from `game_build`,
+CMake cache equal to `game_build`'s once the path is set aside, FFmpeg copied instead of downloaded, build 314 steps,
+`-j 4`. `boot` was only read (72 files unchanged, copies equal). Patches 50 and 52 and the six regenerated files went
+in after the live run: at that point all 3,989 source files were byte-identical to `game_build`'s; patch 56 followed (16:40). Build script:
+`tools/recomp/build_game3.bat`.
+
+### 68.5 Files
+
+- Recomp: this section, `patches/er429_keyboard_mouse.patch` and its row, `README.md`, `docs/controls.md`,
+  `docs/input_design.md` section 9, `tools/recomp/er429_kbm_tests.cpp`, `build_er429_tests.bat`, `build_game3.bat`.
+- Outside git: tree 3 and `boot3`; `C:\rs\recomp\work_er429` (sources, scripts, logs, screenshots, `diag_play.py` = the
+  temporary event player, `mutants.py`, `er429_run.ps1` = one run with slot file, watchdog and live gate).
+
+### 68.6 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: a pad and the keyboard used together in a live run; free-look turned off in a live run; a
+  high-resolution or left-handed mouse, remote desktop mice, keyboards other than LuciDin's; the F1 panel with
+  free-look on; more than one mouse; holding Left Shift for long (Windows' Sticky Keys question after five presses is
+  not suppressed); patches 50, 52 and 56 together with 51 in a live run (50 and 52: 70 s boots; 56: only built).
+- **Unconfirmed**: the default sensitivity (0.04 degrees per count): LuciDin found nothing wrong with it in one run.
+- **Unofficial**: every name in the new files; the run tags.
+
 ## 69. ER-437: the Hardware renderer checks the device's subgroup operations (ER-420 follow-up) (Sat 12 Dec 2026)
 
 Written by ER-437 (Opus 5.5, high, Ultracode off; in ER-420's session), Sat 12 Dec 2026, 15:13 to 15:45 Eastern. Question

@@ -1,0 +1,1677 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-12 16:38:42.950406200 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-12 16:38:42.979566600 -0500
+@@ -390,6 +390,10 @@
+     src/lib/ps2_memory.cpp
+     src/lib/ps2_pad.cpp
+     src/lib/ps2_host_pads.cpp
++    src/lib/kbm_map.cpp
++    src/lib/er_free_look.cpp
++    src/lib/er_free_look_install.cpp
++    src/lib/ps2_host_kbm.cpp
+     src/lib/ps2_rom_device.cpp
+     src/lib/ps2_vfs.cpp
+     src/lib/ps2_runtime.cpp
+@@ -516,6 +520,8 @@
+ if(WIN32)
+     # ER-178 local (Ringsmith): native pads (Sony over HID; XInput is loaded at run time)
+     target_link_libraries(ps2_runtime PUBLIC hid setupapi)
++    # ER-429 local (Ringsmith): raw keyboard and mouse
++    target_link_libraries(ps2_runtime PUBLIC user32)
+ endif()
+ target_link_libraries(ps2EntryRunner
+     PRIVATE
+diff -ruN a/ps2xRuntime/include/runtime/er_free_look.h b/ps2xRuntime/include/runtime/er_free_look.h
+--- a/ps2xRuntime/include/runtime/er_free_look.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/er_free_look.h	2026-12-12 16:38:43.736350600 -0500
+@@ -0,0 +1,74 @@
++#ifndef ER_FREE_LOOK_H
++#define ER_FREE_LOOK_H
++
++// ER-429 (Ringsmith local patch): the keyboard and mouse inside the game's own step (specification: Ringsmith
++// docs/input_design.md sections 2.6, 3 and 4). Two small functions of ours stand in front of two of the game's:
++//   func_00119FE0 (walking, turning, attack, magic): mouse free-look, ring selection, Cross = "walk slowly";
++//   func_00126338 (acting on what is in front):      Cross = "interact".
++// Both then call the game's generated function, which runs unchanged. Nothing here needs the runtime's headers, so
++// the offline tests run the same code against a small memory image.
++
++#include "runtime/kbm_map.h"
++
++#include <cstdint>
++#include <vector>
++
++struct R5900Context;
++class PS2Runtime;
++
++namespace er_free_look
++{
++    using GameFunction = void (*)(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++
++    constexpr uint32_t kWalkFunction = 0x119FE0u;
++    constexpr uint32_t kActFunction = 0x126338u;
++
++    struct Settings
++    {
++        bool freeLook = false;             // PS2X_FREELOOK
++        float degreesPerCount = 0.04f;     // at sensitivity 1.0
++        float sensitivity = 1.0f;          // PS2X_MOUSE_SENS, 0.1 .. 10
++        float vertical = 1.0f;             // PS2X_MOUSE_SENS_Y, 0.1 .. 10, on top of the first
++        bool invertY = false;              // PS2X_MOUSE_INVERT_Y
++    };
++
++    // Where the events, the time and the pointer capture come from (ps2_host_kbm, or a test).
++    struct Host
++    {
++        void (*drain)(std::vector<kbm::Event> &out) = nullptr;
++        kbm::TimeUs (*now)() = nullptr;
++        void (*wantCapture)(bool on) = nullptr;
++    };
++
++    // Window thread, once, before the game thread starts (er_free_look_install.cpp): reads the settings, starts the
++    // reader and puts the two functions below into the function table. nativeWindow = the window's HWND.
++    void install(PS2Runtime &runtime, void *nativeWindow);
++
++    // Game thread only, the rest of it.
++    void configure(const Settings &settings, const Host &host);
++    const Settings &settings();
++    // Writes every event, every pad read and every walking step to a text file (PS2X_KBM_RECORD).
++    bool record(const char *path);
++    void recordFlush();
++
++    // Once per pad read: padButtons = the pad's own DualShock 2 buttons (active high). Returns the buttons the
++    // keyboard and mouse add.
++    uint16_t padRead(uint16_t padButtons);
++
++    // The two functions in front of the game's; setOriginals gives them what to call afterwards.
++    void setOriginals(GameFunction walk, GameFunction act);
++    void walkHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void actHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++
++    uint64_t walkHookCalls();
++    uint64_t padReads();
++
++    // The parts below work on the game's memory alone (used by the hooks; public for the tests and the replay).
++    void turnView(uint8_t *rdram, int dx, int dy, const Settings &settings);
++    void ringCommand(uint8_t *rdram, int8_t command);
++    void setCross(uint8_t *rdram, bool on);
++    bool playerLocked(const uint8_t *rdram);
++    kbm::Masks gameMasks(const uint8_t *rdram);
++}
++
++#endif
+diff -ruN a/ps2xRuntime/include/runtime/kbm_map.h b/ps2xRuntime/include/runtime/kbm_map.h
+--- a/ps2xRuntime/include/runtime/kbm_map.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/kbm_map.h	2026-12-12 16:38:43.639682400 -0500
+@@ -0,0 +1,143 @@
++#ifndef KBM_MAP_H
++#define KBM_MAP_H
++
++// ER-429 (Ringsmith local patch): keyboard and mouse as actions, pure logic (no Windows, no raylib, no game memory).
++// Specification: Ringsmith docs/input_design.md. The host side (ps2_host_kbm) pushes time-stamped events; the game
++// side (er_free_look) asks once per pad read which DualShock 2 buttons they mean, and once per walking step for the
++// mouse movement and the ring commands. The bindings are data (Layout), so that a settings file can replace them.
++
++#include <cstdint>
++#include <vector>
++
++namespace kbm
++{
++    using TimeUs = int64_t; // microseconds, any origin
++
++    // Movement, wheel notches and presses already released again are dropped when they are older than this at the
++    // first step that could use them, so that a loading pause does not end in a spin.
++    constexpr TimeUs kMaxAgeUs = 250000;
++
++    // ---- inputs ----
++    // Keyboard: the scan code (set 1) 0x00..0x7F, | 0x80 for the extended (E0) keys, so a key is its position and not
++    // its letter. Mouse: from 256 on.
++    constexpr int kExt = 0x80;
++    constexpr int kMouseLeft = 256;
++    constexpr int kMouseRight = 257;
++    constexpr int kMouseMiddle = 258;
++    constexpr int kMouseX1 = 259;
++    constexpr int kMouseX2 = 260;
++    constexpr int kWheelUp = 261;
++    constexpr int kWheelDown = 262;
++    constexpr int kInputCount = 263;
++
++    // ---- actions ----
++    enum class Action : uint8_t
++    {
++        None = 0,
++        // walking: held
++        Forward, Back, StepLeft, StepRight, TurnLeft, TurnRight, LookUp, LookDown, SlowWalk,
++        // walking: pressed
++        Attack, Magic, RingNext, RingPrev, Ring1, Ring2, Ring3, Ring4, Ring5, Interact, UseItem, LevelView, MainMenu,
++        // menus
++        MenuUp, MenuDown, MenuLeft, MenuRight, MenuChoose, MenuBack, MenuDetails, MenuGoAhead, MenuQuickItem, MenuStart,
++        Count
++    };
++
++    enum class Context : uint8_t
++    {
++        Menu = 0,   // title, menus, dialogue with the player locked, movies, memory card
++        Walking = 1 // the walking function ran in the last step and the player is not locked
++    };
++
++    struct Layout
++    {
++        Action action[2][kInputCount]; // [context][input]
++        static const Layout &defaults();
++    };
++
++    // The game's own button masks for the eight movement actions (its option Controller Configuration).
++    struct Masks
++    {
++        uint16_t forward = 0x0010, back = 0x0040;       // Up, Down
++        uint16_t turnLeft = 0x0080, turnRight = 0x0020; // Left, Right
++        uint16_t stepLeft = 0x0400, stepRight = 0x0800; // L1, R1
++        uint16_t lookUp = 0x0100, lookDown = 0x0200;    // L2, R2
++    };
++
++    struct Event
++    {
++        enum class Kind : uint8_t
++        {
++            Down,       // a = input
++            Up,         // a = input
++            Wheel,      // a = notches, + = up (away from the player)
++            Move,       // a = counts right, b = counts down
++            ReleaseAll  // the window lost the focus
++        };
++        TimeUs t = 0;
++        Kind kind = Kind::Down;
++        int a = 0;
++        int b = 0;
++    };
++
++    // What to do to the selected magic ring: a slot 0..4, or a step.
++    enum : int8_t
++    {
++        kRingNext = 10,
++        kRingPrev = 11
++    };
++
++    class Mapper
++    {
++    public:
++        Mapper() : m_layout(Layout::defaults()) {}
++        explicit Mapper(const Layout &layout) : m_layout(layout) {}
++
++        void push(const Event &ev);
++
++        // Once per pad read: the DualShock 2 buttons (active high) for everything pushed so far.
++        uint16_t read(TimeUs now, Context ctx, const Masks &masks);
++
++        // Valid after read(), for the two functions that each get their own Cross (design 2.6).
++        bool slowWalk() const { return m_slow; }
++        bool interact() const { return m_interact; }
++
++        // Once per walking step: the mouse counts since the last call (older than kMaxAgeUs: dropped).
++        void takeLook(TimeUs now, int &dx, int &dy);
++        // The ring commands of the last read(), in the order they were given.
++        std::vector<int8_t> takeRing();
++
++    private:
++        struct Input
++        {
++            bool down = false;
++            bool suppressed = false; // held while the context changed: counts as released until pressed again
++            bool pending = false;    // pressed since the last read
++            bool reported = false;   // given to the game as pressed at the last read
++            TimeUs pressT = 0;
++        };
++        struct Move
++        {
++            TimeUs t;
++            int dx, dy;
++        };
++
++        static bool isHeldAction(Action a);
++        static bool isRingAction(Action a);
++        static int8_t ringCommand(Action a);
++        uint16_t bitsFor(Action a, const Masks &m) const;
++
++        Layout m_layout;
++        Input m_in[kInputCount];
++        std::vector<Event> m_events; // everything but Move
++        std::vector<Move> m_moves;
++        std::vector<int8_t> m_wheel; // accepted notches, +1 up, -1 down
++        std::vector<int8_t> m_ring;
++        Action m_wheelReported = Action::None;
++        Context m_ctx = Context::Menu;
++        bool m_slow = false;
++        bool m_interact = false;
++    };
++}
++
++#endif
+diff -ruN a/ps2xRuntime/include/runtime/ps2_host_kbm.h b/ps2xRuntime/include/runtime/ps2_host_kbm.h
+--- a/ps2xRuntime/include/runtime/ps2_host_kbm.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/include/runtime/ps2_host_kbm.h	2026-12-12 16:38:43.841846100 -0500
+@@ -0,0 +1,47 @@
++#ifndef PS2_HOST_KBM_H
++#define PS2_HOST_KBM_H
++
++// ER-429 (Ringsmith local patch): the host's keyboard and mouse, read raw (WM_INPUT) on a thread of their own, as
++// time-stamped events for kbm::Mapper. Specification: Ringsmith docs/input_design.md section 3.4. This header stays
++// free of <windows.h> and raylib.h (they clash), like ps2_host_pads.h.
++
++#include "runtime/kbm_map.h"
++
++#include <cstdint>
++#include <vector>
++
++namespace ps2_host_kbm
++{
++    enum class Mode
++    {
++        On,  // the actions of docs/input_design.md section 2.2 (the default)
++        Old, // PS2X_KBM=old: the runtime's keyboard mapping from before ER-429, no mouse
++        Off  // PS2X_KBM=off: no keyboard, no mouse
++    };
++    // PS2X_KBM. Off as well when nothing is to be read (PS2X_NO_PAD_INPUT=1), Old with the runtime's original pad path
++    // (PS2X_PAD=raylib), which reads the keyboard by itself.
++    Mode mode();
++
++    // Window thread, once, after the window exists (nativeWindow = its HWND). Starts the reader thread.
++    bool start(void *nativeWindow);
++
++    // Window thread, once per drawn frame: holds or lets go of the pointer. Returns +1 when the caller should hide the
++    // pointer now, -1 when it should show it again, 0 otherwise.
++    int windowFrame();
++
++    // Window thread, before the window closes: lets go of the pointer for good.
++    void stop();
++
++    // The debug panel is open: the pointer is free and mouse buttons do not reach the game.
++    void setUiOpen(bool open);
++
++    // Game thread: free-look would like the pointer.
++    void wantCapture(bool on);
++
++    // Game thread: moves every event since the last call to the end of `out`.
++    void drain(std::vector<kbm::Event> &out);
++
++    kbm::TimeUs now();
++}
++
++#endif
+diff -ruN a/ps2xRuntime/src/lib/er_free_look.cpp b/ps2xRuntime/src/lib/er_free_look.cpp
+--- a/ps2xRuntime/src/lib/er_free_look.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er_free_look.cpp	2026-12-12 16:38:44.043404700 -0500
+@@ -0,0 +1,358 @@
++// ER-429 (Ringsmith local patch): see runtime/er_free_look.h.
++// The addresses are the decomp's (func_00119FE0, func_00126338, func_0017A298 in text_001000C0.c / text_00150878.c);
++// what each is for is a reading (docs/input_design.md section 1).
++#include "runtime/er_free_look.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++
++namespace er_free_look
++{
++    namespace
++    {
++        constexpr uint32_t kRamSize = 0x02000000u;
++
++        constexpr uint32_t kPitch = 0x1FF350u;         // float, radians, plus = up (Unconfirmed), limited to +-1.0
++        constexpr uint32_t kYaw = 0x1FF354u;           // float, radians, plus = right, wraps at +-pi
++        constexpr uint32_t kScriptSteers = 0x1FF490u;  // u8, D_001FF390 + 0x100
++        constexpr uint32_t kInputPause = 0x1FF4FCu;    // s32, D_001FF390 + 0x16C, counted down inside func_00119FE0
++        constexpr uint32_t kDead = 0x1FF500u;          // u16, D_001FF390 + 0x170
++        constexpr uint32_t kMasks = 0x1FF504u;         // eight s32 button masks
++        constexpr uint32_t kLevelUp = 0x1FF540u;       // s8, both set = the game is levelling the view
++        constexpr uint32_t kLevelDown = 0x1FF541u;     // s8
++        constexpr uint32_t kCharge = 0x1FF8A4u;        // s16, 0 .. 100
++        constexpr uint32_t kLocked = 0x1FFAA4u;        // s8
++        constexpr uint32_t kRingSlot = 0x1FFAF1u;      // u8, 0 .. 4
++        constexpr uint32_t kRingIds = 0x1FFAF2u;       // u8[5], 0 = empty
++        constexpr uint32_t kMenuOpening = 0x1FFAFCu;   // s8
++        constexpr uint32_t kSlowed = 0x1FFB04u;        // s16, D_001FF890 + 0x274
++        constexpr uint32_t kRingWindow = 0x3496C0u;    // s32, the ring window's counter
++        constexpr uint32_t kRingShown = 0x3496C4u;     // s32, the slot func_0017A298 saw last
++        constexpr uint32_t kButtons = 0x35B828u;       // s32, this step's buttons
++        constexpr uint32_t kRingTable = 0x35B8DCu;     // pointer to the ring records, 0x100 bytes each
++
++        constexpr float kPi = 3.1415927f; // the game's own constants
++        constexpr float kTwoPi = 6.2831855f;
++        constexpr float kPitchLimit = 1.0f;
++        constexpr uint32_t kCross = 0x4000u;
++
++        template <typename T>
++        T rd(const uint8_t *m, uint32_t a)
++        {
++            T v;
++            std::memcpy(&v, m + a, sizeof(v));
++            return v;
++        }
++        template <typename T>
++        void wr(uint8_t *m, uint32_t a, T v)
++        {
++            std::memcpy(m + a, &v, sizeof(v));
++        }
++
++        // ---- state (game thread) ----
++        struct State
++        {
++            Settings settings;
++            Host host;
++            kbm::Mapper mapper;
++            GameFunction walk = nullptr;
++            GameFunction act = nullptr;
++            uint8_t *rdram = nullptr;   // known once the walking function has run
++            bool walkRan = false;       // since the last pad read
++            bool freshRead = false;     // a pad read since the last walking step
++            kbm::Context ctx = kbm::Context::Menu; // of the last pad read
++            bool padCross = false;
++            bool splitCross = false;    // this step's walking function ran with our Cross
++            bool capture = false;
++            uint64_t reads = 0;
++            uint64_t walks = 0;
++            std::vector<kbm::Event> events;
++            std::FILE *rec = nullptr;
++        };
++        State g;
++
++        kbm::TimeUs pump()
++        {
++            g.events.clear();
++            if (g.host.drain)
++                g.host.drain(g.events);
++            for (const kbm::Event &ev : g.events)
++            {
++                g.mapper.push(ev);
++                if (g.rec)
++                {
++                    static const char kKind[] = {'D', 'U', 'W', 'M', 'X'};
++                    std::fprintf(g.rec, "E %lld %c %d %d\n", static_cast<long long>(ev.t),
++                                 kKind[static_cast<int>(ev.kind)], ev.a, ev.b);
++                }
++            }
++            return g.host.now ? g.host.now() : 0;
++        }
++
++        void setCapture(bool on)
++        {
++            if (on == g.capture)
++                return;
++            g.capture = on;
++            if (g.host.wantCapture)
++                g.host.wantCapture(on);
++        }
++
++        bool slotFilled(const uint8_t *m, int slot)
++        {
++            // the game's own test: the slot's ring record starts with 0xFF when there is nothing to cast
++            const uint32_t id = rd<uint8_t>(m, kRingIds + static_cast<uint32_t>(slot));
++            const uint32_t rec = (rd<uint32_t>(m, kRingTable) & 0x1FFFFFFFu) + id * 0x100u;
++            return rec >= 0x100000u && rec < kRamSize && rd<uint8_t>(m, rec) != 0xFFu;
++        }
++
++        // func_0017A298: show the ring window; if the slot changed, the charge starts again.
++        void ringChosen(uint8_t *m)
++        {
++            wr<int32_t>(m, kRingWindow, rd<int32_t>(m, kRingWindow) == 0 ? 0xB4 : 0xA4);
++            if (rd<int32_t>(m, kRingShown) != static_cast<int32_t>(rd<uint8_t>(m, kRingSlot)))
++                wr<int16_t>(m, kCharge, 0);
++            wr<int32_t>(m, kRingShown, rd<uint8_t>(m, kRingSlot));
++        }
++
++        // What the hooks change and what decides it, as hexadecimal fields (the replay rebuilds memory from them).
++        void recordMemory(const uint8_t *m)
++        {
++            unsigned filled = 0;
++            for (int i = 0; i < 5; ++i)
++                filled |= slotFilled(m, i) ? 1u << i : 0u;
++            std::fprintf(g.rec, " %x %x %x %x %x %x %x %x %x", rd<uint8_t>(m, kLocked), rd<uint32_t>(m, kInputPause),
++                         rd<uint16_t>(m, kDead), rd<uint8_t>(m, kScriptSteers), rd<uint8_t>(m, kMenuOpening),
++                         rd<uint16_t>(m, kSlowed), rd<uint8_t>(m, kLevelUp), rd<uint8_t>(m, kLevelDown), filled);
++        }
++        void recordResult(const uint8_t *m)
++        {
++            std::fprintf(g.rec, " %x %x %x %x %x %x %x", rd<uint8_t>(m, kRingSlot), rd<uint16_t>(m, kCharge),
++                         rd<uint32_t>(m, kRingWindow), rd<uint32_t>(m, kRingShown), rd<uint32_t>(m, kButtons),
++                         rd<uint32_t>(m, kYaw), rd<uint32_t>(m, kPitch));
++        }
++    }
++
++    void configure(const Settings &settings, const Host &host)
++    {
++        const GameFunction walk = g.walk, act = g.act;
++        if (g.rec)
++            std::fclose(g.rec);
++        g = State{};
++        g.settings = settings;
++        g.host = host;
++        g.walk = walk;
++        g.act = act;
++    }
++
++    const Settings &settings()
++    {
++        return g.settings;
++    }
++
++    bool record(const char *path)
++    {
++        g.rec = std::fopen(path, "w");
++        if (!g.rec)
++            return false;
++        // 1 = this file format: E time kind a b | R read time context masks*8 pad -> bits |
++        // H read time context padCross guards*9 state*7 > state*7 | A read buttons > buttons (hex but for E, R, times)
++        std::fprintf(g.rec, "er429 1 freelook %d deg %.9g sens %.9g vert %.9g invert %d\n", g.settings.freeLook ? 1 : 0,
++                     g.settings.degreesPerCount, g.settings.sensitivity, g.settings.vertical,
++                     g.settings.invertY ? 1 : 0);
++        return true;
++    }
++
++    void recordFlush()
++    {
++        if (g.rec)
++            std::fflush(g.rec);
++    }
++
++    bool playerLocked(const uint8_t *rdram)
++    {
++        return rd<uint8_t>(rdram, kLocked) != 0;
++    }
++
++    kbm::Masks gameMasks(const uint8_t *rdram)
++    {
++        auto mask = [&](uint32_t i) { return static_cast<uint16_t>(rd<uint32_t>(rdram, kMasks + 4u * i)); };
++        kbm::Masks m;
++        m.forward = mask(0);
++        m.back = mask(1);
++        m.turnLeft = mask(2);
++        m.turnRight = mask(3);
++        m.stepLeft = mask(4);
++        m.lookUp = mask(5);
++        m.stepRight = mask(6);
++        m.lookDown = mask(7);
++        return m;
++    }
++
++    uint16_t padRead(uint16_t padButtons)
++    {
++        const kbm::TimeUs now = pump();
++        g.ctx = (g.walkRan && g.rdram && !playerLocked(g.rdram)) ? kbm::Context::Walking : kbm::Context::Menu;
++        g.walkRan = false;
++        g.freshRead = true;
++        g.splitCross = false;
++        g.padCross = (padButtons & kCross) != 0;
++        setCapture(g.settings.freeLook && g.ctx == kbm::Context::Walking);
++
++        const kbm::Masks masks = g.ctx == kbm::Context::Walking ? gameMasks(g.rdram) : kbm::Masks{};
++        const uint16_t bits = g.mapper.read(now, g.ctx, masks);
++        ++g.reads;
++        if (g.rec)
++        {
++            std::fprintf(g.rec, "R %llu %lld %d %x %x %x %x %x %x %x %x %x > %x\n",
++                         static_cast<unsigned long long>(g.reads), static_cast<long long>(now), static_cast<int>(g.ctx),
++                         masks.forward, masks.back, masks.turnLeft, masks.turnRight, masks.stepLeft, masks.lookUp,
++                         masks.stepRight, masks.lookDown, padButtons, bits);
++            if (g.reads % 120u == 0u)
++                std::fflush(g.rec); // the game ends through _Exit, which writes nothing out
++        }
++        return bits;
++    }
++
++    void setOriginals(GameFunction walk, GameFunction act)
++    {
++        g.walk = walk;
++        g.act = act;
++    }
++
++    void turnView(uint8_t *m, int dx, int dy, const Settings &s)
++    {
++        if (dx == 0 && dy == 0)
++            return;
++        // The game's own tests for the pad. func_00119FE0 counts the pause down before it looks at it, so 1 is over.
++        if (rd<uint8_t>(m, kLocked) != 0 || rd<uint32_t>(m, kInputPause) > 1u || rd<uint16_t>(m, kDead) != 0 ||
++            rd<uint8_t>(m, kScriptSteers) != 0 || rd<uint8_t>(m, kMenuOpening) != 0)
++            return;
++
++        constexpr float kRadians = 3.14159265358979f / 180.0f;
++        float perCount = s.degreesPerCount * s.sensitivity * kRadians;
++        if (rd<int16_t>(m, kSlowed) != 0)
++            perCount *= 0.5f; // the effect that halves the pad's turning
++
++        if (dx != 0)
++        {
++            float yaw = rd<float>(m, kYaw) + std::remainder(static_cast<float>(dx) * perCount, kTwoPi);
++            if (yaw > kPi)
++                yaw -= kTwoPi;
++            if (yaw < -kPi)
++                yaw += kTwoPi;
++            wr<float>(m, kYaw, yaw);
++        }
++        if (dy != 0 && !(rd<uint8_t>(m, kLevelUp) != 0 && rd<uint8_t>(m, kLevelDown) != 0))
++        {
++            const float turn = static_cast<float>(s.invertY ? dy : -dy) * perCount * s.vertical;
++            float pitch = rd<float>(m, kPitch) + turn;
++            if (pitch > kPitchLimit)
++                pitch = kPitchLimit;
++            if (pitch < -kPitchLimit)
++                pitch = -kPitchLimit;
++            wr<float>(m, kPitch, pitch);
++        }
++    }
++
++    void ringCommand(uint8_t *m, int8_t command)
++    {
++        if (rd<uint8_t>(m, kLocked) != 0 || rd<uint16_t>(m, kDead) != 0 || rd<uint8_t>(m, kMenuOpening) != 0)
++            return;
++        const int current = rd<uint8_t>(m, kRingSlot) % 5;
++        if (command == kbm::kRingNext || command == kbm::kRingPrev)
++        {
++            // as Circle does: the next filled slot, which may be the same one (the ring window then shows all the same)
++            const int step = command == kbm::kRingNext ? 1 : 4;
++            int slot = current;
++            for (int i = 0; i < 5; ++i)
++            {
++                slot = (slot + step) % 5;
++                if (slotFilled(m, slot))
++                {
++                    wr<uint8_t>(m, kRingSlot, static_cast<uint8_t>(slot));
++                    ringChosen(m);
++                    return;
++                }
++            }
++            return;
++        }
++        if (command < 0 || command > 4 || command == current || !slotFilled(m, command))
++            return;
++        wr<uint8_t>(m, kRingSlot, static_cast<uint8_t>(command));
++        ringChosen(m);
++    }
++
++    void setCross(uint8_t *m, bool on)
++    {
++        const uint32_t b = rd<uint32_t>(m, kButtons);
++        wr<uint32_t>(m, kButtons, on ? (b | kCross) : (b & ~kCross));
++    }
++
++    void walkHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        ++g.walks;
++        g.rdram = rdram;
++        g.walkRan = true;
++        if (g.freshRead)
++        {
++            g.freshRead = false;
++            const kbm::TimeUs now = pump(); // the newest mouse movement
++            int dx = 0, dy = 0;
++            g.mapper.takeLook(now, dx, dy);
++            const std::vector<int8_t> rings = g.mapper.takeRing();
++            if (g.rec)
++            {
++                std::fprintf(g.rec, "H %llu %lld %d %d", static_cast<unsigned long long>(g.reads),
++                             static_cast<long long>(now), static_cast<int>(g.ctx), g.padCross ? 1 : 0);
++                recordMemory(rdram);
++                recordResult(rdram);
++            }
++            // In the first step after a menu, a movie or a conversation the pad read still belongs to that: its
++            // movement and wheel are dropped here.
++            if (g.ctx == kbm::Context::Walking)
++            {
++                for (const int8_t c : rings)
++                    ringCommand(rdram, c);
++                if (g.settings.freeLook)
++                    turnView(rdram, dx, dy, g.settings);
++                setCross(rdram, g.padCross || g.mapper.slowWalk());
++                g.splitCross = true;
++            }
++            if (g.rec)
++            {
++                std::fprintf(g.rec, " >");
++                recordResult(rdram);
++                std::fprintf(g.rec, "\n");
++            }
++        }
++        if (g.walk)
++            g.walk(rdram, ctx, runtime);
++    }
++
++    void actHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        if (g.splitCross)
++        {
++            g.splitCross = false;
++            const uint32_t before = rd<uint32_t>(rdram, kButtons);
++            setCross(rdram, g.padCross || g.mapper.interact());
++            if (g.rec)
++                std::fprintf(g.rec, "A %llu %x > %x\n", static_cast<unsigned long long>(g.reads), before,
++                             rd<uint32_t>(rdram, kButtons));
++        }
++        if (g.act)
++            g.act(rdram, ctx, runtime);
++    }
++
++    uint64_t walkHookCalls()
++    {
++        return g.walks;
++    }
++
++    uint64_t padReads()
++    {
++        return g.reads;
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/er_free_look_install.cpp b/ps2xRuntime/src/lib/er_free_look_install.cpp
+--- a/ps2xRuntime/src/lib/er_free_look_install.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er_free_look_install.cpp	2026-12-12 16:38:44.124213200 -0500
+@@ -0,0 +1,114 @@
++// ER-429 (Ringsmith local patch): connects the keyboard and mouse to the runtime, once, before the game thread starts:
++// the settings (environment variables until the settings file exists), the reader thread, and our two functions in
++// the function table. With PS2X_KBM=off or =old nothing is put there: the two slots stay the game's own.
++#include "runtime/er_free_look.h"
++#include "runtime/ps2_host_kbm.h"
++
++#include "ps2_runtime.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#if defined(_WIN32)
++extern "C" char __ImageBase; // the exe's own start, from the linker
++#endif
++
++namespace er_free_look
++{
++    namespace
++    {
++        bool wordIs(const char *v, const char *word)
++        {
++            for (; *v != 0 && *word != 0; ++v, ++word)
++                if ((*v | 0x20) != (*word | 0x20))
++                    return false;
++            return *v == 0 && *word == 0;
++        }
++
++        bool flag(const char *name, bool standard)
++        {
++            const char *v = std::getenv(name);
++            if (v == nullptr || v[0] == 0)
++                return standard;
++            if (wordIs(v, "1") || wordIs(v, "on"))
++                return true;
++            if (wordIs(v, "0") || wordIs(v, "off"))
++                return false;
++            std::fprintf(stdout, "[kbm] %s=%s is not on or off: %s\n", name, v, standard ? "on" : "off");
++            return standard;
++        }
++
++        float number(const char *name, float lowest, float highest, float standard)
++        {
++            const char *v = std::getenv(name);
++            if (v == nullptr || v[0] == 0)
++                return standard;
++            char *end = nullptr;
++            const float f = std::strtof(v, &end);
++            if (end != v && *end == 0 && f >= lowest && f <= highest)
++                return f;
++            std::fprintf(stdout, "[kbm] %s=%s is not a number from %g to %g: %g\n", name, v, lowest, highest, standard);
++            return standard;
++        }
++
++        GameFunction slot(PS2Runtime &runtime, uint32_t address)
++        {
++            if (!runtime.hasFunction(address))
++                return nullptr;
++            return g_ps2RecompiledFunctionTable[(address - g_ps2RecompiledFunctionTableBase) >> 2];
++        }
++
++        unsigned long long place(GameFunction f) // inside the exe, so that two runs can be compared
++        {
++#if defined(_WIN32)
++            return f ? reinterpret_cast<uintptr_t>(f) - reinterpret_cast<uintptr_t>(&__ImageBase) : 0u;
++#else
++            return reinterpret_cast<uintptr_t>(f);
++#endif
++        }
++    }
++
++    void install(PS2Runtime &runtime, void *nativeWindow)
++    {
++        const ps2_host_kbm::Mode mode = ps2_host_kbm::mode();
++        const GameFunction walk = slot(runtime, kWalkFunction);
++        const GameFunction act = slot(runtime, kActFunction);
++        if (mode != ps2_host_kbm::Mode::On)
++        {
++            std::fprintf(stdout, "[kbm] %s; function slots 0x%x exe+0x%llx, 0x%x exe+0x%llx (the game's own)\n",
++                         mode == ps2_host_kbm::Mode::Old ? "the keyboard mapping from before ER-429 (old)" : "off",
++                         kWalkFunction, place(walk), kActFunction, place(act));
++            std::fflush(stdout);
++            return;
++        }
++
++        Settings s;
++        s.freeLook = flag("PS2X_FREELOOK", false);
++        s.sensitivity = number("PS2X_MOUSE_SENS", 0.1f, 10.0f, 1.0f);
++        s.vertical = number("PS2X_MOUSE_SENS_Y", 0.1f, 10.0f, 1.0f);
++        s.invertY = flag("PS2X_MOUSE_INVERT_Y", false);
++        configure(s, Host{ps2_host_kbm::drain, ps2_host_kbm::now, ps2_host_kbm::wantCapture});
++        std::fprintf(stdout, "[kbm] keyboard and mouse on; free-look %s, sensitivity %g, vertical %g, invert Y %s\n",
++                     s.freeLook ? "on" : "off", s.sensitivity, s.vertical, s.invertY ? "on" : "off");
++
++        if (walk != nullptr && act != nullptr)
++        {
++            setOriginals(walk, act);
++            runtime.replaceFunction(kWalkFunction, walkHook);
++            runtime.replaceFunction(kActFunction, actHook);
++            std::fprintf(stdout,
++                         "[kbm] function slots 0x%x exe+0x%llx -> exe+0x%llx, 0x%x exe+0x%llx -> exe+0x%llx (ours in front)\n",
++                         kWalkFunction, place(walk), place(slot(runtime, kWalkFunction)), kActFunction, place(act),
++                         place(slot(runtime, kActFunction)));
++        }
++        else
++            std::fprintf(stdout, "[kbm] the game's walking functions are not in the table: menu keys only\n");
++
++        if (const char *path = std::getenv("PS2X_KBM_RECORD"); path != nullptr && path[0] != 0)
++            std::fprintf(stdout, "[kbm] recording to %s: %s\n", path, record(path) ? "yes" : "cannot write there");
++        std::fflush(stdout);
++        ps2_host_kbm::start(nativeWindow);
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/kbm_map.cpp b/ps2xRuntime/src/lib/kbm_map.cpp
+--- a/ps2xRuntime/src/lib/kbm_map.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/kbm_map.cpp	2026-12-12 16:38:43.944668000 -0500
+@@ -0,0 +1,327 @@
++// ER-429 (Ringsmith local patch): see runtime/kbm_map.h.
++#include "runtime/kbm_map.h"
++
++#include <cstddef>
++
++namespace kbm
++{
++    namespace
++    {
++        // DualShock 2 buttons, libpad order, active high
++        constexpr uint16_t kSelect = 0x0001, kStart = 0x0008, kUp = 0x0010, kRight = 0x0020, kDown = 0x0040,
++                           kLeft = 0x0080, kTriangle = 0x1000, kCircle = 0x2000, kCross = 0x4000, kSquare = 0x8000;
++
++        constexpr size_t kMaxWheel = 16;   // a free-spinning wheel cannot scroll a menu for seconds
++        constexpr size_t kMaxMoves = 1024; // nobody collects them while no walking step runs
++
++        // scan codes, set 1 (US names of the key positions)
++        enum Key : int
++        {
++            K_ESC = 0x01, K_1 = 0x02, K_2, K_3, K_4, K_5, K_BACKSPACE = 0x0E, K_TAB = 0x0F, K_Q = 0x10, K_W = 0x11,
++            K_E = 0x12, K_R = 0x13, K_ENTER = 0x1C, K_A = 0x1E, K_S = 0x1F, K_D = 0x20, K_F = 0x21, K_LSHIFT = 0x2A,
++            K_SPACE = 0x39, K_UP = kExt | 0x48, K_LEFT = kExt | 0x4B, K_RIGHT = kExt | 0x4D, K_DOWN = kExt | 0x50
++        };
++
++        Layout makeDefaults()
++        {
++            Layout l{};
++            Action *w = l.action[static_cast<int>(Context::Walking)];
++            Action *m = l.action[static_cast<int>(Context::Menu)];
++
++            w[K_W] = Action::Forward;
++            w[K_S] = Action::Back;
++            w[K_A] = Action::StepLeft;
++            w[K_D] = Action::StepRight;
++            w[K_LEFT] = Action::TurnLeft;
++            w[K_RIGHT] = Action::TurnRight;
++            w[K_UP] = Action::LookUp;
++            w[K_DOWN] = Action::LookDown;
++            w[kMouseLeft] = Action::Attack;
++            w[kMouseRight] = Action::Magic;
++            w[kWheelDown] = Action::RingNext;
++            w[kWheelUp] = Action::RingPrev;
++            w[K_R] = Action::RingNext;
++            w[K_1] = Action::Ring1;
++            w[K_2] = Action::Ring2;
++            w[K_3] = Action::Ring3;
++            w[K_4] = Action::Ring4;
++            w[K_5] = Action::Ring5;
++            w[K_E] = Action::Interact;
++            w[K_SPACE] = Action::Interact;
++            w[K_LSHIFT] = Action::SlowWalk;
++            w[K_Q] = Action::UseItem;
++            w[kMouseMiddle] = Action::LevelView;
++            w[K_ESC] = Action::MainMenu;
++            w[K_TAB] = Action::MainMenu;
++
++            m[K_W] = m[K_UP] = m[kWheelUp] = Action::MenuUp;
++            m[K_S] = m[K_DOWN] = m[kWheelDown] = Action::MenuDown;
++            m[K_A] = m[K_LEFT] = Action::MenuLeft;
++            m[K_D] = m[K_RIGHT] = Action::MenuRight;
++            m[kMouseLeft] = m[K_ENTER] = m[K_SPACE] = m[K_E] = Action::MenuChoose;
++            m[kMouseRight] = m[K_ESC] = m[K_BACKSPACE] = Action::MenuBack;
++            m[K_F] = Action::MenuDetails;
++            m[K_R] = Action::MenuGoAhead;
++            m[K_Q] = Action::MenuQuickItem;
++            m[K_TAB] = Action::MenuStart;
++            return l;
++        }
++    }
++
++    const Layout &Layout::defaults()
++    {
++        static const Layout l = makeDefaults();
++        return l;
++    }
++
++    bool Mapper::isHeldAction(Action a)
++    {
++        return a >= Action::Forward && a <= Action::SlowWalk;
++    }
++
++    bool Mapper::isRingAction(Action a)
++    {
++        return a >= Action::RingNext && a <= Action::Ring5;
++    }
++
++    int8_t Mapper::ringCommand(Action a)
++    {
++        if (a == Action::RingNext)
++            return kRingNext;
++        if (a == Action::RingPrev)
++            return kRingPrev;
++        return static_cast<int8_t>(static_cast<int>(a) - static_cast<int>(Action::Ring1));
++    }
++
++    uint16_t Mapper::bitsFor(Action a, const Masks &m) const
++    {
++        switch (a)
++        {
++        case Action::Forward: return m.forward;
++        case Action::Back: return m.back;
++        case Action::StepLeft: return m.stepLeft;
++        case Action::StepRight: return m.stepRight;
++        case Action::TurnLeft: return m.turnLeft;
++        case Action::TurnRight: return m.turnRight;
++        case Action::LookUp: return m.lookUp;
++        case Action::LookDown: return m.lookDown;
++        case Action::LevelView: return static_cast<uint16_t>(m.lookUp | m.lookDown);
++        case Action::Attack: return kTriangle;
++        case Action::Magic: return kSquare;
++        case Action::Interact: return kCross;
++        case Action::UseItem: return kSelect;
++        case Action::MainMenu: return kStart;
++        case Action::MenuUp: return kUp;
++        case Action::MenuDown: return kDown;
++        case Action::MenuLeft: return kLeft;
++        case Action::MenuRight: return kRight;
++        case Action::MenuChoose: return kCross;
++        case Action::MenuBack: return kCircle;
++        case Action::MenuDetails: return kTriangle;
++        case Action::MenuGoAhead: return kSquare;
++        case Action::MenuQuickItem: return kSelect;
++        case Action::MenuStart: return kStart;
++        default: return 0; // None, SlowWalk (never an ordinary Cross) and the ring actions (not pad buttons)
++        }
++    }
++
++    void Mapper::push(const Event &ev)
++    {
++        if (ev.kind != Event::Kind::Move)
++        {
++            if (ev.kind == Event::Kind::ReleaseAll)
++                m_moves.clear();
++            m_events.push_back(ev);
++            return;
++        }
++        if (m_moves.size() >= kMaxMoves)
++        {
++            // nobody took them for a while: forget what is too old anyway, else fold into the newest
++            size_t keep = 0;
++            for (const Move &mv : m_moves)
++                if (ev.t - mv.t <= kMaxAgeUs)
++                    m_moves[keep++] = mv;
++            m_moves.resize(keep);
++            if (keep >= kMaxMoves)
++            {
++                m_moves.back().dx += ev.a;
++                m_moves.back().dy += ev.b;
++                return;
++            }
++        }
++        m_moves.push_back({ev.t, ev.a, ev.b});
++    }
++
++    uint16_t Mapper::read(TimeUs now, Context ctx, const Masks &masks)
++    {
++        const bool changed = ctx != m_ctx;
++        m_ctx = ctx;
++        const Action *act = m_layout.action[static_cast<int>(ctx)];
++        m_ring.clear(); // commands no walking step took are dropped, not saved up
++        if (changed)
++        {
++            m_wheel.clear();
++            m_wheelReported = Action::None;
++        }
++
++        for (const Event &ev : m_events)
++        {
++            switch (ev.kind)
++            {
++            case Event::Kind::Down:
++            {
++                if (ev.a < 0 || ev.a >= kInputCount)
++                    break;
++                Input &in = m_in[ev.a];
++                if (in.down)
++                    break; // the keyboard's own repeat
++                in.down = true;
++                in.suppressed = false;
++                if (isRingAction(act[ev.a]))
++                {
++                    if (!changed && now - ev.t <= kMaxAgeUs)
++                        m_ring.push_back(ringCommand(act[ev.a]));
++                    break;
++                }
++                in.pending = true;
++                in.pressT = ev.t;
++                break;
++            }
++            case Event::Kind::Up:
++                if (ev.a < 0 || ev.a >= kInputCount)
++                    break;
++                m_in[ev.a].down = false;
++                m_in[ev.a].suppressed = false;
++                break;
++            case Event::Kind::Wheel:
++            {
++                if (changed || now - ev.t > kMaxAgeUs)
++                    break;
++                const int8_t dir = ev.a > 0 ? 1 : -1;
++                for (int n = ev.a > 0 ? ev.a : -ev.a; n > 0; --n)
++                {
++                    if (ctx == Context::Menu && !m_wheel.empty() && m_wheel.back() == -dir)
++                        m_wheel.pop_back(); // scrolling back takes back what has not been given yet
++                    else if (m_wheel.size() < kMaxWheel)
++                        m_wheel.push_back(dir);
++                    else
++                        break;
++                }
++                break;
++            }
++            case Event::Kind::ReleaseAll:
++                for (Input &in : m_in)
++                    in = Input{};
++                m_wheel.clear();
++                m_wheelReported = Action::None;
++                m_ring.clear();
++                break;
++            case Event::Kind::Move:
++                break;
++            }
++        }
++        m_events.clear();
++
++        if (changed)
++        {
++            // Held across the change: released until pressed again, so that the click that ends a conversation does not
++            // also swing the sword. Only the held walking actions go on when walking starts again, as they do on a pad.
++            for (int i = 0; i < kInputCount; ++i)
++            {
++                Input &in = m_in[i];
++                in.pending = false;
++                in.reported = false;
++                in.suppressed = in.down && !(ctx == Context::Walking && isHeldAction(act[i]));
++            }
++        }
++
++        uint32_t bits = 0;
++        bool slow = false;
++        bool interact = false;
++        auto give = [&](Action a)
++        {
++            bits |= bitsFor(a, masks);
++            slow = slow || a == Action::SlowWalk;
++            interact = interact || a == Action::Interact;
++        };
++
++        for (int i = 0; i < kInputCount; ++i)
++        {
++            Input &in = m_in[i];
++            const Action a = act[i];
++            if (a == Action::None || isRingAction(a))
++            {
++                in.pending = false;
++                in.reported = false;
++                continue;
++            }
++            bool on = false;
++            bool fresh = false;
++            if (in.suppressed)
++                in.pending = false;
++            else if (in.pending)
++            {
++                if (in.reported && !isHeldAction(a))
++                    on = false; // pressed again since the last step: the game must see it released for a step first
++                else
++                {
++                    in.pending = false;
++                    on = in.down || now - in.pressT <= kMaxAgeUs; // a short press is kept for one step
++                    fresh = on;
++                }
++            }
++            else
++                on = in.down;
++            in.reported = on;
++            if (a == Action::LevelView)
++                on = fresh; // one step: the game then levels the view by itself
++            if (on)
++                give(a);
++        }
++
++        // the wheel: every ring step at once; as a button one notch per press, with a released step between two
++        Action wheelNow = Action::None;
++        while (!m_wheel.empty())
++        {
++            const Action a = act[m_wheel.front() > 0 ? kWheelUp : kWheelDown];
++            if (isRingAction(a))
++                m_ring.push_back(ringCommand(a));
++            else if (a != Action::None)
++            {
++                if (a == m_wheelReported)
++                    break;
++                wheelNow = a;
++                give(a);
++                m_wheel.erase(m_wheel.begin());
++                break;
++            }
++            m_wheel.erase(m_wheel.begin());
++        }
++        m_wheelReported = wheelNow;
++
++        m_slow = slow;
++        m_interact = interact;
++        return static_cast<uint16_t>(bits);
++    }
++
++    void Mapper::takeLook(TimeUs now, int &dx, int &dy)
++    {
++        dx = dy = 0;
++        for (const Move &mv : m_moves)
++        {
++            if (now - mv.t <= kMaxAgeUs)
++            {
++                dx += mv.dx;
++                dy += mv.dy;
++            }
++        }
++        m_moves.clear();
++    }
++
++    std::vector<int8_t> Mapper::takeRing()
++    {
++        std::vector<int8_t> r;
++        r.swap(m_ring);
++        return r;
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/ps2_debug_panel.cpp b/ps2xRuntime/src/lib/ps2_debug_panel.cpp
+--- a/ps2xRuntime/src/lib/ps2_debug_panel.cpp	2026-12-12 16:38:43.509892200 -0500
++++ b/ps2xRuntime/src/lib/ps2_debug_panel.cpp	2026-12-12 16:38:43.540755600 -0500
+@@ -3,6 +3,7 @@
+ #include "ps2_runtime_macros.h"
+ #include "ps2_log.h"
+ #include "runtime/ee_scheduler.h"
++#include "runtime/ps2_host_kbm.h" // ER-429 local (Ringsmith)
+ 
+ #include <unordered_set>
+ #include "Kernel/Syscalls/Helpers/State.h"
+@@ -2210,6 +2211,7 @@
+     {
+         toggleVisible();
+     }
++    ps2_host_kbm::setUiOpen(m_visible); // ER-429 local: the panel needs the pointer, the game then gets no clicks
+ 
+     if (!m_visible)
+     {
+diff -ruN a/ps2xRuntime/src/lib/ps2_host_kbm.cpp b/ps2xRuntime/src/lib/ps2_host_kbm.cpp
+--- a/ps2xRuntime/src/lib/ps2_host_kbm.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/ps2_host_kbm.cpp	2026-12-12 16:38:44.218880400 -0500
+@@ -0,0 +1,437 @@
++// ER-429 (Ringsmith local patch): see runtime/ps2_host_kbm.h.
++//
++// Raw input gives the mouse's own counts (no pointer speed, no acceleration) and the keys by position. One raw-input
++// registration counts for the whole program; raylib makes its own only in DisableCursor(), which the port never calls.
++// Keys and buttons are taken only while the game's window is in front; losing the focus releases everything.
++#include "runtime/ps2_host_kbm.h"
++
++#include <cstdlib>
++#include <cstring>
++
++namespace ps2_host_kbm
++{
++    namespace
++    {
++        bool envIs(const char *name, const char *value)
++        {
++            const char *v = std::getenv(name);
++            if (v == nullptr)
++                return false;
++            for (; *v != 0 && *value != 0; ++v, ++value)
++                if ((*v | 0x20) != (*value | 0x20))
++                    return false;
++            return *v == 0 && *value == 0;
++        }
++        bool envFlag(const char *name)
++        {
++            const char *v = std::getenv(name);
++            return v != nullptr && v[0] != 0 && v[0] != '0';
++        }
++    }
++
++    Mode mode()
++    {
++        static const Mode s_mode = []()
++        {
++            if (envFlag("PS2X_NO_PAD_INPUT"))
++                return Mode::Off;
++            if (envIs("PS2X_PAD", "raylib"))
++                return Mode::Old;
++            if (envIs("PS2X_KBM", "off") || envIs("PS2X_KBM", "0"))
++                return Mode::Off;
++            if (envIs("PS2X_KBM", "old"))
++                return Mode::Old;
++#if defined(_WIN32)
++            return Mode::On;
++#else
++            return Mode::Old; // no raw reader for other systems yet
++#endif
++        }();
++        return s_mode;
++    }
++}
++
++#if defined(_WIN32)
++
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++
++#include <atomic>
++#include <cstdarg>
++#include <cstdio>
++#include <mutex>
++#include <thread>
++
++namespace ps2_host_kbm
++{
++    namespace
++    {
++        constexpr kbm::TimeUs kFocusClickUs = 100000; // a click this soon after the window came to the front was for that
++        constexpr kbm::TimeUs kMergeMoveUs = 2000;    // mice report up to 8000 times a second
++        constexpr size_t kMaxQueue = 4096;
++        constexpr UINT kTickMs = 15;
++
++        std::atomic<HWND> g_window{nullptr};
++        std::atomic<bool> g_wantCapture{false};
++        std::atomic<bool> g_captured{false};
++        std::atomic<bool> g_uiOpen{false};
++        std::atomic<bool> g_stopped{false};
++
++        std::mutex g_queueMutex;
++        std::vector<kbm::Event> g_queue;
++
++        // reader thread only
++        bool g_focused = false;
++        kbm::TimeUs g_focusT = 0;
++        bool g_down[kbm::kInputCount]{}; // given to the game as pressed
++        bool g_held[256]{};              // keys physically down, whatever window is in front
++        int g_wheelRest = 0;
++        bool g_haveAbs = false;
++        long g_absX = 0, g_absY = 0;
++
++        // window thread only
++        bool g_hidden = false;
++        std::atomic<int> g_logLines{0};
++
++        void logLine(const char *fmt, ...)
++        {
++            if (g_logLines.fetch_add(1) >= 200)
++                return;
++            char buf[256];
++            va_list ap;
++            va_start(ap, fmt);
++            std::vsnprintf(buf, sizeof(buf), fmt, ap);
++            va_end(ap);
++            std::fprintf(stdout, "[kbm] %s\n", buf);
++            std::fflush(stdout);
++        }
++
++        bool altOrWindowsKey()
++        {
++            auto held = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
++            return held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN);
++        }
++
++        bool inFront()
++        {
++            const HWND w = g_window.load();
++            return w != nullptr && GetForegroundWindow() == w && !g_stopped.load();
++        }
++
++        void push(kbm::Event::Kind kind, int a = 0, int b = 0)
++        {
++            kbm::Event ev;
++            ev.t = now();
++            ev.kind = kind;
++            ev.a = a;
++            ev.b = b;
++            std::lock_guard<std::mutex> lock(g_queueMutex);
++            if (kind == kbm::Event::Kind::Move && !g_queue.empty())
++            {
++                kbm::Event &last = g_queue.back();
++                if (last.kind == kbm::Event::Kind::Move &&
++                    (ev.t - last.t <= kMergeMoveUs || g_queue.size() >= kMaxQueue))
++                {
++                    last.a += a;
++                    last.b += b;
++                    return;
++                }
++            }
++            g_queue.push_back(ev);
++        }
++
++        // Lets go of the pointer at once, from any thread; windowFrame() shows it again.
++        void releasePointer()
++        {
++            if (g_captured.exchange(false))
++                ClipCursor(nullptr);
++        }
++
++        void checkFocus()
++        {
++            const bool f = inFront();
++            if (f != g_focused)
++            {
++                g_focused = f;
++                if (f)
++                    g_focusT = now();
++                else
++                {
++                    std::memset(g_down, 0, sizeof(g_down));
++                    g_wheelRest = 0;
++                    push(kbm::Event::Kind::ReleaseAll);
++                }
++                logLine(f ? "the game's window is in front" : "the window lost the focus: every key released");
++            }
++            if (!f || altOrWindowsKey())
++                releasePointer();
++        }
++
++        void button(int input, bool down)
++        {
++            if (down)
++            {
++                if (g_down[input])
++                    return;
++                g_down[input] = true;
++                push(kbm::Event::Kind::Down, input);
++            }
++            else if (g_down[input])
++            {
++                g_down[input] = false;
++                push(kbm::Event::Kind::Up, input);
++            }
++        }
++
++        void onKey(const RAWKEYBOARD &k)
++        {
++            if (k.VKey == 0xFF || k.MakeCode == 0 || k.MakeCode > 0x7F || (k.Flags & RI_KEY_E1))
++                return; // overrun, Pause, and codes outside set 1
++            const bool ext = (k.Flags & RI_KEY_E0) != 0;
++            if (ext && (k.MakeCode == 0x2A || k.MakeCode == 0x36))
++                return; // the shifts the keyboard puts around the arrow keys by itself
++            const int input = static_cast<int>(k.MakeCode) | (ext ? kbm::kExt : 0);
++            const bool down = (k.Flags & RI_KEY_BREAK) == 0;
++            // A key already down repeats. One held since before the window came to the front (the Tab of Alt+Tab) stays
++            // out until it is pressed again.
++            const bool repeat = down && g_held[input];
++            g_held[input] = down;
++            if (repeat)
++                return;
++            // With Alt or a Windows key held a key is for Windows (Alt+Tab, Alt+Enter, Win+D ...)
++            if (down && (!g_focused || altOrWindowsKey()))
++                return;
++            button(input, down);
++        }
++
++        // A button counts when the pointer is ours, or when it is over the picture.
++        bool mouseForGame()
++        {
++            if (!g_focused || g_uiOpen.load())
++                return false;
++            if (g_captured.load())
++                return true;
++            const HWND w = g_window.load();
++            POINT p;
++            RECT r;
++            if (!GetCursorPos(&p) || WindowFromPoint(p) != w || !ScreenToClient(w, &p) || !GetClientRect(w, &r))
++                return false;
++            return PtInRect(&r, p) != FALSE && !altOrWindowsKey();
++        }
++
++        void onMouse(const RAWMOUSE &m)
++        {
++            if (m.usFlags & MOUSE_MOVE_ABSOLUTE)
++            {
++                // remote desktops and tablets give a place, not a movement: 0 .. 65535 across the screen
++                const bool all = (m.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
++                const long x = MulDiv(m.lLastX, GetSystemMetrics(all ? SM_CXVIRTUALSCREEN : SM_CXSCREEN), 65535);
++                const long y = MulDiv(m.lLastY, GetSystemMetrics(all ? SM_CYVIRTUALSCREEN : SM_CYSCREEN), 65535);
++                if (g_haveAbs && g_captured.load() && (x != g_absX || y != g_absY))
++                    push(kbm::Event::Kind::Move, static_cast<int>(x - g_absX), static_cast<int>(y - g_absY));
++                g_haveAbs = true;
++                g_absX = x;
++                g_absY = y;
++            }
++            else if ((m.lLastX != 0 || m.lLastY != 0) && g_captured.load())
++                push(kbm::Event::Kind::Move, static_cast<int>(m.lLastX), static_cast<int>(m.lLastY));
++
++            const USHORT f = m.usButtonFlags;
++            if (f == 0)
++                return;
++            const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0; // raw input knows nothing of left-handed mice
++            const int left = swapped ? kbm::kMouseRight : kbm::kMouseLeft;
++            const int right = swapped ? kbm::kMouseLeft : kbm::kMouseRight;
++
++            constexpr USHORT kAnyDown = RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
++                                        RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN;
++            if ((f & kAnyDown) != 0 && now() - g_focusT >= kFocusClickUs && mouseForGame())
++            {
++                if (f & RI_MOUSE_LEFT_BUTTON_DOWN) button(left, true);
++                if (f & RI_MOUSE_RIGHT_BUTTON_DOWN) button(right, true);
++                if (f & RI_MOUSE_MIDDLE_BUTTON_DOWN) button(kbm::kMouseMiddle, true);
++                if (f & (RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN))
++                    button((f & RI_MOUSE_BUTTON_4_DOWN) ? kbm::kMouseX1 : kbm::kMouseX2, true);
++            }
++            if (f & RI_MOUSE_LEFT_BUTTON_UP) button(left, false);
++            if (f & RI_MOUSE_RIGHT_BUTTON_UP) button(right, false);
++            if (f & RI_MOUSE_MIDDLE_BUTTON_UP) button(kbm::kMouseMiddle, false);
++            if (f & RI_MOUSE_BUTTON_4_UP) button(kbm::kMouseX1, false);
++            if (f & RI_MOUSE_BUTTON_5_UP) button(kbm::kMouseX2, false);
++
++            if ((f & RI_MOUSE_WHEEL) && mouseForGame())
++            {
++                // fine wheels send parts of a notch
++                g_wheelRest += static_cast<SHORT>(m.usButtonData);
++                const int notches = g_wheelRest / WHEEL_DELTA;
++                g_wheelRest -= notches * WHEEL_DELTA;
++                if (notches != 0)
++                    push(kbm::Event::Kind::Wheel, notches);
++            }
++        }
++
++        LRESULT CALLBACK windowProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
++        {
++            if (msg == WM_INPUT)
++            {
++                checkFocus();
++                alignas(8) BYTE buf[256];
++                UINT size = sizeof(buf);
++                const UINT got = GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &size,
++                                                 sizeof(RAWINPUTHEADER));
++                if (got != static_cast<UINT>(-1) && got >= sizeof(RAWINPUTHEADER))
++                {
++                    const RAWINPUT *ri = reinterpret_cast<const RAWINPUT *>(buf);
++                    if (ri->header.dwType == RIM_TYPEKEYBOARD)
++                        onKey(ri->data.keyboard);
++                    else if (ri->header.dwType == RIM_TYPEMOUSE)
++                        onMouse(ri->data.mouse);
++                }
++                return DefWindowProcA(h, msg, wp, lp);
++            }
++            if (msg == WM_TIMER)
++            {
++                checkFocus();
++                return 0;
++            }
++            return DefWindowProcA(h, msg, wp, lp);
++        }
++
++        void readerThread()
++        {
++            WNDCLASSA wc{};
++            wc.lpfnWndProc = windowProc;
++            wc.hInstance = GetModuleHandleA(nullptr);
++            wc.lpszClassName = "RingsmithKbm";
++            RegisterClassA(&wc);
++            const HWND h = CreateWindowExA(0, wc.lpszClassName, "", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance,
++                                           nullptr);
++            RAWINPUTDEVICE d[2]{};
++            d[0].usUsagePage = 0x01; // generic desktop
++            d[0].usUsage = 0x02;     // mouse
++            d[0].dwFlags = RIDEV_INPUTSINK; // this hidden window never has the focus itself; onKey / onMouse ask for it
++            d[0].hwndTarget = h;
++            d[1] = d[0];
++            d[1].usUsage = 0x06; // keyboard
++            if (h == nullptr || !RegisterRawInputDevices(d, 2, sizeof(d[0])))
++            {
++                logLine("raw input is not available (error %lu): no keyboard and no mouse", GetLastError());
++                return;
++            }
++            SetTimer(h, 1, kTickMs, nullptr);
++            checkFocus();
++            MSG msg;
++            while (GetMessageA(&msg, nullptr, 0, 0) > 0)
++                DispatchMessageA(&msg);
++        }
++    }
++
++    kbm::TimeUs now()
++    {
++        static const LONGLONG s_freq = []()
++        {
++            LARGE_INTEGER f;
++            QueryPerformanceFrequency(&f);
++            return f.QuadPart;
++        }();
++        LARGE_INTEGER c;
++        QueryPerformanceCounter(&c);
++        return (c.QuadPart / s_freq) * 1000000 + (c.QuadPart % s_freq) * 1000000 / s_freq;
++    }
++
++    bool start(void *nativeWindow)
++    {
++        if (nativeWindow == nullptr || g_window.load() != nullptr)
++            return false;
++        g_window.store(static_cast<HWND>(nativeWindow));
++        std::thread(readerThread).detach();
++        return true;
++    }
++
++    int windowFrame()
++    {
++        const HWND w = g_window.load();
++        if (w == nullptr)
++            return 0;
++        const bool want = g_wantCapture.load() && !g_uiOpen.load() && inFront() && !altOrWindowsKey();
++        if (want)
++        {
++            // the pointer waits in the middle of the picture, so that no click lands anywhere else
++            RECT r;
++            POINT c;
++            if (GetClientRect(w, &r))
++            {
++                c.x = (r.left + r.right) / 2;
++                c.y = (r.top + r.bottom) / 2;
++                ClientToScreen(w, &c);
++                const RECT clip{c.x, c.y, c.x + 1, c.y + 1};
++                RECT is;
++                if (!GetClipCursor(&is) || !EqualRect(&is, &clip))
++                    ClipCursor(&clip);
++                if (!g_captured.exchange(true))
++                    logLine("pointer held (free-look)");
++            }
++        }
++        else if (g_captured.load())
++            releasePointer();
++
++        const bool hide = g_captured.load();
++        if (hide == g_hidden)
++            return 0;
++        g_hidden = hide;
++        if (!hide)
++            logLine("pointer free");
++        return hide ? 1 : -1;
++    }
++
++    void stop()
++    {
++        g_stopped.store(true);
++        g_wantCapture.store(false);
++        releasePointer();
++    }
++
++    void setUiOpen(bool open)
++    {
++        g_uiOpen.store(open);
++    }
++
++    void wantCapture(bool on)
++    {
++        g_wantCapture.store(on);
++    }
++
++    void drain(std::vector<kbm::Event> &out)
++    {
++        std::lock_guard<std::mutex> lock(g_queueMutex);
++        out.insert(out.end(), g_queue.begin(), g_queue.end());
++        g_queue.clear();
++    }
++}
++
++#else // not Windows: PS2X_KBM is Old there
++
++#include <chrono>
++
++namespace ps2_host_kbm
++{
++    bool start(void *) { return false; }
++    int windowFrame() { return 0; }
++    void stop() {}
++    void setUiOpen(bool) {}
++    void wantCapture(bool) {}
++    void drain(std::vector<kbm::Event> &) {}
++    kbm::TimeUs now()
++    {
++        return std::chrono::duration_cast<std::chrono::microseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++            .count();
++    }
++}
++
++#endif
+diff -ruN a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp	2026-12-12 16:38:43.133666600 -0500
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp	2026-12-12 16:38:43.164962800 -0500
+@@ -1,5 +1,7 @@
+ #include "runtime/ps2_pad.h"
+ #include "runtime/ps2_host_pads.h"
++#include "runtime/er_free_look.h" // ER-429
++#include "runtime/ps2_host_kbm.h" // ER-429
+ #include "ps2_host_backend.h"
+ #include <cstdlib>
+ #include <cstring>
+@@ -38,7 +40,8 @@
+         return s_noPadInput;
+     }
+ 
+-    // The runtime's original keyboard mapping (used alone when no gamepad is connected, before ER-178).
++    // The runtime's original keyboard mapping (used alone when no gamepad is connected, before ER-178); since ER-429
++    // only with PS2X_KBM=old.
+     uint16_t keyboardBits()
+     {
+         uint16_t b = 0;
+@@ -113,7 +116,20 @@
+     if (port != 0)
+         return;
+     const ps2_host_pads::State host = ps2_host_pads::read();
+-    const uint16_t bits = static_cast<uint16_t>(host.buttons | (IsWindowReady() ? keyboardBits() : 0u));
++    // ER-429: the keyboard and mouse as actions (the default), the mapping from before it, or neither.
++    uint16_t keys = 0;
++    switch (ps2_host_kbm::mode())
++    {
++    case ps2_host_kbm::Mode::On:
++        keys = er_free_look::padRead(host.buttons);
++        break;
++    case ps2_host_kbm::Mode::Old:
++        keys = IsWindowReady() ? keyboardBits() : uint16_t(0);
++        break;
++    case ps2_host_kbm::Mode::Off:
++        break;
++    }
++    const uint16_t bits = static_cast<uint16_t>(host.buttons | keys);
+     const uint16_t lowActive = static_cast<uint16_t>(~bits);
+     data[2] = static_cast<uint8_t>(lowActive & 0xFF);
+     data[3] = static_cast<uint8_t>(lowActive >> 8);
+@@ -129,8 +145,8 @@
+         data[8 + i] = (bits & kOrder[i]) ? 0xFFu : 0x00u;
+     if (s_analogTriggers && host.connected)
+     {
+-        const bool kbL2 = IsWindowReady() && IsKeyDown(KEY_LEFT_SHIFT);
+-        const bool kbR2 = IsWindowReady() && IsKeyDown(KEY_RIGHT_SHIFT);
++        const bool kbL2 = (keys & PAD_L2) != 0;
++        const bool kbR2 = (keys & PAD_R2) != 0;
+         data[18] = kbL2 ? 0xFFu : host.l2;
+         data[19] = kbR2 ? 0xFFu : host.r2;
+     }
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-12 16:38:43.321338200 -0500
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-12 16:38:43.353546900 -0500
+@@ -8,6 +8,8 @@
+ #include "runtime/gs/er142_gs_capture.h"
+ #include "vu/er139_vu1_capture.h" // ER-257 local (Ringsmith)
+ #include "runtime/er347_fps.h" // ER-347 local (Ringsmith)
++#include "runtime/er_free_look.h" // ER-429 local (Ringsmith): keyboard and mouse
++#include "runtime/ps2_host_kbm.h"
+ #ifdef PS2X_GS_HARDWARE
+ #include "runtime/gs/gs_gpu_backend.h" // ER-358 local (Ringsmith): the game's default renderer
+ #endif
+@@ -748,6 +750,7 @@
+ #else
+         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
++        SetExitKey(KEY_NULL); // ER-429 local: Esc never closes the game (raylib's standard exit key)
+         SetWindowPosition(1920 + 100, 100); // ER-008 local: secondary monitor
+         // ER-008 local: muted run. ER-074 local run convenience: PS2X_AUDIO=1 opens the audio device (LuciDin's
+         // driving sessions); muted stays the default.
+@@ -2383,6 +2386,10 @@
+     Texture2D frameTex = LoadTextureFromImage(blank);
+     UnloadImage(blank);
+ 
++#if !defined(PLATFORM_VITA)
++    er_free_look::install(*this, GetWindowHandle()); // ER-429 local: keyboard and mouse, before the game thread starts
++#endif
++
+     std::atomic<bool> gameThreadFinished{false};
+ 
+     std::thread gameThread([&]()
+@@ -2472,6 +2479,13 @@
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+         }
+         EndDrawing();
++#if !defined(PLATFORM_VITA)
++        // ER-429 local: the pointer is held and hidden only while free-look wants it
++        if (const int pointer = ps2_host_kbm::windowFrame(); pointer > 0)
++            HideCursor();
++        else if (pointer < 0)
++            ShowCursor();
++#endif
+         // ER-347 local: the frame counter (PS2X_FPS_LOG=1 log line; title bar unless PS2X_FPS_TITLE=0). The title is
+         // set here, on the window's own thread (InitWindow ran on it), and only in a window: Fullscreen and Borderless
+         // have no title bar.
+@@ -2491,6 +2505,7 @@
+         }
+     }
+ 
++    ps2_host_kbm::stop(); // ER-429 local: lets go of the pointer
+     requestStop();
+     if (gameThread.joinable())
+     {
