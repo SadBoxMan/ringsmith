@@ -335,6 +335,7 @@ void filesPage(App &a)
                 from = d;
         }
         ImGui::TextDisabled("Copies about 1.3 GB to %s", utf8(to).c_str());
+        ImGui::TextDisabled("Another kind of image (BIN, CHD, CSO)? Please convert it to ISO first.");
         if (!from.empty())
         {
             a.problem.clear();

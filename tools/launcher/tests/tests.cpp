@@ -622,6 +622,18 @@ static void extractTests()
     put(dir / "raw.bin", std::string("\0\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\0", 12) + std::string(50000, 'x'));
     fails(dir / "raw.bin", dir / "x", "a raw image");
     check(why.find("BIN") != std::string::npos, "and it says so");
+    struct { const char *file; std::string start; const char *word; } kinds[] = {
+        {"a.chd", "MComprHD", "chdman"}, {"a.cso", "CISO", "CSO"}, {"a.zso", "ZISO", "ZSO"}, {"a.zip", "PK\x03\x04", "unpack"},
+        {"a.7z", "7z\xBC\xAF\x27\x1C", "7z"}, {"a.rar", "Rar!", "RAR"}, {"a.gz", "\x1F\x8B", "GZ"}, {"a.cue", "FILE \"a.bin\" BINARY", "CUE"},
+        {"a.mdf", "something else", "convert"}};
+    for (const auto &k : kinds)
+    {
+        put(dir / k.file, k.start + std::string(40000, 'x'));
+        fails(dir / k.file, dir / "x", k.file);
+        check(why.find(k.word) != std::string::npos && why.find("ISO") != std::string::npos, std::string(k.file) + " is named, and what to do: " + why);
+    }
+    put(dir / "good.bin", good); // a BIN with plain 2,048-byte sectors is an ISO by another name
+    check(iso.open(dir / "good.bin", &why), "a BIN that is really an ISO is taken");
     put(dir / "cut.iso", good.substr(0, 26u * 2048u));
     fails(dir / "cut.iso", dir / "cut", "an image that was cut short");
     check(!fs::exists(dir / "cut/SLUS_200.15") && !fs::exists(dir / "cut/SLUS_200.15.part"), "and no half file");

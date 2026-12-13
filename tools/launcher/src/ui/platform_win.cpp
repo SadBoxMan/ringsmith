@@ -72,7 +72,7 @@ fs::path chooseProgram(void *window, const fs::path &start)
 }
 fs::path chooseImage(void *window)
 {
-    constexpr COMDLG_FILTERSPEC kind = {L"Disc images (*.iso)", L"*.iso"};
+    constexpr COMDLG_FILTERSPEC kind = {L"Disc images", L"*.iso;*.bin;*.img;*.cue;*.chd;*.cso;*.zso;*.mdf"}; // others than ISO get an explanation
     return choose(window, {}, L"Choose your own disc image", &kind);
 }
 

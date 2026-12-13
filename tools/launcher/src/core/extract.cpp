@@ -50,11 +50,26 @@ bool IsoImage::open(const fs::path &p, std::string *why)
     _fseeki64(m_file.get(), 0, SEEK_END);
     m_size = static_cast<std::uint64_t>(std::max<long long>(0, _ftelli64(m_file.get())));
     unsigned char s[kSector];
+    // other ways to keep a disc: named, with what to do (LuciDin, Sat 12 Dec 2026)
+    static constexpr struct { std::string_view start; const char *message; } kOther[] = {
+        {"MComprHD", "This is a CHD image. Please convert it to an ISO image first, for example with chdman (extractdvd)."},
+        {"CISO", "This is a CSO image. Please convert it to an ISO image first, for example with maxcso (--decompress)."},
+        {"ZISO", "This is a ZSO image. Please convert it to an ISO image first, for example with maxcso (--decompress)."},
+        {"PK\x03\x04", "This is a ZIP archive. Please unpack it first, then choose the ISO image inside."},
+        {"7z\xBC\xAF\x27\x1C", "This is a 7z archive. Please unpack it first, then choose the ISO image inside."},
+        {"Rar!", "This is a RAR archive. Please unpack it first, then choose the ISO image inside."},
+        {"\x1F\x8B", "This is a GZ archive. Please unpack it first, then choose the ISO image inside."},
+    };
+    for (const auto &o : kOther)
+        if (read(0, s, o.start.size()) && std::memcmp(s, o.start.data(), o.start.size()) == 0)
+            return fail(o.message);
+    if (sameText(utf8(p.extension()), ".cue"))
+        return fail("This CUE file only describes an image. Please make an ISO image from your disc, or convert the BIN file beside it to ISO.");
     static constexpr unsigned char kRaw[12] = {0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0};
     if (read(0, s, 12u) && std::memcmp(s, kRaw, 12u) == 0)
-        return fail("This is a raw image (BIN). Please use an ISO image.");
+        return fail("This is a raw image (BIN). Please convert it to an ISO image first, or make an ISO image from your disc.");
     if (!read(16u * kSector, s, kSector) || s[0] != 1u || std::memcmp(s + 1, "CD001", 5) != 0)
-        return fail("This file is not an ISO disc image.");
+        return fail("This file is not an ISO disc image. If it is another kind of image, please convert it to ISO first.");
     if (s[128] != 0u || s[129] != 8u) // sector size, 2048
         return fail("This disc image has an unusual format.");
     m_root = {le32(s + 156 + 2) * kSector, le32(s + 156 + 10), true};
