@@ -8141,3 +8141,49 @@ modules as the host's "not created" lines in the four cases where the renderer s
 
 - Recomp: `patches/er437_gs_subgroup_check.patch`, `patches/README.md` row 52, this section.
 - Patch 52's files: `src/lib/gs/gpu/er277_vk.h`, `er277_vk.cpp`, `gs_gpu_backend.cpp`. Outside git: `C:\rs\recomp\work_er437\`.
+
+## 74. ER-435: looking up and down to 85 degrees, an option (Sat 12 Dec 2026)
+
+Written by ER-435 (Opus 5.5, high, Ultracode off; in ER-429's session), Sat 12 Dec 2026, from 16:41 Eastern. Specification:
+`docs/input_design.md` 3.6 (card K5). Patch 57, `patches/er435_look_limit.patch`.
+
+**Short answer: `PS2X_LOOK_LIMIT=85` lets the view go to 85 degrees up and down, for mouse, keys and pads; unset it
+is the game's own 57.3 degrees, to the bit.** Nothing is missing in the pictures taken at 85 degrees. LuciDin's live check is still
+to come (none on Sat 12 Dec).
+
+### 74.1 The change
+
+- The game limits the pitch with two constants in `func_00119FE0`: +1.0 loaded at 0x11AFF0, -1.0 at 0x11B014.
+  `tools/recomp/er435_look_limit.py` makes the generated C++ load `er_free_look::g_lookLimitBits` there instead. The three
+  build scripts run it before every build; it does nothing twice, nothing without patch 57, and `--undo` gives the
+  generated file back byte for byte.
+- Patch 57 (`er_free_look.h` / `.cpp`, `er_free_look_install.cpp`): the value, the setting, mouse look with the same limit.
+  If an exe was built without the script, the option says so in the log and stays at 57.
+- 57 to 85, so a smaller clean angle could be chosen.
+
+### 74.2 Proof
+
+| Check | Result |
+|---|---|
+| The generated lines 0x11AFEC to 0x11B02B, as generated and as prepared, compiled side by side (`snippet_test.py`) | 6,000,014 pitches (all special floats, random bits, +-2.0): 0 differ with nothing set; at 85 none past the limit, none inside it changed |
+| `er429_kbm_tests.cpp` with the new `testLimit` | 6,631 checks, 0 failed; ER-429's live recording replays with 0 differences |
+| In the game, unset: LuciDin's route from L1 on an exe with the original generated file and one with the prepared file | 2,073 walking steps, 0 differ (view, rings, charge, buttons, every guard; `cmp_runs.py`); those steps look 39 degrees down and 49 up, so the limit itself is covered by the row above, not by this one |
+| Pictures at 85 up and down, four directions (Hardware) | save rooms Cliff Forest, Tower of Storms, Waterfall Cavern, Magic Laboratory, Disposal Valley; Worshipping Area at the bridge, on it and beyond: floor, ceiling, walls and sky complete; sword and magic work at 85 up and down |
+| HP falling by 2 a second in Disposal Valley in those runs | the place's own: the same steps (1,428 and 1,488) with the option unset |
+| Black between the planks of the bridge | the chasm, black at a normal angle too |
+| Live run with LuciDin | not yet: cave, outdoors, a fight, a conversation while tilted; free-look off; pad and keyboard together |
+
+### 74.3 Slow when looking down in the Worshipping Area (not this option's doing)
+
+Frame time at the start of the bridge by angle, GPU-bound (Hardware, S1): level 20 ms, 30 degrees 21-25, 45: 20-54, **57 (as
+shipped): 85**, 61: 87-214, 65: 145-167, 69: 99-110, 73: 202-238, 77: 159-179, 81: 133-144, 85: 97-101. The option makes
+the slow range reachable, not the slowness. **Unconfirmed figures**: run S1
+(17:58-18:02) ran mostly beside another card's two runaway link jobs (from 18:00, about 8 CPU cores). The slowness itself
+was there before them, in run P1 (17:48-17:54): 10 FPS at the start of the bridge and 5 to 6 on it looking down at 85
+degrees in some directions, 47 to 53 in the others. To be timed again on a quiet PC (`retime.ps1`). No capture yet: the one taken missed the moment. To repeat on a quiet card: the event player with `logs\down57.txt`.
+
+### 74.4 Not verified / Unofficial
+
+- Not verified: areas other than those named; looking at an object and talking while tilted past 57 [live run]; magic against
+  enemies from steep angles; scripts that turn the view from a steep angle.
+- Every name in the patch is Unofficial.

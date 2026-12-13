@@ -45,7 +45,7 @@ port knows which applies. Keys are taken by their position, so W A S D stays in 
   that brings the window back is not given to the game.
 * **Free-look** (off by default) turns the view with the mouse, the same angle for the same hand movement at any frame
   rate. While it is on and you are walking, the pointer is hidden and held; a menu, a conversation, Alt, a Windows key
-  or another window let it go. The view is limited up and down as with the pad (57 degrees).
+  or another window let it go. The view is limited up and down as with the pad (57 degrees, or `PS2X_LOOK_LIMIT`).
 * It is ignored, and not saved up, whenever the game itself ignores the pad: conversations, cutscenes, death.
 
 | Variable | Values | Effect |
@@ -57,6 +57,7 @@ port knows which applies. Keys are taken by their position, so W A S D stays in 
 | `PS2X_MOUSE_SENS` | 0.1 to 10, default 1 | free-look speed: 1 = 0.04 degrees per mouse count |
 | `PS2X_MOUSE_SENS_Y` | 0.1 to 10, default 1 | an extra factor for up and down |
 | `PS2X_MOUSE_INVERT_Y` | `on`, `off` (default) | mouse forward looks down |
+| `PS2X_LOOK_LIMIT` | 57 (default) to 85 | how far the view goes up and down, in degrees, for the mouse, the keys and pads alike (ER-435) |
 | `PS2X_KBM_RECORD` | a file | for tests: writes the keys and mouse movement given to the game, with their step, as text |
 
 `PS2X_NO_PAD_INPUT=1` reads nothing at all, and `PS2X_PAD=raylib` keeps the runtime's original pad and keyboard code.

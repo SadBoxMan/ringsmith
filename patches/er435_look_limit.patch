@@ -1,0 +1,144 @@
+diff -ruN a/ps2xRuntime/include/runtime/er_free_look.h b/ps2xRuntime/include/runtime/er_free_look.h
+--- a/ps2xRuntime/include/runtime/er_free_look.h	2026-12-12 18:05:36.063621100 -0500
++++ b/ps2xRuntime/include/runtime/er_free_look.h	2026-12-12 18:05:36.107137400 -0500
+@@ -23,6 +23,13 @@
+     constexpr uint32_t kWalkFunction = 0x119FE0u;
+     constexpr uint32_t kActFunction = 0x126338u;
+ 
++    // ER-435: the limit of looking up and down inside the generated func_00119FE0, as the bits of a float. The game loads
++    // +1.0 at 0x11AFF0 and -1.0 at 0x11B014; tools/recomp/er435_look_limit.py makes the generated code load this
++    // value instead, after every regeneration. 0x3F800000 (1.0) = as shipped.
++    extern uint32_t g_lookLimitBits;
++    // Set by the prepared file itself when the program starts: false = the script has not run on this tree.
++    extern bool g_lookLimitWired;
++
+     struct Settings
+     {
+         bool freeLook = false;             // PS2X_FREELOOK
+@@ -30,6 +37,7 @@
+         float sensitivity = 1.0f;          // PS2X_MOUSE_SENS, 0.1 .. 10
+         float vertical = 1.0f;             // PS2X_MOUSE_SENS_Y, 0.1 .. 10, on top of the first
+         bool invertY = false;              // PS2X_MOUSE_INVERT_Y
++        float lookLimit = 1.0f;            // PS2X_LOOK_LIMIT, radians up and down; the game's own is 1.0 (57 degrees)
+     };
+ 
+     // Where the events, the time and the pointer capture come from (ps2_host_kbm, or a test).
+@@ -65,6 +73,8 @@
+ 
+     // The parts below work on the game's memory alone (used by the hooks; public for the tests and the replay).
+     void turnView(uint8_t *rdram, int dx, int dy, const Settings &settings);
++    // PS2X_LOOK_LIMIT: degrees, 57 (the game's own, exactly 1.0 radians) to 85. False = not such a number.
++    bool lookLimitFromText(const char *text, float &radians);
+     void ringCommand(uint8_t *rdram, int8_t command);
+     void setCross(uint8_t *rdram, bool on);
+     bool playerLocked(const uint8_t *rdram);
+diff -ruN a/ps2xRuntime/src/lib/er_free_look.cpp b/ps2xRuntime/src/lib/er_free_look.cpp
+--- a/ps2xRuntime/src/lib/er_free_look.cpp	2026-12-12 18:05:36.066622600 -0500
++++ b/ps2xRuntime/src/lib/er_free_look.cpp	2026-12-12 18:05:36.152151700 -0500
+@@ -5,15 +5,19 @@
+ 
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace er_free_look
+ {
++    uint32_t g_lookLimitBits = 0x3F800000u; // 1.0
++    bool g_lookLimitWired = false;
++
+     namespace
+     {
+         constexpr uint32_t kRamSize = 0x02000000u;
+ 
+-        constexpr uint32_t kPitch = 0x1FF350u;         // float, radians, plus = up (Unconfirmed), limited to +-1.0
++        constexpr uint32_t kPitch = 0x1FF350u;         // float, radians, plus = up, limited to +-1.0 (ER-435: g_lookLimitBits)
+         constexpr uint32_t kYaw = 0x1FF354u;           // float, radians, plus = right, wraps at +-pi
+         constexpr uint32_t kScriptSteers = 0x1FF490u;  // u8, D_001FF390 + 0x100
+         constexpr uint32_t kInputPause = 0x1FF4FCu;    // s32, D_001FF390 + 0x16C, counted down inside func_00119FE0
+@@ -34,7 +38,6 @@
+ 
+         constexpr float kPi = 3.1415927f; // the game's own constants
+         constexpr float kTwoPi = 6.2831855f;
+-        constexpr float kPitchLimit = 1.0f;
+         constexpr uint32_t kCross = 0x4000u;
+ 
+         template <typename T>
+@@ -158,9 +161,9 @@
+             return false;
+         // 1 = this file format: E time kind a b | R read time context masks*8 pad -> bits |
+         // H read time context padCross guards*9 state*7 > state*7 | A read buttons > buttons (hex but for E, R, times)
+-        std::fprintf(g.rec, "er429 1 freelook %d deg %.9g sens %.9g vert %.9g invert %d\n", g.settings.freeLook ? 1 : 0,
++        std::fprintf(g.rec, "er429 1 freelook %d deg %.9g sens %.9g vert %.9g invert %d limit %.9g\n", g.settings.freeLook ? 1 : 0,
+                      g.settings.degreesPerCount, g.settings.sensitivity, g.settings.vertical,
+-                     g.settings.invertY ? 1 : 0);
++                     g.settings.invertY ? 1 : 0, g.settings.lookLimit);
+         return true;
+     }
+ 
+@@ -248,14 +251,26 @@
+         {
+             const float turn = static_cast<float>(s.invertY ? dy : -dy) * perCount * s.vertical;
+             float pitch = rd<float>(m, kPitch) + turn;
+-            if (pitch > kPitchLimit)
+-                pitch = kPitchLimit;
+-            if (pitch < -kPitchLimit)
+-                pitch = -kPitchLimit;
++            if (pitch > s.lookLimit)
++                pitch = s.lookLimit;
++            if (pitch < -s.lookLimit)
++                pitch = -s.lookLimit;
+             wr<float>(m, kPitch, pitch);
+         }
+     }
+ 
++    bool lookLimitFromText(const char *text, float &radians)
++    {
++        char *end = nullptr;
++        const float degrees = std::strtof(text, &end);
++        if (end == text || *end != 0 || !(degrees >= 57.0f && degrees <= 85.0f))
++            return false;
++        radians = degrees == 57.0f ? 1.0f : degrees * 3.14159265358979f / 180.0f;
++        if (radians < 1.0f)
++            radians = 1.0f; // the game's 1.0 is 57.3 degrees
++        return true;
++    }
++
+     void ringCommand(uint8_t *m, int8_t command)
+     {
+         if (rd<uint8_t>(m, kLocked) != 0 || rd<uint16_t>(m, kDead) != 0 || rd<uint8_t>(m, kMenuOpening) != 0)
+diff -ruN a/ps2xRuntime/src/lib/er_free_look_install.cpp b/ps2xRuntime/src/lib/er_free_look_install.cpp
+--- a/ps2xRuntime/src/lib/er_free_look_install.cpp	2026-12-12 18:05:36.065623300 -0500
++++ b/ps2xRuntime/src/lib/er_free_look_install.cpp	2026-12-12 18:05:36.162153100 -0500
+@@ -72,6 +72,23 @@
+ 
+     void install(PS2Runtime &runtime, void *nativeWindow)
+     {
++        // ER-435: the look limit, for pads as well; nothing set = the game's own 1.0, and no log line
++        float limit = 1.0f;
++        if (const char *text = std::getenv("PS2X_LOOK_LIMIT"); text != nullptr && text[0] != 0)
++        {
++            if (!lookLimitFromText(text, limit))
++                std::fprintf(stdout, "[er435] PS2X_LOOK_LIMIT=%s is not a number from 57 to 85: 57\n", text);
++            else if (!g_lookLimitWired)
++            {
++                limit = 1.0f;
++                std::fprintf(stdout, "[er435] this exe was built without tools/recomp/er435_look_limit.py: the look limit stays 57\n");
++            }
++            else
++                std::fprintf(stdout, "[er435] look limit %s degrees (%.5f radians)\n", text, limit);
++            std::fflush(stdout);
++        }
++        std::memcpy(&g_lookLimitBits, &limit, sizeof(limit));
++
+         const ps2_host_kbm::Mode mode = ps2_host_kbm::mode();
+         const GameFunction walk = slot(runtime, kWalkFunction);
+         const GameFunction act = slot(runtime, kActFunction);
+@@ -89,6 +106,7 @@
+         s.sensitivity = number("PS2X_MOUSE_SENS", 0.1f, 10.0f, 1.0f);
+         s.vertical = number("PS2X_MOUSE_SENS_Y", 0.1f, 10.0f, 1.0f);
+         s.invertY = flag("PS2X_MOUSE_INVERT_Y", false);
++        s.lookLimit = limit;
+         configure(s, Host{ps2_host_kbm::drain, ps2_host_kbm::now, ps2_host_kbm::wantCapture});
+         std::fprintf(stdout, "[kbm] keyboard and mouse on; free-look %s, sensitivity %g, vertical %g, invert Y %s\n",
+                      s.freeLook ? "on" : "off", s.sensitivity, s.vertical, s.invertY ? "on" : "off");

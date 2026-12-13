@@ -14,6 +14,8 @@ if "%TARGETS%"=="" set TARGETS=ps2EntryRunner
 rem the translated VU1 programs (game-derived C++, outside git), regenerated into this tree as build_game.bat does
 set RS=%~dp0..\..\..
 "%RS%\Decomp\.venv\Scripts\python.exe" -I "%~dp0vu1recomp" "%RS%\Decomp\disc\extract\SLUS_200.15" %T%\ps2xRuntime\src\runner_vu1 || exit /b 4
+rem ER-435: the look limit option needs two loads of the generated func_00119FE0 changed (nothing without patch 57)
+"%RS%\Decomp\.venv\Scripts\python.exe" -I "%~dp0er435_look_limit.py" %T% || exit /b 6
 cd /d %T% || exit /b 5
 cmake -S . -B out\game -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_RECOMP=OFF -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_RUNTIME_OB2=ON -DFETCHCONTENT_SOURCE_DIR_RAYLIB=%D%/raylib-src -DFETCHCONTENT_SOURCE_DIR_IMGUI=%D%/imgui-src -DFETCHCONTENT_SOURCE_DIR_RLIMGUI=%D%/rlimgui-src -DFETCHCONTENT_SOURCE_DIR_GLSLANG=%V%/glslang-src -DFETCHCONTENT_SOURCE_DIR_VOLK=%V%/volk-src -DFETCHCONTENT_SOURCE_DIR_VULKAN_HEADERS=%V%/vulkan_headers-src || exit /b 2
 cmake --build out\game -j 4 --target %TARGETS% -- -k 0 || exit /b 3

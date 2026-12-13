@@ -615,6 +615,37 @@ static void testLook(int hz)
     }
 }
 
+// ---- 4b. the look limit (ER-435) ----
+static void testLimit(int hz)
+{
+    const std::string at = " at " + std::to_string(hz);
+    const float rad = 0.04f * 3.14159265f / 180.0f;
+    const float limit = 85.0f * 3.14159265f / 180.0f;
+    float v = 0;
+    check(fl::lookLimitFromText("57", v) && v == 1.0f, "57 is the game's own 1.0, to the bit");
+    check(fl::lookLimitFromText("57.1", v) && v == 1.0f, "never below the game's own");
+    check(fl::lookLimitFromText("85", v) && near_(v, limit, 1e-6f), "85 degrees");
+    check(fl::lookLimitFromText("70", v) && near_(v, 70 * 3.14159265f / 180.0f, 1e-6f), "70 degrees");
+    for (const char *bad : {"", "56", "86", "90", "-85", "abc", "85x", "nan", "1.0"})
+    {
+        v = -1;
+        check(!fl::lookLimitFromText(bad, v) && v == -1, std::string("refused: ") + bad);
+    }
+    check(fl::Settings{}.lookLimit == 1.0f, "nothing set: 1.0");
+    check(fl::g_lookLimitBits == 0x3F800000u, "nothing set: the generated code loads 1.0");
+    fl::Settings s = FL();
+    fl::lookLimitFromText("85", s.lookLimit);
+    for (int dir : {-1, 1})
+    {
+        fresh();
+        Sim sim(hz, s, {mv(100, 0, dir * 9000), mv(300, 0, dir * -100)});
+        sim.run(0.25);
+        check(f(PITCH) == -dir * s.lookLimit, "up and down to 85" + at);
+        sim.run(0.25);
+        check(near_(f(PITCH), -dir * (limit - 100 * rad)), "and back from there" + at);
+    }
+}
+
 // ---- 5. rings ----
 struct RingState
 {
@@ -773,8 +804,8 @@ static int replay(const char *path, bool quiet)
     fl::Settings s;
     int version = 0, freeLook = 0, inv = 0;
     if (!std::fgets(line, sizeof line, fp) ||
-        std::sscanf(line, "er429 %d freelook %d deg %f sens %f vert %f invert %d", &version, &freeLook,
-                    &s.degreesPerCount, &s.sensitivity, &s.vertical, &inv) != 6 || version != 1)
+        std::sscanf(line, "er429 %d freelook %d deg %f sens %f vert %f invert %d limit %f", &version, &freeLook,
+                    &s.degreesPerCount, &s.sensitivity, &s.vertical, &inv, &s.lookLimit) < 6 || version != 1)
     {
         std::printf("not a record file\n");
         std::fclose(fp);
@@ -944,6 +975,7 @@ int main(int argc, char **argv)
         testButtons(hz);
         testCross(hz);
         testLook(hz);
+        testLimit(hz);
         testRings(hz);
         testRecord(hz, (tmp + "/er429_record_" + std::to_string(hz) + ".txt").c_str());
     }
