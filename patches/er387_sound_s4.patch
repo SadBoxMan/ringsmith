@@ -1,0 +1,1684 @@
+diff -ruN a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+--- a/ps2xIOP/CMakeLists.txt	2026-12-13 19:09:37.568756800 -0500
++++ b/ps2xIOP/CMakeLists.txt	2026-12-13 23:37:23.051165700 -0500
+@@ -14,6 +14,7 @@
+     src/emulator/core/iop_memory.cpp
+     src/emulator/core/iop_spu2.cpp
+     src/emulator/core/iop_spu2_capture.cpp
++    src/emulator/core/iop_spu2_voice.cpp
+     src/emulator/services/iop_module_loader.cpp
+     src/emulator/services/iop_rpc.cpp
+     src/emulator/imports/iop_cdvd.cpp
+@@ -69,6 +70,11 @@
+     target_include_directories(ps2_iop_spu2_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+     add_test(NAME ps2_iop_spu2_tests COMMAND ps2_iop_spu2_tests)
+ 
++    # Not a test: plays a PS2X_SPU2_CAPTURE file without the game (see the top of the file).
++    add_executable(ps2_iop_spu2_replay tests/iop_spu2_replay.cpp)
++    target_link_libraries(ps2_iop_spu2_replay PRIVATE ps2_iop)
++    target_include_directories(ps2_iop_spu2_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
++
+ endif()
+ 
+ install(TARGETS ps2_iop
+diff -ruN a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp	2026-12-13 19:13:35.285001000 -0500
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp	2026-12-13 23:37:23.050163600 -0500
+@@ -39,6 +39,25 @@
+ {
+     namespace
+     {
++        // Per voice at +0x10, per core at +0x400.
++        constexpr uint32_t kVoiceRegistersEnd = 0x180u;
++        constexpr uint32_t kVoicePitch = 0x4u;
++        constexpr uint32_t kVoiceAdsr1 = 0x6u;
++        constexpr uint32_t kVoiceAdsr2 = 0x8u;
++        constexpr uint32_t kVoiceLevel = 0xAu;
++        constexpr uint32_t kVoiceCurrentVolume = 0xCu;
++        // Per voice at +0xC: start, loop and current address, each a high and a low half.
++        constexpr uint32_t kVoiceAddresses = 0x1C0u;
++        constexpr uint32_t kVoiceAddressesEnd = 0x2E0u;
++        constexpr uint32_t kVoiceAddressStride = 0xCu;
++        // One bit per voice, voices 0 to 15 and 16 to 23.
++        constexpr uint32_t kPitchModulation = 0x180u;
++        constexpr uint32_t kNoise = 0x184u;
++        constexpr uint32_t kVoiceDryLeft = 0x188u;
++        constexpr uint32_t kVoiceDryRight = 0x190u;
++        constexpr uint32_t kKeyOn = 0x1A0u;
++        constexpr uint32_t kKeyOff = 0x1A4u;
++        constexpr uint32_t kEndFlags = 0x340u;
+         // Per core at +0x400.
+         constexpr uint32_t kMixer = 0x198u; // which inputs reach the dry / wet mix
+         constexpr uint32_t kAttributes = 0x19Au;
+@@ -55,8 +74,11 @@
+         constexpr uint32_t kVolumeStride = 0x28u;
+ 
+         constexpr uint16_t kAttributeEnable = 0x8000u;
++        constexpr uint16_t kAttributeUnmute = 0x4000u;
+         constexpr uint16_t kAttributeTransferMode = 0x0030u;
+         constexpr uint16_t kStatusTransferReady = 0x0080u;
++        constexpr uint16_t kMixVoicesLeft = 1u << 11u;
++        constexpr uint16_t kMixVoicesRight = 1u << 10u;
+         constexpr uint16_t kMixInputLeft = 1u << 7u;
+         constexpr uint16_t kMixInputRight = 1u << 6u;
+         constexpr uint16_t kMixExternalLeft = 1u << 3u;
+@@ -92,7 +114,7 @@
+     }
+ 
+     IopSpu2::IopSpu2(IopHost &host)
+-        : m_host(host), m_memory(MemoryWords), m_log(envOn("PS2X_SPU2_LOG")), m_profile(envOn("PS2X_SPU2_PROF"))
++        : m_host(host), m_memory(MemoryWords), m_voicesOn(switchValue("PS2X_SPU2_VOICES") != 0), m_log(envOn("PS2X_SPU2_LOG")), m_profile(envOn("PS2X_SPU2_PROF"))
+     {
+         m_pending.reserve(4096u);
+         if (spu2Enabled())
+@@ -140,9 +162,153 @@
+         std::fill_n(inputBuffer(core, 0u), 2u * BufferSamples, int16_t{0});
+     }
+ 
++    void IopSpu2::replayData(uint32_t address, const uint8_t *bytes, uint32_t size)
++    {
++        runTo(*m_clock);
++        std::memcpy(reinterpret_cast<uint8_t *>(m_memory.data()) + address, bytes, size);
++    }
++
++    void IopSpu2::replayBlock(uint32_t core, uint32_t half, const int16_t *block)
++    {
++        runTo(*m_clock);
++        for (uint32_t side = 0u; side < 2u; ++side)
++            std::copy_n(block + side * HalfSamples, HalfSamples, inputBuffer(core, side) + half * HalfSamples);
++    }
++
++    std::optional<uint16_t> IopSpu2::readVoice(uint32_t core, uint32_t local) const noexcept
++    {
++        const Core &state = m_cores[core];
++        if (local < kVoiceRegistersEnd)
++        {
++            if ((local & 0xFu) == kVoiceLevel)
++                return static_cast<uint16_t>(state.voices[local >> 4u].envelope.level());
++        }
++        else if (local >= kVoiceAddresses && local < kVoiceAddressesEnd)
++        {
++            const Spu2Voice &voice = state.voices[(local - kVoiceAddresses) / kVoiceAddressStride];
++            switch ((local - kVoiceAddresses) % kVoiceAddressStride)
++            {
++            case 4u:
++                return static_cast<uint16_t>(voice.loop() >> 16u);
++            case 6u:
++                return static_cast<uint16_t>(voice.loop());
++            case 8u:
++                return static_cast<uint16_t>(voice.address() >> 16u);
++            case 10u:
++                return static_cast<uint16_t>(voice.address());
++            default:
++                break;
++            }
++        }
++        else if (local == kEndFlags)
++            return static_cast<uint16_t>(state.endFlags);
++        else if (local == kEndFlags + 2u)
++            return static_cast<uint16_t>(state.endFlags >> 16u);
++        return std::nullopt;
++    }
++
++    void IopSpu2::writeVoice(uint32_t core, uint32_t local, uint16_t value)
++    {
++        Core &state = m_cores[core];
++        const uint32_t base = core * kCoreStride;
++        if (local < kVoiceRegistersEnd)
++        {
++            Spu2Voice &voice = state.voices[local >> 4u];
++            const uint32_t first = base + (local & ~0xFu);
++            switch (local & 0xFu)
++            {
++            case 0u:
++            case 2u:
++            {
++                const uint32_t side = (local & 2u) >> 1u;
++                if ((value & 0x8000u) == 0u)
++                {
++                    voice.volume[side] = fixedVolume(value);
++                    reg(first + kVoiceCurrentVolume + side * 2u) = static_cast<uint16_t>(voice.volume[side]);
++                }
++                else if (!state.voiceSweepReported)
++                {
++                    state.voiceSweepReported = true;
++                    m_host.log(LogLevel::Warning, "[spu2] a voice volume sweep was asked for: not modelled yet, the volume is kept");
++                }
++                break;
++            }
++            case kVoicePitch:
++                voice.setPitch(value);
++                break;
++            case kVoiceAdsr1:
++            case kVoiceAdsr2:
++                voice.envelope.setRates(reg(first + kVoiceAdsr1), reg(first + kVoiceAdsr2));
++                break;
++            case kVoiceLevel:
++                voice.envelope.setLevel(std::min<int32_t>(value, 0x7FFF));
++                break;
++            default:
++                break;
++            }
++            return;
++        }
++        if (local >= kVoiceAddresses && local < kVoiceAddressesEnd)
++        {
++            const uint32_t index = (local - kVoiceAddresses) / kVoiceAddressStride;
++            const uint32_t part = (local - kVoiceAddresses) % kVoiceAddressStride;
++            const uint32_t first = base + kVoiceAddresses + index * kVoiceAddressStride;
++            const auto address = [&](uint32_t high)
++            {
++                return ((static_cast<uint32_t>(reg(first + high)) << 16u) | reg(first + high + 2u)) & (MemoryWords - 1u);
++            };
++            if (part < 4u)
++                state.voices[index].setStart(address(0u));
++            else if (part < 8u)
++                state.voices[index].setLoop(address(4u));
++            return;
++        }
++        switch (local & ~2u)
++        {
++        case kKeyOn:
++        case kKeyOff:
++        {
++            if ((reg(kAttributes + base) & kAttributeEnable) == 0u)
++                break; // a core that is off has no notes
++            const uint32_t voices = ((local & 2u) != 0u ? static_cast<uint32_t>(value) << 16u : value) & ((1u << VoicesPerCore) - 1u);
++            for (uint32_t i = 0u; i < VoicesPerCore; ++i)
++            {
++                if ((voices >> i & 1u) == 0u)
++                    continue;
++                if ((local & ~2u) == kKeyOn)
++                    state.voices[i].keyOn(m_memory.data(), MemoryWords - 1u);
++                else
++                    state.voices[i].envelope.keyOff();
++            }
++            if ((local & ~2u) == kKeyOn)
++                state.endFlags &= ~voices;
++            break;
++        }
++        case kEndFlags:
++            // LIBSD writes 0 here at its start. Unconfirmed: any value clears the flags of the half it is written to.
++            state.endFlags &= (local & 2u) != 0u ? 0x0000FFFFu : 0xFFFF0000u;
++            break;
++        case kPitchModulation:
++        case kNoise:
++            if (value != 0u && !state.unmodelledReported)
++            {
++                state.unmodelledReported = true;
++                m_host.log(LogLevel::Warning, "[spu2] noise or pitch modulation was asked for: not modelled yet");
++            }
++            break;
++        default:
++            break;
++        }
++    }
++
+     uint16_t IopSpu2::read(uint32_t offset)
+     {
+         runTo(*m_clock);
++        if (m_voicesOn && offset < 2u * kCoreStride)
++        {
++            if (const auto value = readVoice(offset / kCoreStride, offset % kCoreStride))
++                return *value;
++        }
+         return reg(offset);
+     }
+ 
+@@ -161,6 +327,9 @@
+             return;
+         }
+ 
++        if (m_voicesOn && offset < 2u * kCoreStride)
++            writeVoice(offset / kCoreStride, offset % kCoreStride, value);
++
+         const uint32_t core = offset >= kCoreStride ? 1u : 0u;
+         switch (offset - core * kCoreStride)
+         {
+@@ -168,6 +337,11 @@
+             // A core switched off, or with no transfer selected, has nothing to ask for. LIBSD's reset waits for this.
+             if ((value & kAttributeEnable) == 0u || (value & kAttributeTransferMode) == 0u)
+                 reg(kStatus + core * kCoreStride) = 0u;
++            if ((value & kAttributeEnable) == 0u)
++            {
++                for (Spu2Voice &voice : m_cores[core].voices)
++                    voice.envelope.silence();
++            }
+             break;
+         case kStatus:
+             reg(offset) = before; // read only
+@@ -422,14 +596,57 @@
+         updateNextEvent();
+     }
+ 
++    bool IopSpu2::renderVoices(uint32_t core, uint32_t samples)
++    {
++        Core &state = m_cores[core];
++        const uint32_t base = core * kCoreStride;
++        const auto bits = [&](uint32_t offset)
++        { return static_cast<uint32_t>(reg(offset + base)) | static_cast<uint32_t>(reg(offset + base + 2u)) << 16u; };
++        const uint16_t mixer = reg(kMixer + base);
++        const bool unmuted = (reg(kAttributes + base) & kAttributeUnmute) != 0u;
++        const std::array<uint32_t, 2> gates{unmuted && (mixer & kMixVoicesLeft) != 0u ? bits(kVoiceDryLeft) : 0u,
++                                            unmuted && (mixer & kMixVoicesRight) != 0u ? bits(kVoiceDryRight) : 0u};
++        bool heard = false;
++        for (uint32_t i = 0u; i < VoicesPerCore; ++i)
++        {
++            Spu2Voice &voice = state.voices[i];
++            const bool sounds = voice.render(m_memory.data(), MemoryWords - 1u, m_mono.data(), samples);
++            if (voice.takeEnd())
++                state.endFlags |= 1u << i;
++            if (!sounds)
++                continue;
++            if (!heard)
++            {
++                heard = true;
++                std::fill_n(m_dry[core][0].begin(), samples, 0);
++                std::fill_n(m_dry[core][1].begin(), samples, 0);
++            }
++            m_profileVoiceSamples += samples;
++            // S5: the same samples go into the wet mix here, through the gates at 0x18C and 0x194.
++            for (uint32_t side = 0u; side < 2u; ++side)
++            {
++                const int32_t volume = voice.volume[side];
++                if ((gates[side] >> i & 1u) == 0u || volume == 0)
++                    continue;
++                int32_t *mix = m_dry[core][side].data();
++                for (uint32_t s = 0u; s < samples; ++s)
++                    mix[s] += scale(m_mono[s], volume);
++            }
++        }
++        return heard;
++    }
++
+     void IopSpu2::render(uint32_t samples)
+     {
+         const size_t base = m_pending.size();
+         m_pending.resize(base + static_cast<size_t>(samples) * 2u, 0);
+         const bool input0 = m_cores[0].inputOn && (reg(kAttributes) & kAttributeEnable) != 0u;
+         const bool input1 = m_cores[1].inputOn && (reg(kAttributes + kCoreStride) & kAttributeEnable) != 0u;
+-        if (!input0 && !input1)
++        const bool voices0 = m_voicesOn && renderVoices(0u, samples);
++        const bool voices1 = m_voicesOn && renderVoices(1u, samples);
++        if (!input0 && !input1 && !voices0 && !voices1)
+             return;
++        static constexpr std::array<int32_t, HalfSamples> silence{};
+ 
+         constexpr std::array<uint16_t, 2> inputGate{kMixInputLeft, kMixInputRight};
+         constexpr std::array<uint16_t, 2> externalGate{kMixExternalLeft, kMixExternalRight};
+@@ -443,11 +660,13 @@
+             const int32_t through = (reg(kMixer + kCoreStride) & externalGate[side]) != 0u ? c1.externalVolume[side] : 0;
+             const int16_t *from0 = inputBuffer(0u, side) + position;
+             const int16_t *from1 = inputBuffer(1u, side) + position;
++            const int32_t *dry0 = voices0 ? m_dry[0][side].data() : silence.data();
++            const int32_t *dry1 = voices1 ? m_dry[1][side].data() : silence.data();
+             int16_t *out = m_pending.data() + base + side;
+             for (uint32_t i = 0u; i < samples; ++i)
+             {
+-                const int32_t core0 = scale(clamp16(scale(from0[i], in0)), c0.mainVolume[side]);
+-                const int32_t core1 = clamp16(scale(from1[i], in1) + scale(core0, through));
++                const int32_t core0 = scale(clamp16(dry0[i] + scale(from0[i], in0)), c0.mainVolume[side]);
++                const int32_t core1 = clamp16(dry1[i] + scale(from1[i], in1) + scale(core0, through));
+                 out[static_cast<size_t>(i) * 2u] = static_cast<int16_t>(clamp16(scale(core1, c1.mainVolume[side])));
+             }
+         }
+@@ -486,10 +705,12 @@
+         if (m_profile && m_outSamples >= m_profileNextSample)
+         {
+             if (m_profileNextSample != 0u)
+-                std::fprintf(stderr, "[spu2-prof] s=%llu %.3f ms of chip work per second of sound, %llu blocks fetched, %llu late\n",
++                std::fprintf(stderr, "[spu2-prof] s=%llu %.3f ms of chip work per second of sound, %.1f voices heard, %llu blocks fetched, %llu late\n",
+                              static_cast<unsigned long long>(m_outSamples), static_cast<double>(m_profileNanoseconds) / 1.0e6,
++                             static_cast<double>(m_profileVoiceSamples) / kSampleRate,
+                              static_cast<unsigned long long>(m_profileBlocks), static_cast<unsigned long long>(m_lateBlocks));
+             m_profileNanoseconds = 0u;
++            m_profileVoiceSamples = 0u;
+             m_profileNextSample = m_outSamples + kSampleRate;
+         }
+     }
+diff -ruN a/ps2xIOP/src/emulator/core/iop_spu2.h b/ps2xIOP/src/emulator/core/iop_spu2.h
+--- a/ps2xIOP/src/emulator/core/iop_spu2.h	2026-12-13 19:13:35.285001000 -0500
++++ b/ps2xIOP/src/emulator/core/iop_spu2.h	2026-12-13 23:37:23.050163600 -0500
+@@ -4,10 +4,12 @@
+ // Modelled: the register file, the 48 kHz sample clock, core reset and status, the direct PCM input ("AutoDMA") of both
+ // cores with the console's DMA pacing, and the dry mixer (input volume, core 0 into core 1, main volume).
+ // ER-386 (sound S3): the chip's own 2 MB of memory, filled by ordinary sound DMA; the direct input's buffers lie in it.
+-// Not yet: voices, reverb, volume sweeps, the SPU2 interrupt.
++// ER-387 (sound S4): the 48 voices (iop_spu2_voice.h), their envelope levels and end flags, and their dry mix.
++// Not yet: reverb, volume sweeps, pitch modulation, noise, the SPU2 interrupt.
+ // Our own code; register addresses read out of the disc's LIBSD, the input buffer's layout from the public ps2tek notes.
+ 
+ #include "iop_spu2_capture.h"
++#include "iop_spu2_voice.h"
+ 
+ #include <array>
+ #include <cstddef>
+@@ -62,7 +64,12 @@
+         // For measuring the driver's tick in a capture.
+         void noteInterrupt(int irq);
+ 
++        // For the replay of a capture, where there is no IOP RAM to fetch from: what a transfer or a PCM block brought.
++        void replayData(uint32_t address, const uint8_t *bytes, uint32_t size);
++        void replayBlock(uint32_t core, uint32_t half, const int16_t *block);
++
+     private:
++        static constexpr uint32_t VoicesPerCore = 24u;
+         static constexpr uint32_t MemoryWords = MemoryBytes / 2u;
+         static constexpr uint32_t InputWords = 0x2000u; // the direct input's buffers: core 0 left, right, core 1 left, right
+         static constexpr uint32_t BufferSamples = 0x200u; // two halves of 256, read round and round
+@@ -90,6 +97,10 @@
+             std::array<int32_t, 2> mainVolume{};
+             std::array<int32_t, 2> externalVolume{};
+             std::array<int32_t, 2> inputVolume{};
++            std::array<Spu2Voice, VoicesPerCore> voices{};
++            uint32_t endFlags = 0u; // one bit per voice: the end of its data was reached since its key-on
++            bool voiceSweepReported = false;
++            bool unmodelledReported = false;
+         };
+ 
+         [[nodiscard]] uint16_t &reg(uint32_t offset) noexcept { return m_registers[offset >> 1u]; }
+@@ -107,6 +118,10 @@
+         void endTransfer(uint32_t core);
+         void updateNextEvent() noexcept;
+         void render(uint32_t samples);
++        void writeVoice(uint32_t core, uint32_t local, uint16_t value);
++        [[nodiscard]] std::optional<uint16_t> readVoice(uint32_t core, uint32_t local) const noexcept;
++        // Adds a core's voices to its dry mix; false when none was heard.
++        [[nodiscard]] bool renderVoices(uint32_t core, uint32_t samples);
+         void flush();
+         void openWav();
+         void writeWav(const int16_t *frames, size_t count);
+@@ -127,6 +142,9 @@
+         uint64_t m_outSamples = 0u; // samples since the start of the run: the index in the recording and in the log
+         uint64_t m_nextEvent = Never;
+         std::array<bool, 2> m_interrupt{};
++        const bool m_voicesOn; // PS2X_SPU2_VOICES=0: the driver runs but nothing is heard, as ER-386 left it
++        std::array<int32_t, HalfSamples> m_mono{};
++        std::array<std::array<std::array<int32_t, HalfSamples>, 2>, 2> m_dry{}; // core, side
+         std::vector<int16_t> m_pending; // rendered, not yet handed out (interleaved stereo)
+         std::FILE *m_wav = nullptr;
+         uint64_t m_wavFrames = 0u;
+@@ -137,5 +155,6 @@
+         uint64_t m_profileNextSample = 0u;
+         uint64_t m_profileBlocks = 0u;
+         uint64_t m_lateBlocks = 0u;
++        uint64_t m_profileVoiceSamples = 0u; // heard ones
+     };
+ }
+diff -ruN a/ps2xIOP/src/emulator/core/iop_spu2_voice.cpp b/ps2xIOP/src/emulator/core/iop_spu2_voice.cpp
+--- a/ps2xIOP/src/emulator/core/iop_spu2_voice.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xIOP/src/emulator/core/iop_spu2_voice.cpp	2026-12-13 23:13:39.297178500 -0500
+@@ -0,0 +1,291 @@
++#include "iop_spu2_voice.h"
++
++#include <algorithm>
++
++namespace ps2x::iop::detail
++{
++    namespace
++    {
++        constexpr int32_t kMaxLevel = 0x7FFF;
++        constexpr uint16_t kFlagEnd = 1u;    // go to the loop address after this block and set the end flag
++        constexpr uint16_t kFlagRepeat = 2u; // with kFlagEnd: go on sounding; without it the voice falls silent
++        constexpr uint16_t kFlagStart = 4u;  // this block is the loop address
++
++        // The two weights of each prediction filter, in 64ths. Filters above 4 do not exist (Unconfirmed: taken as no filter).
++        constexpr std::array<std::array<int32_t, 2>, 16> kFilters{{{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}}};
++
++        // The chip's 4-point interpolation weights in 32768ths: [0x000+i] newest sample ... [0x0FF-i] oldest.
++        constexpr std::array<int16_t, 512> kWeights{
++            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
++            0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3,
++            3, 4, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10, 11, 12, 13, 14,
++            15, 16, 17, 18, 19, 21, 22, 24, 25, 27, 28, 30, 32, 33, 35, 37,
++            39, 41, 44, 46, 48, 51, 53, 56, 58, 61, 64, 67, 70, 73, 77, 80,
++            84, 87, 91, 95, 99, 103, 107, 111, 116, 120, 125, 130, 135, 140, 145, 150,
++            156, 161, 167, 173, 179, 186, 192, 199, 205, 212, 219, 227, 234, 242, 250, 257,
++            266, 274, 283, 291, 300, 309, 319, 328, 338, 348, 358, 369, 379, 390, 401, 412,
++            424, 436, 448, 460, 473, 485, 498, 512, 525, 539, 553, 567, 582, 597, 612, 627,
++            643, 659, 675, 692, 708, 726, 743, 761, 779, 797, 816, 835, 854, 874, 894, 914,
++            935, 956, 977, 999, 1020, 1043, 1066, 1089, 1112, 1136, 1160, 1184, 1209, 1234, 1260, 1286,
++            1312, 1339, 1366, 1394, 1422, 1450, 1479, 1508, 1537, 1567, 1598, 1628, 1660, 1691, 1723, 1756,
++            1789, 1822, 1856, 1890, 1924, 1959, 1995, 2031, 2067, 2104, 2141, 2179, 2217, 2256, 2295, 2334,
++            2374, 2415, 2456, 2497, 2539, 2582, 2624, 2668, 2712, 2756, 2801, 2846, 2892, 2938, 2985, 3032,
++            3079, 3128, 3176, 3225, 3275, 3325, 3376, 3427, 3479, 3531, 3584, 3637, 3691, 3745, 3799, 3855,
++            3910, 3967, 4023, 4081, 4138, 4197, 4255, 4315, 4374, 4435, 4495, 4557, 4619, 4681, 4744, 4807,
++            4871, 4935, 5000, 5065, 5131, 5197, 5264, 5332, 5399, 5468, 5536, 5606, 5676, 5746, 5817, 5888,
++            5959, 6032, 6104, 6177, 6251, 6325, 6400, 6475, 6550, 6626, 6702, 6779, 6856, 6934, 7012, 7091,
++            7170, 7249, 7329, 7409, 7490, 7571, 7653, 7735, 7817, 7900, 7983, 8066, 8150, 8234, 8319, 8404,
++            8489, 8575, 8661, 8748, 8834, 8922, 9009, 9097, 9185, 9273, 9362, 9451, 9541, 9630, 9720, 9811,
++            9901, 9992, 10083, 10174, 10266, 10358, 10450, 10542, 10635, 10727, 10820, 10913, 11007, 11100, 11194, 11288,
++            11382, 11476, 11571, 11665, 11760, 11855, 11950, 12045, 12140, 12236, 12331, 12427, 12522, 12618, 12714, 12809,
++            12905, 13001, 13097, 13193, 13289, 13385, 13481, 13577, 13673, 13769, 13865, 13961, 14056, 14152, 14248, 14343,
++            14439, 14534, 14630, 14725, 14820, 14915, 15010, 15104, 15199, 15293, 15387, 15481, 15575, 15669, 15762, 15855,
++            15948, 16041, 16133, 16226, 16317, 16409, 16500, 16592, 16682, 16773, 16863, 16953, 17042, 17131, 17220, 17308,
++            17396, 17484, 17571, 17658, 17744, 17830, 17916, 18001, 18086, 18170, 18254, 18337, 18420, 18502, 18584, 18665,
++            18746, 18826, 18905, 18985, 19063, 19141, 19219, 19295, 19372, 19447, 19522, 19597, 19671, 19744, 19816, 19888,
++            19959, 20030, 20100, 20169, 20238, 20306, 20373, 20439, 20505, 20570, 20634, 20698, 20760, 20822, 20884, 20944,
++            21004, 21063, 21121, 21178, 21235, 21290, 21345, 21399, 21452, 21505, 21556, 21607, 21657, 21706, 21754, 21801,
++            21848, 21893, 21938, 21982, 22025, 22066, 22107, 22148, 22187, 22225, 22262, 22299, 22334, 22369, 22402, 22435,
++            22467, 22498, 22527, 22556, 22584, 22611, 22637, 22662, 22686, 22709, 22731, 22752, 22772, 22791, 22809, 22826,
++            22842, 22857, 22872, 22885, 22897, 22908, 22918, 22927, 22935, 22942, 22948, 22953, 22957, 22960, 22962, 22963,
++        };
++
++        int32_t clamp16(int32_t value) noexcept
++        {
++            return std::clamp(value, -0x8000, 0x7FFF);
++        }
++    }
++
++    const std::array<int16_t, 512> &Spu2Voice::interpolationTable() noexcept
++    {
++        return kWeights;
++    }
++
++    // ---- envelope
++
++    void Spu2Envelope::keyOn() noexcept
++    {
++        m_phase = Phase::Attack;
++        m_level = 0;
++        m_elapsed = 0u;
++    }
++
++    void Spu2Envelope::keyOff() noexcept
++    {
++        if (m_phase == Phase::Release)
++            return;
++        m_phase = Phase::Release;
++        m_elapsed = 0u;
++    }
++
++    void Spu2Envelope::silence() noexcept
++    {
++        m_phase = Phase::Release;
++        m_level = 0;
++        m_elapsed = 0u;
++    }
++
++    void Spu2Envelope::setRates(uint16_t adsr1, uint16_t adsr2) noexcept
++    {
++        m_adsr1 = adsr1;
++        m_adsr2 = adsr2;
++    }
++
++    Spu2Envelope::Rate Spu2Envelope::rate() const noexcept
++    {
++        uint32_t shift = 0u;
++        int32_t step = 0;
++        bool exponential = false;
++        switch (m_phase)
++        {
++        case Phase::Attack:
++            exponential = (m_adsr1 & 0x8000u) != 0u;
++            shift = (m_adsr1 >> 10u) & 0x1Fu;
++            step = 7 - static_cast<int32_t>((m_adsr1 >> 8u) & 3u);
++            break;
++        case Phase::Decay:
++            exponential = true;
++            shift = (m_adsr1 >> 4u) & 0xFu;
++            step = -8;
++            break;
++        case Phase::Sustain:
++        {
++            const int32_t value = static_cast<int32_t>((m_adsr2 >> 6u) & 3u);
++            exponential = (m_adsr2 & 0x8000u) != 0u;
++            shift = (m_adsr2 >> 8u) & 0x1Fu;
++            step = (m_adsr2 & 0x4000u) != 0u ? -8 + value : 7 - value;
++            break;
++        }
++        case Phase::Release:
++            exponential = (m_adsr2 & 0x20u) != 0u;
++            shift = m_adsr2 & 0x1Fu;
++            step = -8;
++            break;
++        }
++
++        Rate rate;
++        rate.cycles = 1u << (shift > 11u ? shift - 11u : 0u);
++        rate.step = step * (1 << (shift < 11u ? 11u - shift : 0u));
++        if (exponential)
++        {
++            if (step > 0)
++            {
++                if (m_level > 0x6000)
++                    rate.cycles *= 4u;
++            }
++            else
++            {
++                rate.step = (rate.step * m_level) >> 15; // rounds down, so the level does reach 0 (Unconfirmed)
++            }
++        }
++        return rate;
++    }
++
++    uint32_t Spu2Envelope::hold() noexcept
++    {
++        if (m_phase == Phase::Decay && m_level <= static_cast<int32_t>(((m_adsr1 & 0xFu) + 1u) * 0x800u))
++        {
++            m_phase = Phase::Sustain;
++            m_elapsed = 0u;
++        }
++        const Rate next = rate();
++        if (next.step == 0 || (next.step < 0 && m_level == 0) || (m_phase == Phase::Sustain && next.step > 0 && m_level == kMaxLevel))
++            return Forever;
++        return next.cycles > m_elapsed ? next.cycles - m_elapsed : 1u;
++    }
++
++    void Spu2Envelope::advance(uint32_t samples) noexcept
++    {
++        const uint32_t left = hold();
++        if (left == Forever)
++            return;
++        if (samples < left)
++        {
++            m_elapsed += samples;
++            return;
++        }
++        m_elapsed = 0u;
++        m_level = std::clamp(m_level + rate().step, 0, kMaxLevel);
++        if (m_phase == Phase::Attack && m_level == kMaxLevel)
++            m_phase = Phase::Decay;
++    }
++
++    // ---- voice
++
++    void Spu2Voice::decode(const int16_t *block, int16_t *out, int32_t &old, int32_t &older) noexcept
++    {
++        const uint32_t header = static_cast<uint16_t>(block[0]);
++        uint32_t shift = header & 0xFu;
++        if (shift > 12u)
++            shift = 9u; // reserved values behave like 9
++        const auto &filter = kFilters[(header >> 4u) & 0xFu];
++        for (uint32_t i = 0u; i < BlockSamples; ++i)
++        {
++            const uint32_t nibbles = static_cast<uint16_t>(block[1u + i / 4u]);
++            const int32_t value = static_cast<int16_t>(static_cast<uint16_t>(nibbles >> ((i & 3u) * 4u) << 12u)) >> shift;
++            const int32_t sample = clamp16(value + ((old * filter[0] + older * filter[1] + 32) >> 6));
++            older = old;
++            old = sample;
++            out[i] = static_cast<int16_t>(sample);
++        }
++    }
++
++    void Spu2Voice::keyOn(const int16_t *memory, uint32_t wordMask) noexcept
++    {
++        m_block = m_start & wordMask;
++        m_loop = m_start;
++        m_counter = 0u;
++        m_samples.fill(0); // Unconfirmed: a new note does not hear the one before
++        m_decoded = false;
++        m_end = false;
++        envelope.keyOn();
++        enterBlock(memory);
++    }
++
++    void Spu2Voice::enterBlock(const int16_t *memory) noexcept
++    {
++        m_flags = static_cast<uint16_t>(static_cast<uint16_t>(memory[m_block]) >> 8u);
++        if ((m_flags & kFlagStart) != 0u)
++            m_loop = m_block;
++    }
++
++    // What the end flag asks for happens after the block has been played.
++    void Spu2Voice::leaveBlock(const int16_t *memory, uint32_t wordMask) noexcept
++    {
++        m_counter -= kBlockEnd;
++        m_decoded = false;
++        if ((m_flags & kFlagEnd) != 0u)
++        {
++            m_end = true;
++            if ((m_flags & kFlagRepeat) == 0u)
++                envelope.silence();
++            m_block = m_loop & wordMask;
++        }
++        else
++        {
++            m_block = (m_block + BlockWords) & wordMask;
++        }
++        enterBlock(memory);
++    }
++
++    void Spu2Voice::decodeBlock(const int16_t *memory) noexcept
++    {
++        std::copy_n(m_samples.end() - kHistory, kHistory, m_samples.begin());
++        int32_t old = m_samples[kHistory - 1u], older = m_samples[kHistory - 2u];
++        decode(memory + m_block, m_samples.data() + kHistory, old, older);
++        m_decoded = true;
++    }
++
++    bool Spu2Voice::render(const int16_t *memory, uint32_t wordMask, int32_t *out, uint32_t samples) noexcept
++    {
++        bool heard = false;
++        uint32_t done = 0u;
++        while (done < samples)
++        {
++            const uint32_t left = samples - done;
++            const uint32_t toBlockEnd = m_step != 0u ? (kBlockEnd - m_counter + m_step - 1u) / m_step : left;
++            if (envelope.finished())
++            {
++                // Unheard until the next key-on: only the addresses and the end flag matter.
++                if (m_step == 0u)
++                    break;
++                const uint32_t count = std::min(left, toBlockEnd);
++                if (heard)
++                    std::fill_n(out + done, count, 0);
++                done += count;
++                m_counter += count * m_step;
++                if (m_counter >= kBlockEnd)
++                    leaveBlock(memory, wordMask);
++                continue;
++            }
++            if (!heard)
++            {
++                std::fill_n(out, done, 0);
++                heard = true;
++            }
++            if (!m_decoded)
++                decodeBlock(memory);
++            const uint32_t count = std::min({left, toBlockEnd, envelope.hold()});
++            const int32_t level = envelope.level();
++            const uint32_t step = m_step;
++            uint32_t counter = m_counter;
++            for (uint32_t i = 0u; i < count; ++i)
++            {
++                const int16_t *from = m_samples.data() + (counter >> 12u); // oldest of the four
++                const uint32_t index = (counter >> 4u) & 0xFFu;
++                const int32_t sample = ((kWeights[0x0FFu - index] * from[0]) >> 15) + ((kWeights[0x1FFu - index] * from[1]) >> 15) +
++                                       ((kWeights[0x100u + index] * from[2]) >> 15) + ((kWeights[index] * from[3]) >> 15);
++                out[done + i] = (sample * level) >> 15;
++                counter += step;
++            }
++            m_counter = counter;
++            done += count;
++            envelope.advance(count);
++            if (m_counter >= kBlockEnd)
++                leaveBlock(memory, wordMask);
++        }
++        if (heard && done < samples)
++            std::fill_n(out + done, samples - done, 0);
++        return heard;
++    }
++}
+diff -ruN a/ps2xIOP/src/emulator/core/iop_spu2_voice.h b/ps2xIOP/src/emulator/core/iop_spu2_voice.h
+--- a/ps2xIOP/src/emulator/core/iop_spu2_voice.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xIOP/src/emulator/core/iop_spu2_voice.h	2026-12-13 23:13:39.180391100 -0500
+@@ -0,0 +1,109 @@
++#pragma once
++
++// ER-387 (sound S4): one voice of the PS2's sound chip: ADPCM blocks, pitch, interpolation, the envelope, loops.
++// Our own code, from public hardware notes: Martin Korth's "psx-spx" (the PS1's chip, which the SPU2 doubles) and ps2tek.
++// The interpolation table is the chip's own, as psx-spx lists it. What the notes leave open is marked Unconfirmed.
++// Not here: pitch modulation, noise and volume sweeps (S5). The game never uses the first two.
++
++#include <array>
++#include <cstdint>
++
++namespace ps2x::iop::detail
++{
++    // Attack, decay, sustain, release: a level from 0 to 0x7FFF that moves in steps some samples apart.
++    class Spu2Envelope
++    {
++    public:
++        enum class Phase : uint8_t
++        {
++            Attack,
++            Decay,
++            Sustain,
++            Release,
++        };
++        static constexpr uint32_t Forever = 0xFFFFFFFFu;
++
++        void keyOn() noexcept;
++        void keyOff() noexcept;
++        void silence() noexcept; // release, at level 0: the end of a one-shot sample, or a core that is switched off
++        void setRates(uint16_t adsr1, uint16_t adsr2) noexcept;
++        void setLevel(int32_t level) noexcept { m_level = level; }
++
++        [[nodiscard]] int32_t level() const noexcept { return m_level; }
++        [[nodiscard]] Phase phase() const noexcept { return m_phase; }
++        // True when only a key-on can make the voice heard again.
++        [[nodiscard]] bool finished() const noexcept { return m_phase == Phase::Release && m_level == 0; }
++        // The number of samples, the next one included, that still have this level.
++        [[nodiscard]] uint32_t hold() noexcept;
++        // `samples` is at most hold().
++        void advance(uint32_t samples) noexcept;
++
++    private:
++        struct Rate
++        {
++            uint32_t cycles = 1u; // samples per step
++            int32_t step = 0;
++        };
++        [[nodiscard]] Rate rate() const noexcept;
++
++        uint16_t m_adsr1 = 0u;
++        uint16_t m_adsr2 = 0u;
++        Phase m_phase = Phase::Release;
++        int32_t m_level = 0;
++        uint32_t m_elapsed = 0u;
++    };
++
++    class Spu2Voice
++    {
++    public:
++        static constexpr uint32_t BlockWords = 8u; // 16 bytes: header, flags, 28 samples of 4 bits
++        static constexpr uint32_t BlockSamples = 28u;
++
++        // Addresses are in 16-bit words, as the chip counts them.
++        void setStart(uint32_t address) noexcept { m_start = address & ~(BlockWords - 1u); }
++        void setLoop(uint32_t address) noexcept { m_loop = address & ~(BlockWords - 1u); }
++        void setPitch(uint16_t pitch) noexcept { m_step = pitch > 0x3FFFu ? 0x4000u : pitch; }
++        [[nodiscard]] uint32_t loop() const noexcept { return m_loop; }
++        [[nodiscard]] uint32_t address() const noexcept { return m_block; } // of the block being played
++
++        void keyOn(const int16_t *memory, uint32_t wordMask) noexcept;
++
++        // Plays `samples` samples into `out` (mono, after the envelope). Returns false when all of them are 0: `out` is then
++        // left alone, but the voice still runs through its data, because its end flag is set even when nothing is heard.
++        [[nodiscard]] bool render(const int16_t *memory, uint32_t wordMask, int32_t *out, uint32_t samples) noexcept;
++
++        // The end of the data was reached since the last call.
++        [[nodiscard]] bool takeEnd() noexcept
++        {
++            const bool end = m_end;
++            m_end = false;
++            return end;
++        }
++        void clearEnd() noexcept { m_end = false; }
++
++        // One block; `older` and `old` are the two samples before it, and become its last two.
++        static void decode(const int16_t *block, int16_t *out, int32_t &old, int32_t &older) noexcept;
++        static const std::array<int16_t, 512> &interpolationTable() noexcept;
++
++        Spu2Envelope envelope;
++        std::array<int32_t, 2> volume{}; // signed fractions of 0x8000
++
++    private:
++        static constexpr uint32_t kHistory = 3u;
++        static constexpr uint32_t kBlockEnd = BlockSamples << 12u;
++
++        void enterBlock(const int16_t *memory) noexcept;
++        void leaveBlock(const int16_t *memory, uint32_t wordMask) noexcept;
++        void decodeBlock(const int16_t *memory) noexcept;
++
++        uint32_t m_start = 0u;
++        uint32_t m_loop = 0u;
++        uint32_t m_block = 0u;
++        uint32_t m_step = 0u;
++        uint32_t m_counter = 0u; // 12 bits of fraction, then the sample within the block
++        uint16_t m_flags = 0u;   // of the current block
++        bool m_end = false;
++        bool m_decoded = false;  // m_samples holds the current block (not while the voice runs on unheard)
++        std::array<int16_t, kHistory + BlockSamples> m_samples{}; // the last three of the block before, then this one
++    };
++}
+diff -ruN a/ps2xIOP/tests/iop_spu2_replay.cpp b/ps2xIOP/tests/iop_spu2_replay.cpp
+--- a/ps2xIOP/tests/iop_spu2_replay.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xIOP/tests/iop_spu2_replay.cpp	2026-12-13 23:15:02.022467000 -0500
+@@ -0,0 +1,153 @@
++// ER-387 (sound S4): plays a PS2X_SPU2_CAPTURE file through the sound chip without the game, as fast as it goes.
++//   ps2_iop_spu2_replay <capture> [<out.wav>]
++// The result is the same on every run, and equal to the recording (PS2X_AUDIO_WAV) of the run the capture was made in.
++// Captures and recordings hold sample data from the player's disc: they never belong in git.
++#include "iop_compat_test_support.h"
++
++#include "emulator/core/iop_spu2.h"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++using ps2x::iop::detail::IopSpu2;
++using ps2x::iop::detail::IopSpu2Capture;
++
++namespace
++{
++    struct Output
++    {
++        std::FILE *file = nullptr;
++        uint64_t frames = 0u;
++        uint64_t hash = 14695981039346656037u; // FNV-1a over the 16-bit values
++        uint64_t atLimit = 0u;
++        int32_t peak = 0;
++
++        void take(std::vector<int16_t> &samples)
++        {
++            for (const int16_t v : samples)
++            {
++                hash = (hash ^ static_cast<uint16_t>(v)) * 1099511628211u;
++                peak = std::max(peak, std::abs(static_cast<int32_t>(v)));
++                atLimit += v == 32767 || v == -32768 ? 1u : 0u;
++            }
++            frames += samples.size() / 2u;
++            if (file != nullptr)
++                std::fwrite(samples.data(), 2u, samples.size(), file);
++            samples.clear();
++        }
++
++        void header()
++        {
++            const uint32_t bytes = static_cast<uint32_t>(frames * 4u);
++            const std::array<uint32_t, 11> words{0x46464952u, 36u + bytes, 0x45564157u, 0x20746D66u, 16u, 0x00020001u,
++                                                 48000u, 192000u, 0x00100004u, 0x61746164u, bytes};
++            std::fseek(file, 0, SEEK_SET);
++            std::fwrite(words.data(), 4u, words.size(), file);
++        }
++    };
++
++    template <class T>
++    T at(const uint8_t *bytes)
++    {
++        T value;
++        std::memcpy(&value, bytes, sizeof(value));
++        return value;
++    }
++
++    int fail(const char *what)
++    {
++        std::fprintf(stderr, "spu2 replay: %s\n", what);
++        return 1;
++    }
++}
++
++int main(int argc, char **argv)
++{
++    if (argc < 2)
++        return fail("usage: ps2_iop_spu2_replay <capture> [<out.wav>]");
++    std::FILE *in = std::fopen(argv[1], "rb");
++    std::array<uint8_t, 16> head{};
++    if (in == nullptr || std::fread(head.data(), 1u, 16u, in) != 16u || std::memcmp(head.data(), "RSPU2CAP", 8u) != 0)
++        return fail("not a capture");
++    if (at<uint32_t>(head.data() + 8u) != 1u)
++        return fail("an unknown version");
++    Output output;
++    if (argc > 2)
++    {
++        output.file = std::fopen(argv[2], "wb");
++        if (output.file == nullptr)
++            return fail("cannot write the WAV file");
++        output.header();
++    }
++
++    iop_test::Host host;
++    std::vector<uint8_t> ram(64u);
++    uint64_t clock = 0u, base = 0u, records = 0u, memoryChecks = 0u, memoryBad = 0u;
++    IopSpu2 chip{host};
++    chip.attach(ram.data(), static_cast<uint32_t>(ram.size()), &clock);
++    chip.reset();
++    std::vector<uint8_t> payload;
++    const auto start = std::chrono::steady_clock::now();
++    while (std::fread(head.data(), 1u, 16u, in) == 16u)
++    {
++        const uint64_t sample = at<uint64_t>(head.data());
++        const auto kind = static_cast<IopSpu2Capture::Kind>(at<uint16_t>(head.data() + 8u));
++        const uint32_t a = at<uint16_t>(head.data() + 10u), b = at<uint32_t>(head.data() + 12u);
++        const bool hasPayload = kind == IopSpu2Capture::Kind::DataIn || kind == IopSpu2Capture::Kind::DataOut ||
++                                kind == IopSpu2Capture::Kind::PcmBlock || kind == IopSpu2Capture::Kind::Memory;
++        if (hasPayload)
++        {
++            payload.resize(b);
++            if (std::fread(payload.data(), 1u, b, in) != b)
++                break; // the run was stopped while it wrote
++        }
++        ++records;
++        clock = (sample - base) * IopSpu2::CyclesPerSample;
++        chip.endSlice(clock);
++        switch (kind)
++        {
++        case IopSpu2Capture::Kind::Reset:
++            chip.runTo(clock);
++            chip.reset();
++            base = sample;
++            clock = 0u;
++            break;
++        case IopSpu2Capture::Kind::Register:
++            chip.write(a, static_cast<uint16_t>(b));
++            break;
++        case IopSpu2Capture::Kind::DataIn:
++            chip.replayData(at<uint32_t>(payload.data()), payload.data() + 4u, b - 4u);
++            break;
++        case IopSpu2Capture::Kind::PcmBlock:
++            chip.replayBlock(a & 1u, a >> 1u & 1u, reinterpret_cast<const int16_t *>(payload.data()));
++            break;
++        case IopSpu2Capture::Kind::Memory:
++            ++memoryChecks;
++            memoryBad += std::memcmp(chip.memory(), payload.data(), b) != 0 ? 1u : 0u;
++            break;
++        default:
++            break;
++        }
++        output.take(host.samples);
++    }
++    chip.endSlice(clock + 64u * IopSpu2::CyclesPerSample);
++    output.take(host.samples);
++    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++    if (output.file != nullptr)
++    {
++        output.header();
++        std::fclose(output.file);
++    }
++    std::fclose(in);
++    for (const std::string &line : host.logs)
++        std::fprintf(stderr, "%s\n", line.c_str());
++    const double length = static_cast<double>(output.frames) / 48000.0;
++    std::printf("%llu records, %.2f s of sound, hash %016llx, peak %d, %llu values at the limit, memory pictures %llu (%llu differ), "
++                "%.2f ms of work per second of sound\n",
++                static_cast<unsigned long long>(records), length, static_cast<unsigned long long>(output.hash), output.peak,
++                static_cast<unsigned long long>(output.atLimit), static_cast<unsigned long long>(memoryChecks),
++                static_cast<unsigned long long>(memoryBad), length > 0.0 ? seconds * 1000.0 / length : 0.0);
++    return memoryBad == 0u ? 0 : 2;
++}
+diff -ruN a/ps2xIOP/tests/iop_spu2_tests.cpp b/ps2xIOP/tests/iop_spu2_tests.cpp
+--- a/ps2xIOP/tests/iop_spu2_tests.cpp	2026-12-13 19:13:35.312536200 -0500
++++ b/ps2xIOP/tests/iop_spu2_tests.cpp	2026-12-13 23:18:42.605111000 -0500
+@@ -1,16 +1,21 @@
+ // ER-384: known-answer tests for the IOP heap's reuse of freed blocks and for the minimal SPU2 (registers, reset, the
+ // paced PCM input of both cores, the mixer's arithmetic, ordinary sound DMA's timing). ER-386: the chip's memory, and what a
+ // sound driver needs of the IOP: timer interrupts at their rate, masked interrupts, RPCs that wait for the driver's tick.
++// ER-387: the voices: ADPCM, interpolation, pitch, loops, envelopes, end flags and the mix; also against a second model,
++// written sample by sample from the same public notes (psx-spx).
+ #include "iop_compat_test_support.h"
+ 
+ #include "emulator/core/iop_memory.h"
+ #include "emulator/core/iop_spu2.h"
+ 
+ #include <cstdlib>
++#include <functional>
+ 
+ using namespace iop_test;
+ using ps2x::iop::detail::IopMemory;
+ using ps2x::iop::detail::IopSpu2;
++using ps2x::iop::detail::Spu2Envelope;
++using ps2x::iop::detail::Spu2Voice;
+ 
+ namespace
+ {
+@@ -353,6 +358,670 @@
+         }
+         require(d.call(0u)[Driver::Ticks] > 20u, "no ticks");
+     }
++
++    // ---- ER-387: voices
++
++    using Block = std::array<uint8_t, 16>;
++
++    // 28 samples of 4 bits, the first in the low half of the first byte.
++    Block block(uint32_t shift, uint32_t filter, uint32_t flags, const std::array<int32_t, 28> &nibbles)
++    {
++        Block b{static_cast<uint8_t>(shift | filter << 4u), static_cast<uint8_t>(flags)};
++        for (uint32_t i = 0u; i < 28u; ++i)
++            b[2u + i / 2u] = static_cast<uint8_t>(b[2u + i / 2u] | (nibbles[i] & 0xF) << ((i & 1u) * 4u));
++        return b;
++    }
++
++    Block flat(int32_t nibble, uint32_t flags, uint32_t shift = 0u)
++    {
++        std::array<int32_t, 28> n;
++        n.fill(nibble);
++        return block(shift, 0u, flags, n);
++    }
++
++    std::array<int16_t, 28> decoded(const Block &b, int32_t &old, int32_t &older)
++    {
++        std::array<int16_t, 8> words;
++        std::memcpy(words.data(), b.data(), 16u);
++        std::array<int16_t, 28> out;
++        Spu2Voice::decode(words.data(), out.data(), old, older);
++        return out;
++    }
++
++    constexpr uint16_t kFastAttack = 0x00FFu; // linear, full in 3 samples; no decay
++    constexpr uint16_t kHeld = 0x1FC0u;       // sustain: stays at full level; release linear, shift 0
++
++    // A chip with both cores as LIBSD leaves them and the mixers as the game's driver sets them.
++    struct Player : Machine
++    {
++        Player()
++        {
++            for (uint32_t c = 0u; c < 2u; ++c)
++            {
++                const uint32_t at = c * 0x400u;
++                write(0x19Au + at, 0xC000u);
++                for (const uint32_t gate : {0x188u, 0x190u})
++                {
++                    write(gate + at, 0xFFFFu);
++                    write(gate + 2u + at, 0x00FFu);
++                }
++                write(0x760u + c * 0x28u, 0x3FFFu);
++                write(0x762u + c * 0x28u, 0x3FFFu);
++            }
++            write(0x198u, 0x0FF0u);
++            write(0x598u, 0x0FCFu);
++            write(0x790u, 0x7FFFu);
++            write(0x792u, 0x7FFFu);
++        }
++        void write(uint32_t offset, uint32_t value) { memory.write16(0xBF900000u + offset, static_cast<uint16_t>(value)); }
++        uint32_t read(uint32_t offset) { return memory.read16(0xBF900000u + offset); }
++
++        void load(uint32_t address, const std::vector<Block> &blocks)
++        {
++            chip.replayData(address, blocks.front().data(), static_cast<uint32_t>(blocks.size() * 16u));
++        }
++        void voice(uint32_t core, uint32_t v, uint32_t address, uint32_t pitch, uint32_t adsr1 = kFastAttack, uint32_t adsr2 = kHeld,
++                   uint32_t left = 0x3FFFu, uint32_t right = 0x3FFFu)
++        {
++            const uint32_t at = core * 0x400u, r = at + v * 0x10u, a = at + 0x1C0u + v * 12u;
++            write(r, left);
++            write(r + 2u, right);
++            write(r + 4u, pitch);
++            write(r + 6u, adsr1);
++            write(r + 8u, adsr2);
++            write(a, address >> 17u);
++            write(a + 2u, address >> 1u);
++        }
++        void keyOn(uint32_t core, uint32_t v) { write(core * 0x400u + 0x1A0u + (v / 16u) * 2u, 1u << (v & 15u)); }
++        void keyOff(uint32_t core, uint32_t v) { write(core * 0x400u + 0x1A4u + (v / 16u) * 2u, 1u << (v & 15u)); }
++        uint32_t level(uint32_t core, uint32_t v) { return read(core * 0x400u + v * 0x10u + 0xAu); }
++        bool ended(uint32_t core, uint32_t v) { return (read(core * 0x400u + 0x340u + (v / 16u) * 2u) >> (v & 15u) & 1u) != 0u; }
++        uint32_t loopAddress(uint32_t core, uint32_t v)
++        {
++            const uint32_t a = core * 0x400u + 0x1C4u + v * 12u;
++            return (read(a) << 16u | read(a + 2u)) * 2u;
++        }
++        void run(uint64_t samples)
++        {
++            clock += samples * IopSpu2::CyclesPerSample;
++            chip.endSlice(clock);
++        }
++        // Everything up to the present reaches the host.
++        std::vector<int16_t> &heard()
++        {
++            run(64u);
++            return host.samples;
++        }
++    };
++
++    void adpcm()
++    {
++        int32_t old = 0, older = 0;
++        // Filter 0: the 4 bits at the top of 16, shifted down.
++        std::array<int32_t, 28> ramp{};
++        for (uint32_t i = 0u; i < 28u; ++i)
++            ramp[i] = static_cast<int32_t>(i % 16u) - 8;
++        for (uint32_t shift = 0u; shift < 16u; ++shift)
++        {
++            const auto out = decoded(block(shift, 0u, 0u, ramp), old, older);
++            const int32_t unit = 4096 >> (shift > 12u ? 9u : shift);
++            for (uint32_t i = 0u; i < 28u; ++i)
++                require(out[i] == ramp[i] * unit, "filter 0");
++            require(old == out[27] && older == out[26], "the last two samples are not handed on");
++        }
++        // The other filters with one impulse of 4096, worked out by hand: (a * previous + b * the one before + 32) / 64, rounded down.
++        std::array<int32_t, 28> impulse{};
++        impulse[0] = 1;
++        const std::array<std::array<int32_t, 5>, 4> answers{{
++            {4096, 3840, 3600, 3375, 3164},    // 60, 0
++            {4096, 7360, 9897, 11804, 13169},  // 115, -52
++            {4096, 6272, 6084, 3926, 783},     // 98, -55
++            {4096, 7808, 11044, 13733, 15825}, // 122, -60
++        }};
++        for (uint32_t filter = 1u; filter <= 4u; ++filter)
++        {
++            old = older = 0;
++            const auto out = decoded(block(0u, filter, 0u, impulse), old, older);
++            require(std::equal(answers[filter - 1u].begin(), answers[filter - 1u].end(), out.begin()), "a prediction filter");
++        }
++        // A prediction that leaves 16 bits stays at the limit.
++        std::array<int32_t, 28> loud;
++        loud.fill(7);
++        old = older = 0x7FFF;
++        auto out = decoded(block(0u, 1u, 0u, loud), old, older);
++        require(out[0] == 0x7FFF && out[27] == 0x7FFF, "no limit at the top");
++        loud.fill(-8);
++        out = decoded(block(0u, 1u, 0u, loud), old, older);
++        require(out[27] == -0x8000, "no limit at the bottom");
++    }
++
++    void interpolation()
++    {
++        const auto &w = Spu2Voice::interpolationTable();
++        require(w[0] == -1 && w[0x7F] == 0x19C && w[0x80] == 0x1A8 && w[0xFF] == 0x12C7 && w[0x100] == 0x1307 && w[0x1FF] == 0x59B3,
++                "the table differs from the notes");
++        for (uint32_t i = 1u; i < 512u; ++i)
++            require(w[i] >= w[i - 1u], "the table is not rising");
++        for (uint32_t i = 0u; i < 256u; ++i)
++        {
++            const int32_t sum = w[i] + w[0xFFu - i] + w[0x100u + i] + w[0x1FFu - i];
++            require(sum >= 0x7F7F && sum <= 0x7F81, "four weights do not add up to the notes' sum");
++        }
++        // One sample of 0x7000 in silence, played at a quarter of the speed: the weights themselves come out.
++        Player p;
++        std::array<int32_t, 28> one{};
++        one[8] = 7;
++        p.load(0x6000u, {block(0u, 0u, 0u, one), flat(0, 7u)});
++        p.voice(1u, 0u, 0x6000u, 0x400u);
++        p.keyOn(1u, 0u);
++        p.run(64u);
++        const auto &s = p.heard();
++        for (uint32_t i = 0u; i < 20u; ++i)
++        {
++            const uint32_t counter = i * 0x400u, age = counter >> 12u, f = counter >> 4u & 0xFFu;
++            const int32_t weight = age == 0u ? w[f] : age == 1u ? w[0x100u + f] : age == 2u ? w[0x1FFu - f] : age == 3u ? w[0xFFu - f] : 0;
++            const int32_t sample = scaled((0x7000 * weight) >> 15, {0x7FFF, 0x7FFE, 0x7FFE});
++            require(s[(32u + i) * 2u] == sample && s[(32u + i) * 2u + 1u] == sample, "wrong weight");
++        }
++    }
++
++    void envelope()
++    {
++        const auto levels = [](uint16_t adsr1, uint16_t adsr2, uint32_t count)
++        {
++            Spu2Envelope e;
++            e.setRates(adsr1, adsr2);
++            e.keyOn();
++            std::vector<int32_t> out;
++            for (uint32_t i = 0u; i < count; ++i)
++            {
++                out.push_back(e.level());
++                e.advance(1u);
++            }
++            return out;
++        };
++        // The game's attack (0x80FF): steps of 7 * 2^11; above 0x6000 one step in four samples.
++        const std::vector<int32_t> game{0, 0x3800, 0x7000, 0x7000, 0x7000, 0x7000, 0x7FFF, 0x7FFF};
++        require(levels(0x80FFu, 0x5FCBu, 8u) == game, "attack 0x80FF");
++        // Linear, shift 12, step 4: 4 every second sample.
++        auto l = levels(0x3300u, 0u, 12u);
++        for (uint32_t i = 0u; i < l.size(); ++i)
++            require(l[i] == static_cast<int32_t>(i / 2u * 4u), "slow linear attack");
++        // Decay: -8 * 2^11 * level / 0x8000, down to (3 + 1) * 0x800 or below, then sustain (linear down, shift 11, -8).
++        l = levels(0x0003u, 0x4B00u, 12u);
++        const std::vector<int32_t> decay{0, 0x3800, 0x7000, 0x7FFF, 0x3FFF, 0x1FFF, 0x1FF7, 0x1FEF};
++        require(std::equal(decay.begin(), decay.end(), l.begin()), "decay into sustain");
++
++        const auto release = [](uint16_t adsr2)
++        {
++            Spu2Envelope e;
++            e.setRates(0x80FFu, adsr2);
++            e.keyOn();
++            for (uint32_t i = 0u; i < 7u; ++i)
++                e.advance(1u);
++            require(e.level() == 0x7FFF && e.phase() != Spu2Envelope::Phase::Attack, "not at full level");
++            e.keyOff();
++            uint32_t samples = 0u;
++            while (!e.finished())
++            {
++                e.advance(1u);
++                ++samples;
++                require(samples < 10'000'000u, "the release does not end");
++            }
++            return samples;
++        };
++        require(release(0x5FCBu) == 4096u, "release 0x0B: 32767 / 8 samples");
++        require(release(0x5FCCu) == 8192u, "release 0x0C: the same steps, every second sample");
++        // Exponential, shift 0: the level halves with every sample, rounded down: 16 samples.
++        require(release(0xDFE0u) == 15u, "release 0x20, exponential");
++        // Exponential, shift 9: 32 * level / 32768 a sample, at least 1 (counted by hand outside this program).
++        require(release(0xDFE9u) == 4154u, "release 0x29, exponential");
++        require(release(0xCE69u) == release(0xDFE9u), "the sustain bits change the release");
++        // hold() and advance() in long steps equal single steps.
++        for (const uint32_t adsr2 : {0x5FCBu, 0xDFEBu, 0x8D6Eu, 0x4E33u, 0xCC2Fu})
++        {
++            Spu2Envelope a, b;
++            for (Spu2Envelope *e : {&a, &b})
++            {
++                e->setRates(0xB64Au, static_cast<uint16_t>(adsr2));
++                e->keyOn();
++            }
++            uint32_t random = 1u;
++            for (uint32_t i = 0u; i < 4000u; ++i)
++            {
++                random = random * 1664525u + 1013904223u;
++                const uint32_t count = std::min(a.hold(), 1u + (random >> 20u) % 300u);
++                a.advance(count);
++                for (uint32_t k = 0u; k < count; ++k)
++                    b.advance(1u);
++                require(a.level() == b.level(), "long steps differ from short ones");
++                if (i == 3000u)
++                {
++                    a.keyOff();
++                    b.keyOff();
++                }
++            }
++        }
++    }
++
++    void pitchAndEnd()
++    {
++        // A one-shot of 3 blocks: the end flag comes after exactly its length, the level falls to 0, and it stays silent.
++        const std::array<std::pair<uint32_t, uint32_t>, 7> cases{{{0x1000u, 84u}, {0x0800u, 168u}, {0x2000u, 42u}, {0x3FFFu, 22u},
++                                                                 {0x4000u, 21u}, {0xFFFFu, 21u}, {0x0317u, 435u}}};
++        for (const auto &[pitch, length] : cases)
++        {
++            for (uint32_t core = 0u; core < 2u; ++core)
++            {
++                const uint32_t v = core * 23u;
++                Player p;
++                p.load(0x6000u, {flat(0, 0u), flat(7, 4u), flat(7, 1u)});
++                p.voice(core, v, 0x6000u, pitch);
++                p.keyOn(core, v);
++                p.run(length - 1u);
++                require(!p.ended(core, v), "the end flag comes too early");
++                require(p.level(core, v) == 0x7FFFu, "not at full level");
++                p.run(1u);
++                require(p.ended(core, v), "no end flag");
++                require(p.level(core, v) == 0u, "a one-shot's level does not fall to 0 at its end");
++                require(p.loopAddress(core, v) == 0x6010u, "the loop address was not taken from the data");
++                const uint32_t flags = p.read(core * 0x400u + 0x340u) | p.read(core * 0x400u + 0x342u) << 16u;
++                require(flags == 1u << v, "another voice's end flag is set");
++                const auto before = static_cast<std::ptrdiff_t>(p.heard().size());
++                p.run(1000u);
++                const auto &s = p.heard();
++                require(std::all_of(s.begin() + before, s.end(), [](int16_t x) { return x == 0; }), "sound after the end");
++                // The next note clears the flag.
++                p.keyOn(core, v);
++                require(!p.ended(core, v), "a key-on does not clear the end flag");
++            }
++        }
++        Player p;
++        p.voice(0u, 0u, 0x6000u, 0u); // pitch 0: the voice stands still
++        p.load(0x6000u, {flat(7, 3u)});
++        p.keyOn(0u, 0u);
++        p.run(5000u);
++        require(!p.ended(0u, 0u) && p.level(0u, 0u) == 0x7FFFu, "a voice with pitch 0 moved");
++    }
++
++    void loops()
++    {
++        // One block at 0x1000, then two blocks for ever: one at 0x2000, one at -0x2000.
++        Player p;
++        p.load(0x6000u, {flat(1, 0u), flat(2, 6u), flat(-2, 3u)});
++        p.voice(1u, 5u, 0x6000u, 0x1000u);
++        p.keyOn(1u, 5u);
++        for (uint32_t i = 0u; i < 10u; ++i)
++        {
++            p.run(i == 0u ? 84u : 56u);
++            require(p.ended(1u, 5u), "no end flag at the loop's end");
++            p.write(0x740u, 0u); // clears it (voices 0 to 15 of core 1)
++            require(!p.ended(1u, 5u), "the end flag does not clear");
++            require(p.level(1u, 5u) == 0x7FFFu, "a loop lost its level");
++        }
++        const auto &s = p.heard();
++        const int32_t high = scaled((0x2000 * 0x7F80) >> 15, {0x7FFF, 0x7FFE, 0x7FFE});
++        for (uint32_t i = 0u; i < 10u; ++i)
++        {
++            require(std::abs(s[(28u + 14u + i * 56u) * 2u] - high) <= 6, "the loop's first block is not there");
++            require(std::abs(s[(56u + 14u + i * 56u) * 2u] + high) <= 6, "the loop's second block is not there");
++        }
++        // A loop address written by hand after the key-on holds until the data names another one.
++        Player q;
++        q.load(0x6000u, {flat(1, 0u), flat(1, 3u)});
++        q.load(0x8000u, {flat(-3, 3u)});
++        q.voice(1u, 5u, 0x6000u, 0x1000u);
++        q.keyOn(1u, 5u);
++        require(q.loopAddress(1u, 5u) == 0x6000u, "a key-on does not set the loop address to the start");
++        q.write(0x400u + 0x1C4u + 60u, 0u);
++        q.write(0x400u + 0x1C6u + 60u, 0x4000u);
++        q.run(300u);
++        require(q.heard()[200u * 2u] < -0x2000, "the loop address written by hand is not used");
++    }
++
++    void keys()
++    {
++        Player p;
++        p.load(0x6000u, {flat(7, 7u)});
++        p.voice(0u, 17u, 0x6000u, 0x1000u, 0x80FFu, 0x5FCBu);
++        p.write(0x1A2u, 0xFF00u); // voices 24 to 31 do not exist
++        p.keyOn(0u, 17u);
++        require(p.level(0u, 17u) == 0u, "a note does not start at 0");
++        p.run(100u);
++        require(p.level(0u, 17u) == 0x7FFFu && p.level(0u, 16u) == 0u && p.level(1u, 17u) == 0u, "the wrong voice plays");
++        p.keyOff(0u, 17u);
++        p.run(2048u);
++        require(p.level(0u, 17u) == 0x7FFFu - 2048u * 8u, "wrong level in the middle of the release");
++        p.run(2047u);
++        require(p.level(0u, 17u) == 7u, "wrong level before the end");
++        p.run(1u);
++        require(p.level(0u, 17u) == 0u, "the release does not end");
++        p.write(0x342u, 0u);
++        p.run(28u);
++        require(p.ended(0u, 17u), "a released voice does not run on through its data");
++        // Key-off and key-on at the same moment: the new note starts.
++        p.keyOn(0u, 17u);
++        p.run(100u);
++        p.keyOff(0u, 17u);
++        p.keyOn(0u, 17u);
++        p.run(10u);
++        require(p.level(0u, 17u) == 0x7FFFu, "a note stolen at once does not start again");
++        // A core that is switched off is silent and takes no notes.
++        p.write(0x19Au, 0u);
++        require(p.level(0u, 17u) == 0u, "a core switched off still sounds");
++        p.keyOn(0u, 17u);
++        p.write(0x19Au, 0xC000u);
++        p.run(10u);
++        require(p.level(0u, 17u) == 0u, "a note started on a core that is off");
++    }
++
++    void voiceMix()
++    {
++        const auto settled = [](const std::function<void(Player &)> &change)
++        {
++            Player p;
++            p.load(0x6000u, {flat(4, 7u)});
++            change(p);
++            p.run(400u);
++            const auto &s = p.heard();
++            return std::pair{static_cast<int32_t>(s[392u * 2u]), static_cast<int32_t>(s[392u * 2u + 1u])};
++        };
++        int32_t dc = 0; // a level of 0x4000 after the interpolation and a full envelope
++        for (const uint32_t i : {0xFFu, 0x1FFu, 0x100u, 0u})
++            dc += (0x4000 * Spu2Voice::interpolationTable()[i]) >> 15;
++        dc = scaled(dc, {0x7FFF});
++        const int32_t one = scaled(dc, {0x2000, 0x7FFE}), other = scaled(dc, {-0x1000, 0x7FFE});
++        const auto play = [](uint32_t core, uint32_t v, uint32_t l = 0x1000u, uint32_t r = 0x7800u)
++        {
++            return [=](Player &p)
++            {
++                p.voice(core, v, 0x6000u, 0x1000u, kFastAttack, kHeld, l, r);
++                p.keyOn(core, v);
++            };
++        };
++        require(settled(play(1u, 3u)) == std::pair{one, other}, "core 1: volumes");
++        const int32_t through = scaled(dc, {0x2000, 0x7FFE, 0x7FFF, 0x7FFE}), throughOther = scaled(dc, {-0x1000, 0x7FFE, 0x7FFF, 0x7FFE});
++        require(settled(play(0u, 3u)) == std::pair{through, throughOther}, "core 0 does not go through core 1");
++        const auto gated = [&](uint32_t core, uint32_t v, uint32_t offset, uint32_t value)
++        {
++            return settled([&](Player &p)
++                           {
++                               play(core, v)(p);
++                               p.write(offset, value);
++                           });
++        };
++        require(gated(1u, 3u, 0x588u, 0xFFF7u) == std::pair{0, other}, "the voice's own gate");
++        require(gated(1u, 20u, 0x592u, 0x00EFu) == std::pair{one, 0}, "the voice's own gate, upper half");
++        require(gated(1u, 3u, 0x598u, 0x07CFu) == std::pair{0, other}, "the mixer's gate");
++        // All 48 voices at once, full volume: the limits hold, no overflow.
++        const auto all = settled([&](Player &p)
++                                 {
++                                     for (uint32_t c = 0u; c < 2u; ++c)
++                                         for (uint32_t v = 0u; v < 24u; ++v)
++                                             play(c, v, 0x3FFFu, 0x4000u)(p);
++                                 });
++        require(all.first == scaled(0x7FFF, {0x7FFE}) && all.second == scaled(-0x8000, {0x7FFE}), "48 loud voices leave the limits");
++        // With the movie input: both are added.
++        Player p;
++        const std::vector<int16_t> ring(0x1000u, int16_t{0x1000});
++        require(p.memory.writeRam(kRing, ring.data(), ring.size() * 2u), "ring outside RAM");
++        p.write(0x794u, 0x7FFFu);
++        p.write(0x5B0u, 2u);
++        p.restart(1u, kRing, 0x2000u);
++        p.load(0x6000u, {flat(4, 7u)});
++        play(1u, 3u)(p);
++        p.run(1500u);
++        const auto &s = p.heard();
++        require(s[1400u * 2u] == scaled(scaled(0x1000, {0x7FFF}) + scaled(dc, {0x2000}), {0x7FFE}), "a voice beside the movie input");
++        require(s[1400u * 2u + 1u] == other, "the movie input came through a closed side");
++    }
++
++    // The same voice written down a second time, one sample at a time, straight from the notes' formulas.
++    struct Reference
++    {
++        const uint8_t *memory;
++        uint32_t pitch, adsr1, adsr2, at, loop;
++        int32_t level = 0, phase = 0; // 0 attack, 1 decay, 2 sustain, 3 release
++        int32_t old = 0, older = 0;
++        std::vector<int32_t> heard{0, 0, 0}; // every sample decoded so far, after three of silence
++        uint32_t index = 0u, fraction = 0u, inBlock = 0u, waited = 0u;
++        bool end = false;
++
++        void nextSample()
++        {
++            static constexpr int32_t pos[5]{0, 60, 115, 98, 122}, neg[5]{0, 0, -52, -55, -60};
++            const uint8_t *b = memory + at;
++            if (inBlock == 0u && (b[1] & 4u) != 0u)
++                loop = at;
++            int32_t t = b[2u + inBlock / 2u] >> ((inBlock & 1u) * 4u) & 15;
++            t = (t ^ 8) - 8;
++            const int32_t shift = (b[0] & 15) > 12 ? 9 : b[0] & 15;
++            int32_t s = (t * 4096 >> shift) + ((old * pos[b[0] >> 4u] + older * neg[b[0] >> 4u] + 32) >> 6);
++            s = s > 32767 ? 32767 : s < -32768 ? -32768 : s;
++            older = old;
++            old = s;
++            heard.push_back(s);
++            ++inBlock;
++        }
++        void start()
++        {
++            loop = at;
++            nextSample();
++        }
++        int32_t step()
++        {
++            const auto &w = Spu2Voice::interpolationTable();
++            const uint32_t i = fraction >> 4u;
++            const int32_t *h = heard.data() + index;
++            int32_t out = (w[0xFFu - i] * h[0] >> 15) + (w[0x1FFu - i] * h[1] >> 15) + (w[0x100u + i] * h[2] >> 15) + (w[i] * h[3] >> 15);
++            out = out * level >> 15;
++            envelopeStep();
++            fraction += pitch > 0x3FFFu ? 0x4000u : pitch;
++            for (; fraction >= 0x1000u; fraction -= 0x1000u)
++            {
++                ++index;
++                if (inBlock == 28u)
++                {
++                    const uint32_t flags = memory[at + 1u];
++                    at += 16u;
++                    inBlock = 0u;
++                    if ((flags & 1u) != 0u)
++                    {
++                        end = true;
++                        at = loop;
++                        if ((flags & 2u) == 0u)
++                        {
++                            phase = 3;
++                            level = 0;
++                        }
++                    }
++                }
++                nextSample();
++            }
++            return out;
++        }
++        void envelopeStep()
++        {
++            if (phase == 1 && level <= static_cast<int32_t>((adsr1 & 15u) + 1u) * 0x800)
++            {
++                phase = 2;
++                waited = 0u;
++            }
++            uint32_t shift = 0u;
++            int32_t value = -8;
++            bool exponential = true;
++            if (phase == 0)
++            {
++                shift = adsr1 >> 10u & 31u;
++                value = 7 - static_cast<int32_t>(adsr1 >> 8u & 3u);
++                exponential = (adsr1 >> 15u) != 0u;
++            }
++            else if (phase == 1)
++                shift = adsr1 >> 4u & 15u;
++            else if (phase == 2)
++            {
++                shift = adsr2 >> 8u & 31u;
++                value = static_cast<int32_t>(adsr2 >> 6u & 3u);
++                value = (adsr2 & 0x4000u) != 0u ? -8 + value : 7 - value;
++                exponential = (adsr2 >> 15u) != 0u;
++            }
++            else
++            {
++                shift = adsr2 & 31u;
++                exponential = (adsr2 & 32u) != 0u;
++            }
++            uint32_t cycles = shift > 11u ? 1u << (shift - 11u) : 1u;
++            int32_t change = shift < 11u ? value * (1 << (11u - shift)) : value;
++            if (exponential && value > 0 && level > 0x6000)
++                cycles *= 4u;
++            if (exponential && value < 0)
++                change = change * level >> 15;
++            if (++waited < cycles)
++                return;
++            waited = 0u;
++            level = std::clamp(level + change, 0, 0x7FFF);
++            if (phase == 0 && level == 0x7FFF)
++                phase = 1;
++        }
++        void release()
++        {
++            if (phase != 3)
++            {
++                phase = 3;
++                waited = 0u;
++            }
++        }
++    };
++
++    // Random notes, chip against reference, in slices of random length: samples, levels, end flags.
++    void againstReference()
++    {
++        uint32_t random = 12345u;
++        const auto next = [&](uint32_t below)
++        {
++            random = random * 1664525u + 1013904223u;
++            return (random >> 8u) % below;
++        };
++        uint64_t compared = 0u, sounding = 0u;
++        for (uint32_t note = 0u; note < 600u; ++note)
++        {
++            Player p;
++            const uint32_t count = 2u + next(6u), loopStart = next(count), core = next(2u), v = next(24u);
++            std::vector<Block> data;
++            for (uint32_t i = 0u; i < count; ++i)
++            {
++                std::array<int32_t, 28> n;
++                for (int32_t &x : n)
++                    x = static_cast<int32_t>(next(16u)) - 8;
++                const uint32_t start = i == loopStart ? 4u : 0u;
++                const uint32_t end = i + 1u == count ? (next(4u) == 0u ? 1u : 3u) : next(2u) * 2u;
++                const uint32_t shift = next(16u);
++                data.push_back(block(shift, next(5u), start | end, n));
++            }
++            const uint32_t address = 0x6000u + next(0x1000u) * 16u;
++            p.load(address, data);
++            const uint32_t pitch = next(8u) == 0u ? next(0x10000u) : 1u + next(0x3FFFu);
++            uint32_t adsr1 = next(0x10000u);
++            const uint32_t adsr2 = next(0x10000u);
++            if (next(2u) == 0u)
++                adsr1 &= 0x9FFFu; // a faster attack
++            p.voice(core, v, address, pitch, adsr1, adsr2, 0x3FFFu, 0x1234u);
++            p.keyOn(core, v);
++            Reference r{p.chip.memory(), pitch, adsr1, adsr2, address, 0u};
++            r.start();
++            constexpr uint32_t total = 3000u;
++            const uint32_t off = 500u + next(2000u);
++            std::vector<int32_t> want;
++            uint32_t done = 0u;
++            while (done < total)
++            {
++                uint32_t slice = 1u + next(next(2u) == 0u ? 5u : 700u);
++                slice = std::min(slice, done < off ? off - done : total - done);
++                p.run(slice);
++                for (uint32_t i = 0u; i < slice; ++i)
++                    want.push_back(r.step());
++                done += slice;
++                require(p.level(core, v) == static_cast<uint32_t>(r.level), "the level differs");
++                require(p.ended(core, v) == r.end, "the end flag differs");
++                if (done == off)
++                {
++                    p.keyOff(core, v);
++                    r.release();
++                }
++            }
++            const auto &got = p.heard();
++            for (uint32_t i = 0u; i < total; ++i)
++            {
++                int32_t l = scaled(want[i], {0x7FFE}), q = scaled(want[i], {0x2468});
++                if (core == 0u)
++                {
++                    l = scaled(l, {0x7FFE, 0x7FFF});
++                    q = scaled(q, {0x7FFE, 0x7FFF});
++                }
++                require(got[i * 2u] == scaled(l, {0x7FFE}) && got[i * 2u + 1u] == scaled(q, {0x7FFE}), "a sample differs");
++                ++compared;
++                sounding += want[i] != 0 ? 1u : 0u;
++            }
++        }
++        require(sounding > compared / 4u, "the random notes are mostly silent");
++    }
++
++    // 48 voices with the keys and registers of a busy tune: the cut into slices must not matter.
++    void slicesDoNotMatter()
++    {
++        const auto tune = [](uint32_t longest)
++        {
++            Player p;
++            uint32_t random = 99u, cuts = 7u;
++            const auto next = [](uint32_t &state, uint32_t below)
++            {
++                state = state * 1664525u + 1013904223u;
++                return (state >> 8u) % below;
++            };
++            std::vector<Block> data;
++            for (uint32_t i = 0u; i < 400u; ++i)
++            {
++                std::array<int32_t, 28> n;
++                for (int32_t &x : n)
++                    x = static_cast<int32_t>(next(random, 16u)) - 8;
++                const uint32_t shift = 2u + next(random, 6u);
++                data.push_back(block(shift, next(random, 5u), i % 40u == 20u ? 4u : i % 40u == 39u ? 3u : 0u, n));
++            }
++            p.load(0x6000u, data);
++            uint32_t sum = 0u;
++            for (uint32_t event = 0u; event < 400u; ++event)
++            {
++                const uint32_t core = next(random, 2u), v = next(random, 24u);
++                if (next(random, 3u) != 0u)
++                {
++                    const uint32_t address = 0x6000u + next(random, 10u) * 640u, pitch = 0x400u + next(random, 0x2000u);
++                    const uint32_t left = next(random, 0x800u), right = next(random, 0x800u);
++                    p.voice(core, v, address, pitch, 0x80FFu, 0x5FCBu, left, right);
++                    p.keyOn(core, v);
++                }
++                else
++                {
++                    p.keyOff(core, v);
++                }
++                for (uint32_t left = next(random, 800u); left != 0u;)
++                {
++                    const uint32_t slice = std::min(left, 1u + next(cuts, longest));
++                    p.clock += slice * IopSpu2::CyclesPerSample;
++                    left -= slice;
++                    if (next(cuts, 2u) == 0u)
++                        (void)p.level(core, v); // a read brings the chip up to date
++                    p.chip.endSlice(p.clock);
++                }
++                sum = sum * 31u + p.level(core, v) + p.read(0x340u) + p.read(0x742u);
++            }
++            return std::pair{p.heard(), sum};
++        };
++        const auto fine = tune(3u), coarse = tune(5000u);
++        require(fine.first.size() > 200'000u, "the tune is too short");
++        require(std::any_of(fine.first.begin(), fine.first.end(), [](int16_t v) { return v > 3000; }), "the tune is silent");
++        require(fine.first == coarse.first, "the samples depend on the slices");
++        require(fine.second == coarse.second, "what is read back depends on the slices");
++    }
+ }
+ 
+ int main()
+@@ -370,6 +1039,15 @@
+         Test{"PCM input, core 0 through core 1", pcmCore0},
+         Test{"PCM input, core 1", pcmCore1},
+         Test{"an interrupt found by a register read", interruptAfterPoll},
++        Test{"voices: ADPCM blocks", adpcm},
++        Test{"voices: interpolation", interpolation},
++        Test{"voices: envelope", envelope},
++        Test{"voices: pitch and the end of a one-shot", pitchAndEnd},
++        Test{"voices: loops", loops},
++        Test{"voices: key on, key off", keys},
++        Test{"voices: volumes, gates, cores, limits", voiceMix},
++        Test{"voices: 600 random notes against a second model", againstReference},
++        Test{"voices: slices do not matter", slicesDoNotMatter},
+         Test{"driver: 238.4 ticks a second", timerRate},
+         Test{"driver: a masked timer line", maskedLine},
+         Test{"driver: interrupts switched off", heldInterrupts},

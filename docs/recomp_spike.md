@@ -8366,3 +8366,104 @@ GS capture of the slow view at 57 degrees (yaw -1.6, 82 ms per frame live, 1 fra
 - Not verified: areas other than those named; looking at an object and talking while tilted past 57 [live run]; magic against
   enemies from steep angles; scripts that turn the view from a steep angle.
 - Every name in the patch is Unofficial.
+
+## 76. ER-387: sound S4, music and effects are heard (sound_design.md) (Sun 13 - Mon 14 Dec 2026)
+
+Written by ER-387 (Opus 5.5, high, Ultracode off), from Sun 13 Dec 2026, 23:09 Eastern. Question (`sound_design.md` section 7, card S4): give the sound
+chip its 48 voices, so that what the game's own driver plays (spike 70) is heard, and let the driver read back envelope levels and end flags (B10).
+Patch 59, `patches/er387_sound_s4.patch`.
+
+**Short answer:** **music and effects are heard, and LuciDin calls them right** ("Music and FX worked well", listening run of Mon 14 Dec 2026, 02:08).
+Cliff Forest's and Disposal Valley's music, menu beeps, the sword and magic play through the chip; the driver frees its voices as on the console. Movie sound is unchanged.
+Spoken lines are still silent (S2, ER-385), and everything is dry until the reverb (S5, ER-388).
+
+### 76.1 The voices (new `ps2xIOP/src/emulator/core/iop_spu2_voice.h` / `.cpp`)
+
+| Part | What |
+|---|---|
+| ADPCM | 16-byte blocks of 28 samples, five prediction filters, shift; the history runs on over a loop |
+| Pitch | 0x1000 = 48,000 samples a second, at most 0x4000 |
+| Interpolation | the chip's 4-point table (512 values) |
+| Envelope | attack, decay, sustain, release as level steps some samples apart; linear and exponential; level 0 to 0x7FFF |
+| Loops | a block with the start flag sets the loop address; after a block with the end flag the voice jumps there and its end flag is set; without the repeat flag it also falls silent |
+| Keys | key-on: level 0, start address, loop address = start, end flag cleared; key-off: release. They take effect at the sample at which the driver writes them |
+| Mix | voice volumes, the gates per voice (0x188 to 0x192), the mixer (0x198), core 0 through core 1, main volume, one 16-bit limit per sum; the movie input goes into the same sum |
+| **Read back (B10)** | envelope level 0x00A, end flags 0x340 / 0x342, loop address 0x1C4, current address 0x1C8 |
+
+- **A voice nobody hears runs on through its data.** The driver frees a voice when its end flag is set **and** its level is 0, and a released note usually reaches level 0
+  first. Such a voice only follows its block flags, without decoding.
+- Our own code from public hardware notes: Martin Korth's "psx-spx" (the PS1's chip; the SPU2 is two of them with more memory) for blocks, pitch, table,
+  envelope steps and flags; ps2tek for the SPU2's register places. Both sites have no robots file (checked 13 Dec 2026) and no terms against it. The mirror
+  `psx-spx.consoledev.net` names ClaudeBot as disallowed and was not read. No emulator's source was read.
+- Left for S5: reverb, volume sweeps, noise, pitch modulation, the SPU2 interrupt. The game uses neither noise nor pitch modulation (70.4); the log says so once if it does.
+
+### 76.2 The replay (`ps2_iop_spu2_replay <capture> [<out.wav>]`)
+
+Plays a `PS2X_SPU2_CAPTURE` file through the same chip without the game: 260 s in about one second. It prints a hash of all samples, the peak, how many values
+stand at the limit, and whether every 2 MB picture in the capture equals the chip's memory. Built with the IOP tests (`PS2X_IOP_BUILD_TESTS`). It obeys
+`PS2X_SPU2_VOICES=0`: what is left is the movie input alone.
+
+### 76.3 Proofs
+
+| Proof | Result |
+|---|---|
+| Known-answer tests (`ps2_iop_spu2_tests`) | **20 of 20**. New, nine: decoding of every filter and shift against values worked out by hand; the table, and its weights coming out of a single sample; envelopes (the game's own attack 0x80FF and releases 0x0B, 0x0C, 0x29 to the sample); length, end flag and silence of a one-shot at seven pitches; loops; keys; volumes, gates, both cores and 48 loud voices at the limit; **600 random notes against a second model** written sample by sample from the notes (1.8 million samples, levels and end flags); a busy tune cut into slices of 1 to 3 and of up to 800 samples: the same. With `PS2X_SPU2_VOICES=0` the seven that need voices fail |
+| New captures, made after B10 | Cliff Forest (`cf1`, 119.8 s), Disposal Valley (`dv1`, 130.4 s), NEWGAME with the story movie and the boat scene (`new1`, 260.8 s) |
+| A capture replays identically twice | all three, by hash |
+| **The replay equals the run's own recording** | 5,751,678, 6,259,979 and 12,519,753 stereo samples: **0 differ** |
+| Movie sound against the disc, voices on (`proof_movie.py`) | `TEXT0.PSS` in full: 5,470,464 stereo samples, **0 differ**. The opening was skipped with Start after 8.1 s: equal up to there, then the known repeat of the ring (67.7) |
+| What is in them | the menu beep (sample 0x5010), Cliff Forest's music, the sword (0x37EA0, Triangle), magic (0x71A20, Square); Disposal Valley's music and its area sounds; the boat scene's music and effects from 150 s |
+| Pitches | the notes stand on semitones of 44,100 Hz samples (0x0EB3 = 44.1 / 48, 0x0C5C three semitones below, 0x1080 two above) |
+| LuciDin's ears | Listening run L1 / L2 (Mon 14 Dec 2026, 02:08 to 02:15, Hardware, sound card at full volume; title, menus, Cliff Forest, Disposal Valley and the areas around it): **"Music and FX worked well, but voices didn't"**; voices = characters' spoken lines (S2; the driver started no stream in either capture). Cliff Forest ran at 58 to 60 FPS in all of its 95 seconds; no block late |
+
+- 5 to 9 voices sound at once. The driver now lets notes end: it needs 11 to 42 % fewer instructions than with the silent chip, which told it that every voice was free.
+- **Loud moments reach the limit** for a few samples: an effect at full volume on a loud bar of music (Cliff Forest 300 values in 70 s, the boat scene 400 in 110 s). The volumes are
+  the game's; whether the console's sum limits in the same place is not known.
+
+### 76.4 Cost
+
+Standing still, 36 to 38 s each, on a quiet PC (Mon 14 Dec 2026, 03:46 to 04:27; no other program used more than 0.05 of a core), `cost2.py`. "Before" is the same build with
+`PS2X_SPU2_VOICES=0`. IOP time is on the game thread, per frame at 60 a second; two rounds where two numbers stand.
+
+| Software renderer | Voices heard | IOP per frame, before | after | game thread per VBlank, before | after |
+|---|---|---|---|---|---|
+| Cliff Forest | 9.1 | 0.31, 0.39 ms | 0.42, 0.36 ms | 2.40, 2.40 ms | **2.47, 2.47 ms** |
+| Disposal Valley | 5.5 | 0.46, 0.46 ms | 0.39, 0.43 ms | 8.29, 8.28 ms | **8.12, 8.16 ms** |
+| A busy place (the newest save on tree 2's card) | 23 | 0.49, 0.58 ms | 0.67, 0.73 ms | 3.04, 3.03 ms | **3.17, 3.16 ms** |
+
+| Hardware renderer (the default) | muted, no chip (players today) | sound | FPS with sound |
+|---|---|---|---|
+| Cliff Forest, game thread per VBlank | 3.24 ms | **2.93, 2.93 ms** | 60 in every second |
+| Disposal Valley | 8.07 ms | **7.18, 7.18 ms** | 60 in every second |
+| The busy place | 3.28 ms | **3.14 ms** | 60 in every second |
+
+- **The voices cost 0.07 ms a frame in Cliff Forest and 0.13 ms with 23 voices; in Disposal Valley the driver saves more than they cost** (0.64 instead of 1.10 million instructions a
+  second, because notes now end). The chip's own work is 4.2 to 12 ms per second of sound (0.07 to 0.2 ms a frame).
+- **With sound on a frame is 0.1 to 0.9 ms cheaper than muted**: the IOP's early-out is on with the chip only (70.3).
+
+### 76.5 Switches
+
+| Variable | Value | Effect |
+|---|---|---|
+| `PS2X_AUDIO` / `PS2X_SPU2` | as before | sound is still off unless asked for: without the chip nothing of this card is active |
+| `PS2X_SPU2_VOICES` | `0` | back to the silent driver: no voices, levels and end flags read 0 (the chip as spike 70 left it) |
+| `PS2X_SPU2_PROF` | `1` | now also the mean number of voices heard |
+
+### 76.6 Not verified / Unconfirmed / Unofficial
+
+- **No comparison with a console or PCSX2.** The proofs are our own arithmetic, the public notes and LuciDin's ears.
+- **Everything is dry.** The console adds a reverb to music and effects (S5), so it should sound fuller there.
+- **Unconfirmed (the notes leave it open):** that the PS2's chip interpolates and steps its envelopes exactly as the PS1's; rounding down after each product and of
+  negative predictions; the start delay of a note (none here); that a new note starts with an empty history; which sample an envelope step belongs to; filters above 4; that any write to
+  0x340 clears the end flags; that bit 14 of 0x19A silences voices only; the order of the limits in the mix.
+- The title screen is silent on the PS2 too (LuciDin, Mon 14 Dec 2026); 70.4's open point is settled.
+- **Unconfirmed against the console:** that walking makes no sound (70.4; LuciDin wants to check it in PCSX2); NEW GAME starts its movie without a menu sound.
+- Not run: voice lines (S2), a long session.
+- **Unofficial:** "dry", "replay", the switch name, the run tags.
+
+### 76.7 Files
+
+- Patch 59 goes on top of patches 53 and 56 (`ps2xIOP` only; no generated file changes; CMake runs again for one new file). New: `iop_spu2_voice.h` / `.cpp`,
+  `tests/iop_spu2_replay.cpp`.
+- Outside git, `C:\rs\recomp\work_er387\`: `base\` (the files before), `scripts\` (the edits, `levels.py`, `same_wav.py`, `notes.py`, `batch1.ps1`, `cost.ps1`, `gpu_busy.ps1`; the temporary key
+  presser `er387_keys.py`, not in the patch), `cap\` and `wav\` (**disc audio**), `refs\` (the two public documents), `docs\ER-387_for_S2_ER-385_and_S5_ER-388.md` (the hand-over).
