@@ -8269,12 +8269,23 @@ to come (none on Sat 12 Dec).
 
 ### 74.3 Slow when looking down in the Worshipping Area (not this option's doing)
 
-Frame time at the start of the bridge by angle, GPU-bound (Hardware, S1): level 20 ms, 30 degrees 21-25, 45: 20-54, **57 (as
-shipped): 85**, 61: 87-214, 65: 145-167, 69: 99-110, 73: 202-238, 77: 159-179, 81: 133-144, 85: 97-101. The option makes
-the slow range reachable, not the slowness. **Unconfirmed figures**: run S1
-(17:58-18:02) ran mostly beside another card's two runaway link jobs (from 18:00, about 8 CPU cores). The slowness itself
-was there before them, in run P1 (17:48-17:54): 10 FPS at the start of the bridge and 5 to 6 on it looking down at 85
-degrees in some directions, 47 to 53 in the others. To be timed again on a quiet PC (`retime.ps1`). No capture yet: the one taken missed the moment. To repeat on a quiet card: the event player with `logs\down57.txt`.
+Milliseconds per frame by angle below level, standing at the start of the bridge, Hardware renderer, GPU-bound:
+
+| Run | Direction | level | 30 | 45 | **57 (as shipped)** | 61 | 65 | 69 | 73 | 77 | 81 | 85 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **S2, Sun 13 Dec, 21:02, quiet PC** | yaw -1.6 | 20 | 21 | 48 | **83** | 83 | 136 | 93 | 194 | 151 | 126 | 93 |
+| | yaw 0.0 | 18 | 19 | 19 | **81** | 204 | 159 | 105 | 227 | 170 | 136 | not reached |
+| S1, Sat 12 Dec, 17:58 | yaw -1.6 | 21 | 25 | 54 | 85 | 87 | 145 | 99 | 202 | 159 | 133 | 97 |
+| | yaw 0.0 | 20 | 21 | 20 | 85 | 214 | 167 | 110 | 238 | 179 | 144 | 101 |
+
+S2 came after 10 minutes without a game, a recording program, a compiler or another card's run, and none started while it
+ran. S1 had partly run beside two runaway link jobs (from 18:00); they cost it about 5 %, and the slowness itself was
+there before them (P1, 17:48-17:54). So the port drops to about 12 FPS there at the angle the game allows today; the
+option makes views reachable that cost up to 2.8 times as much. It depends on the direction: 0.3 radians further left the
+same 57 degrees cost 19 ms. The cause was not looked for.
+
+GS capture of the slow view at 57 degrees (yaw -1.6, 82 ms per frame live, 1 frame, 1,188 ops):
+`E:\Claude\Project Ringsmith\captures\gs\er435_down57\gs_20261213_211001_0.er142gs` (end VRAM SHA-256 `51f661ea...`).
 
 ### 74.4 Not verified / Unofficial
 
