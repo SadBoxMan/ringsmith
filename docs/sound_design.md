@@ -228,6 +228,10 @@ in our own code. Cards S4 and S5 need a hardware reference for it; see Q3.
 
 ## 7. Recommendation and build cards (part e)
 
+**Status (ER-386, Sun 13 Dec 2026):** S1 is done (spike 67), S3 is done (spike 70: B3, B8, B9; the chip's memory; the capture). What S3 corrected here: the title
+screen asks for no music (Unconfirmed against the console; LuciDin is being asked), so "title music" below means an area's music; the early-out saves more than the driver costs (5.1); a script's
+change of music works (3.3); LIBSD does write through register `0x1AC` at its start. S4's hand-over: spike 70.4.
+
 **Option A, in this order.** Every card needs the build slot, so one at a time. Each also adds its patch to `patches/`,
 a section to `docs/recomp_spike.md`, and a switch back to the old behaviour. S1 comes first; S2 and S3 can swap.
 

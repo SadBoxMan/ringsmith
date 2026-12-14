@@ -1,0 +1,1381 @@
+diff -ruN a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+--- a/ps2xIOP/CMakeLists.txt	2026-12-12 14:35:50.257095800 -0500
++++ b/ps2xIOP/CMakeLists.txt	2026-12-13 19:09:37.568756800 -0500
+@@ -13,6 +13,7 @@
+     src/emulator/core/iop_kernel.cpp
+     src/emulator/core/iop_memory.cpp
+     src/emulator/core/iop_spu2.cpp
++    src/emulator/core/iop_spu2_capture.cpp
+     src/emulator/services/iop_module_loader.cpp
+     src/emulator/services/iop_rpc.cpp
+     src/emulator/imports/iop_cdvd.cpp
+diff -ruN a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+--- a/ps2xIOP/src/emulator/core/iop_kernel.cpp	2026-12-11 04:53:42.716940100 -0500
++++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp	2026-12-13 19:09:37.571756800 -0500
+@@ -669,7 +669,25 @@
+         cpu.yielded = true;
+     }
+ 
+-    IopThread *IopKernel::beginNextReady(uint64_t currentCycle)
++    IopThread *IopKernel::beginIfReady(int id)
++    {
++        const auto it = m_threads.find(id);
++        if (it == m_threads.end() || it->second.state != IopThreadState::Ready)
++            return nullptr;
++        m_currentThread = &it->second;
++        it->second.state = IopThreadState::Running;
++        it->second.cpu.stopped = false;
++        it->second.cpu.yielded = false;
++        return &it->second;
++    }
++
++    std::optional<uint32_t> IopKernel::threadPriority(int id) const
++    {
++        const auto it = m_threads.find(id);
++        return it != m_threads.end() ? std::optional<uint32_t>(it->second.priority) : std::nullopt;
++    }
++
++    IopThread *IopKernel::beginNextReady(uint64_t currentCycle, uint32_t belowPriority)
+     {
+         for (auto &[id, thread] : m_threads)
+         {
+@@ -680,7 +698,7 @@
+         IopThread *next = nullptr;
+         for (auto &[id, thread] : m_threads)
+         {
+-            if (thread.state != IopThreadState::Ready)
++            if (thread.state != IopThreadState::Ready || thread.priority >= belowPriority)
+                 continue;
+             if (next == nullptr || thread.priority < next->priority ||
+                 (thread.priority == next->priority && thread.id < next->id))
+diff -ruN a/ps2xIOP/src/emulator/core/iop_kernel.h b/ps2xIOP/src/emulator/core/iop_kernel.h
+--- a/ps2xIOP/src/emulator/core/iop_kernel.h	2026-12-11 04:53:42.716940100 -0500
++++ b/ps2xIOP/src/emulator/core/iop_kernel.h	2026-12-13 19:09:37.570756900 -0500
+@@ -5,6 +5,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <map>
++#include <optional>
+ 
+ namespace ps2x::iop::detail
+ {
+@@ -60,7 +61,10 @@
+         void sleepCurrent(IopCpuState &cpu);
+         void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
+ 
+-        [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle);
++        // ER-386: only threads of a higher priority (a smaller number) than `belowPriority`.
++        [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle, uint32_t belowPriority = 0xFFFFFFFFu);
++        [[nodiscard]] IopThread *beginIfReady(int id); // ER-386: this thread and no other
++        [[nodiscard]] std::optional<uint32_t> threadPriority(int id) const;
+         [[nodiscard]] uint64_t nextWakeCycle(uint64_t fallback) const;
+         void endTimeslice(IopThread &thread, uint32_t returnSentinel);
+         void cleanupDeadThreads();
+diff -ruN a/ps2xIOP/src/emulator/core/iop_memory.h b/ps2xIOP/src/emulator/core/iop_memory.h
+--- a/ps2xIOP/src/emulator/core/iop_memory.h	2026-12-12 14:16:42.775539200 -0500
++++ b/ps2xIOP/src/emulator/core/iop_memory.h	2026-12-13 19:09:37.569756700 -0500
+@@ -73,6 +73,7 @@
+ 
+         [[nodiscard]] std::optional<DmaStart> takeDmaStart() noexcept;
+         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
++        [[nodiscard]] uint8_t *ramForDma() noexcept { return m_ram.data(); } // ER-386: the sound chip reads and writes it
+ 
+         [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
+ 
+diff -ruN a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp	2026-12-12 15:54:13.431579900 -0500
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp	2026-12-13 19:13:35.285001000 -0500
+@@ -42,6 +42,9 @@
+         // Per core at +0x400.
+         constexpr uint32_t kMixer = 0x198u; // which inputs reach the dry / wet mix
+         constexpr uint32_t kAttributes = 0x19Au;
++        constexpr uint32_t kTransferAddressHigh = 0x1A8u;
++        constexpr uint32_t kTransferAddressLow = 0x1AAu;
++        constexpr uint32_t kTransferData = 0x1ACu;
+         constexpr uint32_t kAutoDma = 0x1B0u;
+         constexpr uint32_t kStatus = 0x344u;
+         // Per core at +0x28.
+@@ -89,7 +92,7 @@
+     }
+ 
+     IopSpu2::IopSpu2(IopHost &host)
+-        : m_host(host), m_log(envOn("PS2X_SPU2_LOG")), m_profile(envOn("PS2X_SPU2_PROF"))
++        : m_host(host), m_memory(MemoryWords), m_log(envOn("PS2X_SPU2_LOG")), m_profile(envOn("PS2X_SPU2_PROF"))
+     {
+         m_pending.reserve(4096u);
+         if (spu2Enabled())
+@@ -105,7 +108,7 @@
+         }
+     }
+ 
+-    void IopSpu2::attach(const uint8_t *ram, uint32_t ramSize, const uint64_t *clock) noexcept
++    void IopSpu2::attach(uint8_t *ram, uint32_t ramSize, const uint64_t *clock) noexcept
+     {
+         m_ram = ram;
+         m_ramMask = ramSize - 1u;
+@@ -116,11 +119,27 @@
+     {
+         m_registers.fill(0u);
+         m_cores = {};
++        clearInput(0u);
++        clearInput(1u);
++        m_capture.record(IopSpu2Capture::Kind::Reset, m_outSamples, 0u, 0u);
+         m_sample = 0u;
+         m_nextEvent = Never;
+         m_interrupt = {};
+     }
+ 
++    void IopSpu2::noteInterrupt(int irq)
++    {
++        if (!m_capture.on())
++            return;
++        runTo(*m_clock);
++        m_capture.record(IopSpu2Capture::Kind::Interrupt, m_outSamples, static_cast<uint32_t>(irq), 0u);
++    }
++
++    void IopSpu2::clearInput(uint32_t core) noexcept
++    {
++        std::fill_n(inputBuffer(core, 0u), 2u * BufferSamples, int16_t{0});
++    }
++
+     uint16_t IopSpu2::read(uint32_t offset)
+     {
+         runTo(*m_clock);
+@@ -132,6 +151,7 @@
+         runTo(*m_clock);
+         const uint16_t before = reg(offset);
+         reg(offset) = value;
++        m_capture.record(IopSpu2Capture::Kind::Register, m_outSamples, offset, value);
+         if (m_log && before != value)
+             logRegister(offset, value);
+ 
+@@ -152,6 +172,20 @@
+         case kStatus:
+             reg(offset) = before; // read only
+             break;
++        case kTransferAddressHigh:
++        case kTransferAddressLow:
++            m_cores[core].transferWord = ((static_cast<uint32_t>(reg(kTransferAddressHigh + core * kCoreStride)) << 16u) |
++                                          reg(kTransferAddressLow + core * kCoreStride)) &
++                                         (MemoryWords - 1u);
++            break;
++        case kTransferData:
++            // Data without DMA: LIBSD's start writes one silent block this way. The console keeps up to 32 values until the
++            // transfer mode says "by hand"; LIBSD always says so at once, so they go straight to their place here.
++            m_memory[m_cores[core].transferWord] = static_cast<int16_t>(value);
++            m_cores[core].transferWord = (m_cores[core].transferWord + 1u) & (MemoryWords - 1u);
++            if (m_capture.on())
++                m_captureMemoryAt = m_outSamples + kSampleRate;
++            break;
+         case kAutoDma:
+         {
+             const bool on = (value & (1u << core)) != 0u;
+@@ -160,8 +194,7 @@
+             {
+                 // Unconfirmed: the input falls silent and its buffer is emptied when the game stops it. The player sets the
+                 // main volumes to zero first, so this cannot be heard.
+-                for (auto &channel : state.input)
+-                    channel.fill(0);
++                clearInput(core);
+             }
+             state.inputOn = on;
+             break;
+@@ -238,7 +271,8 @@
+             dma.autoDma = m_cores[core].inputOn && (value & 1u) != 0u;
+             if (!dma.autoDma)
+             {
+-                // The data goes nowhere yet (S3: into the chip's own 2 MB); the time is the original model's.
++                // All of it at once: the game and LIBSD leave both ends alone until the interrupt. The time is the original model's.
++                transfer(core, (value & 1u) != 0u);
+                 dma.endCycle = *m_clock + std::max<uint64_t>(words * 2u, 64u);
+                 reg(kStatus + core * kCoreStride) |= kStatusTransferReady;
+             }
+@@ -250,6 +284,30 @@
+         updateNextEvent();
+     }
+ 
++    // Ordinary sound DMA: from IOP RAM to the chip's memory or back. Both wrap round.
++    void IopSpu2::transfer(uint32_t core, bool toChip)
++    {
++        Core &state = m_cores[core];
++        uint32_t source = state.dma.madr & m_ramMask & ~3u;
++        uint32_t left = state.dma.remaining;
++        uint8_t *chip = reinterpret_cast<uint8_t *>(m_memory.data());
++        while (left != 0u)
++        {
++            const uint32_t address = state.transferWord * 2u;
++            const uint32_t part = std::min({left, MemoryBytes - address, m_ramMask + 1u - source});
++            if (toChip)
++                std::memcpy(chip + address, m_ram + source, part);
++            else
++                std::memcpy(m_ram + source, chip + address, part);
++            m_capture.data(toChip ? IopSpu2Capture::Kind::DataIn : IopSpu2Capture::Kind::DataOut, m_outSamples, core, address, chip + address, part);
++            state.transferWord = (state.transferWord + part / 2u) & (MemoryWords - 1u);
++            source = (source + part) & m_ramMask;
++            left -= part;
++        }
++        if (m_capture.on())
++            m_captureMemoryAt = m_outSamples + kSampleRate;
++    }
++
+     std::optional<int> IopSpu2::takeInterrupt() noexcept
+     {
+         for (uint32_t core = 0u; core < 2u; ++core)
+@@ -308,7 +366,14 @@
+             const uint32_t address = (dma.madr + i * 2u) & m_ramMask;
+             int16_t sample;
+             std::memcpy(&sample, m_ram + (address & ~1u), sizeof(sample));
+-            state.input[i / HalfSamples][half + i % HalfSamples] = sample;
++            inputBuffer(core, i / HalfSamples)[half + i % HalfSamples] = sample;
++        }
++        if (m_capture.on())
++        {
++            std::array<int16_t, BlockBytes / 2u> block;
++            std::copy_n(inputBuffer(core, 0u) + half, HalfSamples, block.begin());
++            std::copy_n(inputBuffer(core, 1u) + half, HalfSamples, block.begin() + HalfSamples);
++            m_capture.record(IopSpu2Capture::Kind::PcmBlock, m_outSamples, core | (half != 0u ? 2u : 0u), BlockBytes, block.data());
+         }
+         ++m_profileBlocks;
+         dma.madr += bytes;
+@@ -376,11 +441,13 @@
+             const int32_t in0 = input0 && (reg(kMixer) & inputGate[side]) != 0u ? c0.inputVolume[side] : 0;
+             const int32_t in1 = input1 && (reg(kMixer + kCoreStride) & inputGate[side]) != 0u ? c1.inputVolume[side] : 0;
+             const int32_t through = (reg(kMixer + kCoreStride) & externalGate[side]) != 0u ? c1.externalVolume[side] : 0;
++            const int16_t *from0 = inputBuffer(0u, side) + position;
++            const int16_t *from1 = inputBuffer(1u, side) + position;
+             int16_t *out = m_pending.data() + base + side;
+             for (uint32_t i = 0u; i < samples; ++i)
+             {
+-                const int32_t core0 = scale(clamp16(scale(c0.input[side][position + i], in0)), c0.mainVolume[side]);
+-                const int32_t core1 = clamp16(scale(c1.input[side][position + i], in1) + scale(core0, through));
++                const int32_t core0 = scale(clamp16(scale(from0[i], in0)), c0.mainVolume[side]);
++                const int32_t core1 = clamp16(scale(from1[i], in1) + scale(core0, through));
+                 out[static_cast<size_t>(i) * 2u] = static_cast<int16_t>(clamp16(scale(core1, c1.mainVolume[side])));
+             }
+         }
+@@ -392,6 +459,19 @@
+             return;
+         runTo(cycle);
+         flush();
++        if (!m_capture.on())
++            return;
++        if (m_outSamples >= m_captureMemoryAt)
++        {
++            m_captureMemoryAt = Never;
++            m_capture.record(IopSpu2Capture::Kind::Memory, m_outSamples, 0u, MemoryBytes, m_memory.data());
++        }
++        if (m_outSamples >= m_captureNextSample)
++        {
++            m_captureNextSample = m_outSamples + kSampleRate;
++            m_capture.record(IopSpu2Capture::Kind::Time, m_outSamples, 0u, 0u);
++            m_capture.flush();
++        }
+     }
+ 
+     void IopSpu2::flush()
+diff -ruN a/ps2xIOP/src/emulator/core/iop_spu2.h b/ps2xIOP/src/emulator/core/iop_spu2.h
+--- a/ps2xIOP/src/emulator/core/iop_spu2.h	2026-12-12 14:16:01.316859800 -0500
++++ b/ps2xIOP/src/emulator/core/iop_spu2.h	2026-12-13 19:13:35.285001000 -0500
+@@ -3,9 +3,12 @@
+ // ER-384 (sound S1): a minimal SPU2, the PS2's sound chip, for the IOP emulator (docs/sound_design.md, option A).
+ // Modelled: the register file, the 48 kHz sample clock, core reset and status, the direct PCM input ("AutoDMA") of both
+ // cores with the console's DMA pacing, and the dry mixer (input volume, core 0 into core 1, main volume).
+-// Not yet: voices, reverb, volume sweeps, the SPU2 interrupt; ordinary sound DMA is timed but its data is dropped.
++// ER-386 (sound S3): the chip's own 2 MB of memory, filled by ordinary sound DMA; the direct input's buffers lie in it.
++// Not yet: voices, reverb, volume sweeps, the SPU2 interrupt.
+ // Our own code; register addresses read out of the disc's LIBSD, the input buffer's layout from the public ps2tek notes.
+ 
++#include "iop_spu2_capture.h"
++
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -26,6 +29,7 @@
+     public:
+         static constexpr uint64_t CyclesPerSample = 768u; // 36.864 MHz / 48 kHz
+         static constexpr uint32_t RegisterBytes = 0x1000u;
++        static constexpr uint32_t MemoryBytes = 2u * 1024u * 1024u;
+         static constexpr uint64_t Never = std::numeric_limits<uint64_t>::max();
+ 
+         explicit IopSpu2(IopHost &host);
+@@ -35,7 +39,7 @@
+         IopSpu2 &operator=(const IopSpu2 &) = delete;
+ 
+         // `ram` is IOP RAM (size a power of two), `clock` the IOP cycle counter: both outlive the chip.
+-        void attach(const uint8_t *ram, uint32_t ramSize, const uint64_t *clock) noexcept;
++        void attach(uint8_t *ram, uint32_t ramSize, const uint64_t *clock) noexcept;
+         void reset();
+ 
+         // Offsets from 0x1F900000, below RegisterBytes.
+@@ -54,7 +58,13 @@
+         // Brings the chip near the present and hands finished samples to the host; cheap when little time has passed.
+         void endSlice(uint64_t cycle);
+ 
++        [[nodiscard]] const uint8_t *memory() const noexcept { return reinterpret_cast<const uint8_t *>(m_memory.data()); }
++        // For measuring the driver's tick in a capture.
++        void noteInterrupt(int irq);
++
+     private:
++        static constexpr uint32_t MemoryWords = MemoryBytes / 2u;
++        static constexpr uint32_t InputWords = 0x2000u; // the direct input's buffers: core 0 left, right, core 1 left, right
+         static constexpr uint32_t BufferSamples = 0x200u; // two halves of 256, read round and round
+         static constexpr uint32_t HalfSamples = 0x100u;
+         static constexpr uint32_t BlockBytes = 0x400u; // 256 left samples, then 256 right
+@@ -74,7 +84,7 @@
+         struct Core
+         {
+             Dma dma;
+-            std::array<std::array<int16_t, BufferSamples>, 2> input{};
++            uint32_t transferWord = 0u; // where the next ordinary transfer goes on, in 16-bit words
+             bool inputOn = false;
+             bool sweepReported = false;
+             std::array<int32_t, 2> mainVolume{};
+@@ -85,6 +95,12 @@
+         [[nodiscard]] uint16_t &reg(uint32_t offset) noexcept { return m_registers[offset >> 1u]; }
+         [[nodiscard]] uint16_t reg(uint32_t offset) const noexcept { return m_registers[offset >> 1u]; }
+         [[nodiscard]] uint64_t sampleCycle(uint64_t sample) const noexcept { return sample * CyclesPerSample; }
++        [[nodiscard]] int16_t *inputBuffer(uint32_t core, uint32_t side) noexcept
++        {
++            return m_memory.data() + InputWords + (core * 2u + side) * BufferSamples;
++        }
++        void clearInput(uint32_t core) noexcept;
++        void transfer(uint32_t core, bool toChip);
+         void refreshVolumes(uint32_t core);
+         void beginHalf();
+         void fetchBlock(uint32_t core);
+@@ -98,11 +114,15 @@
+         void logRegister(uint32_t offset, uint16_t value) const;
+ 
+         IopHost &m_host;
+-        const uint8_t *m_ram = nullptr;
++        uint8_t *m_ram = nullptr;
+         uint32_t m_ramMask = 0u;
+         const uint64_t *m_clock = nullptr;
+         std::array<uint16_t, RegisterBytes / 2u> m_registers{};
+         std::array<Core, 2> m_cores{};
++        std::vector<int16_t> m_memory; // the chip's own memory; like the console's, it outlives an IOP reset
++        IopSpu2Capture m_capture;
++        uint64_t m_captureNextSample = 0u;
++        uint64_t m_captureMemoryAt = Never;
+         uint64_t m_sample = 0u;    // samples since the IOP reset; m_sample * 768 is the cycle they end at
+         uint64_t m_outSamples = 0u; // samples since the start of the run: the index in the recording and in the log
+         uint64_t m_nextEvent = Never;
+diff -ruN a/ps2xIOP/src/emulator/core/iop_spu2_capture.cpp b/ps2xIOP/src/emulator/core/iop_spu2_capture.cpp
+--- a/ps2xIOP/src/emulator/core/iop_spu2_capture.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xIOP/src/emulator/core/iop_spu2_capture.cpp	2026-12-13 19:07:54.329215100 -0500
+@@ -0,0 +1,62 @@
++#include "iop_spu2_capture.h"
++
++#include <cstdlib>
++#include <cstring>
++
++namespace ps2x::iop::detail
++{
++    IopSpu2Capture::IopSpu2Capture()
++    {
++        const char *path = std::getenv("PS2X_SPU2_CAPTURE");
++        if (path == nullptr || path[0] == 0)
++            return;
++        m_file = std::fopen(path, "wb");
++        if (m_file == nullptr)
++        {
++            std::fprintf(stderr, "[spu2] PS2X_SPU2_CAPTURE: cannot open the file, nothing is captured\n");
++            return;
++        }
++        std::setvbuf(m_file, nullptr, _IOFBF, 1u << 20u);
++        const uint32_t numbers[2]{1u, 48000u};
++        std::fwrite("RSPU2CAP", 1u, 8u, m_file);
++        std::fwrite(numbers, sizeof(numbers), 1u, m_file);
++    }
++
++    IopSpu2Capture::~IopSpu2Capture()
++    {
++        if (m_file != nullptr)
++            std::fclose(m_file);
++    }
++
++    void IopSpu2Capture::record(Kind kind, uint64_t sample, uint32_t a, uint32_t b, const void *payload) noexcept
++    {
++        if (m_file == nullptr)
++            return;
++        uint8_t header[16];
++        const uint16_t words[2]{static_cast<uint16_t>(kind), static_cast<uint16_t>(a)};
++        std::memcpy(header, &sample, 8u);
++        std::memcpy(header + 8u, words, 4u);
++        std::memcpy(header + 12u, &b, 4u);
++        std::fwrite(header, 1u, sizeof(header), m_file);
++        if (payload != nullptr)
++            std::fwrite(payload, 1u, b, m_file);
++    }
++
++    void IopSpu2Capture::data(Kind kind, uint64_t sample, uint32_t core, uint32_t address, const void *bytes, uint32_t size) noexcept
++    {
++        if (m_file == nullptr)
++            return;
++        record(kind, sample, core, kind == Kind::DataOut ? 8u : size + 4u);
++        std::fwrite(&address, sizeof(address), 1u, m_file);
++        if (kind == Kind::DataOut)
++            std::fwrite(&size, sizeof(size), 1u, m_file);
++        else
++            std::fwrite(bytes, 1u, size, m_file);
++    }
++
++    void IopSpu2Capture::flush() noexcept
++    {
++        if (m_file != nullptr)
++            std::fflush(m_file);
++    }
++}
+diff -ruN a/ps2xIOP/src/emulator/core/iop_spu2_capture.h b/ps2xIOP/src/emulator/core/iop_spu2_capture.h
+--- a/ps2xIOP/src/emulator/core/iop_spu2_capture.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xIOP/src/emulator/core/iop_spu2_capture.h	2026-12-13 19:07:54.299009500 -0500
+@@ -0,0 +1,44 @@
++#pragma once
++
++// ER-386 (sound S3): a recording of everything that reaches the sound chip, so that it can be replayed without the game
++// (PS2X_SPU2_CAPTURE=<file>). The file holds sample data from the player's disc: it never belongs in git.
++//
++// Layout, little endian: the 16-byte header "RSPU2CAP", u32 version (1), u32 sample rate (48000); then records of 16 bytes,
++// { u64 sample; u16 kind; u16 a; u32 b }, some followed by b bytes. `sample` counts from the start of the run: the record
++// takes effect before that sample is mixed. Records stand in the order in which the chip saw them.
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++
++namespace ps2x::iop::detail
++{
++    class IopSpu2Capture
++    {
++    public:
++        enum class Kind : uint16_t
++        {
++            Reset = 1,      // the IOP and the chip's registers were reset
++            Register = 2,   // a: offset from 0x1F900000, b: the 16-bit value as written
++            DataIn = 3,     // a: core; payload: u32 byte address in the chip's memory, then the bytes (ordinary DMA)
++            DataOut = 4,    // a: core; payload: u32 byte address, u32 byte count (ordinary DMA from the chip)
++            PcmBlock = 5,   // a: core | half << 1; payload: the block the direct input fetched (256 left, 256 right)
++            Memory = 6,     // payload: all 2 MB, one second after the last ordinary transfer
++            Time = 7,       // nothing happened up to here (once a second)
++            Interrupt = 8,  // a: IOP interrupt number; for measuring, not for the replay
++        };
++
++        IopSpu2Capture();
++        ~IopSpu2Capture();
++        IopSpu2Capture(const IopSpu2Capture &) = delete;
++        IopSpu2Capture &operator=(const IopSpu2Capture &) = delete;
++
++        [[nodiscard]] bool on() const noexcept { return m_file != nullptr; }
++        void record(Kind kind, uint64_t sample, uint32_t a, uint32_t b, const void *payload = nullptr) noexcept;
++        void data(Kind kind, uint64_t sample, uint32_t core, uint32_t address, const void *bytes, uint32_t size) noexcept;
++        void flush() noexcept;
++
++    private:
++        std::FILE *m_file = nullptr;
++    };
++}
+diff -ruN a/ps2xIOP/src/emulator/imports/iop_intrman.cpp b/ps2xIOP/src/emulator/imports/iop_intrman.cpp
+--- a/ps2xIOP/src/emulator/imports/iop_intrman.cpp	2026-12-11 04:53:42.718941200 -0500
++++ b/ps2xIOP/src/emulator/imports/iop_intrman.cpp	2026-12-13 19:09:37.570756900 -0500
+@@ -92,10 +92,15 @@
+         }
+     }
+ 
+-    bool IopIntrman::dispatchInterrupt(int irq, IopGuestExecutor &executor) const
++    bool IopIntrman::isEnabled(int irq) const
+     {
+         const auto enabled = m_enabled.find(irq);
+-        if (enabled == m_enabled.end() || !enabled->second)
++        return enabled != m_enabled.end() && enabled->second;
++    }
++
++    bool IopIntrman::dispatchInterrupt(int irq, IopGuestExecutor &executor) const
++    {
++        if (!isEnabled(irq))
+             return false;
+         const auto handler = m_handlers.find(irq);
+         if (handler == m_handlers.end() || handler->second.function == 0u)
+diff -ruN a/ps2xIOP/src/emulator/imports/iop_intrman.h b/ps2xIOP/src/emulator/imports/iop_intrman.h
+--- a/ps2xIOP/src/emulator/imports/iop_intrman.h	2026-12-11 04:53:42.718941200 -0500
++++ b/ps2xIOP/src/emulator/imports/iop_intrman.h	2026-12-13 19:09:37.570756900 -0500
+@@ -17,6 +17,7 @@
+         void reset();
+         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, IopGuestExecutor &executor);
+         [[nodiscard]] bool dispatchInterrupt(int irq, IopGuestExecutor &executor) const;
++        [[nodiscard]] bool isEnabled(int irq) const;
+ 
+     private:
+         struct Handler
+diff -ruN a/ps2xIOP/src/emulator/imports/iop_timrman.cpp b/ps2xIOP/src/emulator/imports/iop_timrman.cpp
+--- a/ps2xIOP/src/emulator/imports/iop_timrman.cpp	2026-12-11 04:53:42.720940300 -0500
++++ b/ps2xIOP/src/emulator/imports/iop_timrman.cpp	2026-12-13 19:09:37.570756900 -0500
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <limits>
++#include <utility>
+ 
+ namespace ps2x::iop::detail
+ {
+@@ -37,6 +38,14 @@
+         constexpr std::array<uint16_t, 6> kMaxPrescales{1u, 1u, 8u, 1u, 256u, 256u};
+         constexpr std::array<uint8_t, 6> kIrqs{4u, 5u, 6u, 14u, 15u, 16u};
+ 
++        // Bits of a timer's mode register, as the disc's sound driver uses them (it sets 0x158 and tests 0x800).
++        constexpr uint32_t kModeResetAtCompare = 1u << 3u;
++        constexpr uint32_t kModeCompareInterrupt = 1u << 4u;
++        constexpr uint32_t kModeOverflowInterrupt = 1u << 5u;
++        constexpr uint32_t kModeRepeat = 1u << 6u;
++        constexpr uint32_t kStatusCompare = 1u << 11u;
++        constexpr uint32_t kStatusOverflow = 1u << 12u;
++
+         uint32_t errorValue(int32_t error) noexcept
+         {
+             return static_cast<uint32_t>(error);
+@@ -56,6 +65,7 @@
+         }
+         m_holdMode = 0u;
+         m_servicing = false;
++        m_raised = 0u;
+     }
+ 
+     uint32_t IopTimrman::timerId(size_t index) noexcept
+@@ -123,7 +133,7 @@
+         timer.counterBase = static_cast<uint32_t>(current);
+         timer.counterBaseCycle = currentCycle;
+ 
+-        if (timer.compareCallback.function != 0u)
++        if (timer.compareCallback.function != 0u || (timer.hardware && (timer.liveMode & (kModeCompareInterrupt | kModeResetAtCompare)) != 0u))
+         {
+             const uint64_t modulus = timer.width == 16u ? (1ull << 16u) : (1ull << 32u);
+             const uint64_t compare = timer.width == 16u ? (timer.compare & 0xFFFFu) : timer.compare;
+@@ -133,7 +143,7 @@
+             timer.compareCycle = currentCycle + ticksToCycles(timer, delta);
+         }
+ 
+-        if (timer.overflowCallback.function != 0u)
++        if (timer.overflowCallback.function != 0u || (timer.hardware && (timer.liveMode & kModeOverflowInterrupt) != 0u))
+         {
+             const uint64_t modulus = timer.width == 16u ? (1ull << 16u) : (1ull << 32u);
+             uint64_t delta = modulus - current;
+@@ -233,6 +243,11 @@
+             {
+                 timer->liveMode = a1;
+                 timer->running = true;
++                timer->hardware = m_hardwareInterrupts && (a1 & (kModeCompareInterrupt | kModeOverflowInterrupt)) != 0u &&
++                                  timer->compareCallback.function == 0u && timer->overflowCallback.function == 0u;
++                timer->statusFlags = 0u;
++                if (timer->hardware)
++                    timer->counterBase = 0u; // writing the mode starts the count again
+                 timer->counterBaseCycle = currentCycle;
+                 schedule(*timer, currentCycle);
+             }
+@@ -242,8 +257,10 @@
+         case 8: // GetTimerStatus
+         case 17: // GetTimerMode
+         {
+-            const Timer *timer = timerFromId(a0);
+-            setV0(timer ? timer->liveMode : errorValue(kIllegalTimerId));
++            Timer *timer = timerFromId(a0);
++            setV0(timer ? timer->liveMode | timer->statusFlags : errorValue(kIllegalTimerId));
++            if (timer)
++                timer->statusFlags = 0u; // reading clears them
+             return true;
+         }
+         case 9: // SetTimerCounter
+@@ -388,6 +405,7 @@
+             timer->counterBaseCycle = currentCycle;
+             timer->liveMode = 0x80000000u | timer->setupMode;
+             timer->running = true;
++            timer->hardware = false;
+             schedule(*timer, currentCycle);
+             setV0(0u);
+             return true;
+@@ -430,6 +448,12 @@
+             if (!timer.running)
+                 continue;
+ 
++            if (timer.hardware)
++            {
++                serviceHardware(timer, currentCycle);
++                continue;
++            }
++
+             const bool compareDue = timer.compareCycle <= currentCycle;
+             const bool overflowDue = timer.overflowCycle <= currentCycle;
+             if (!compareDue && !overflowDue)
+@@ -463,6 +487,31 @@
+ 
+     }
+ 
++    // ER-386 (B3): one compare or overflow of a timer that runs by its mode register. The next one is reckoned from the
++    // moment this one was due, not from now, so the rate does not depend on when the timer is looked at.
++    void IopTimrman::serviceHardware(Timer &timer, uint64_t currentCycle) noexcept
++    {
++        const uint64_t due = std::min(timer.compareCycle, timer.overflowCycle);
++        if (due > currentCycle)
++            return;
++        const bool compareDue = timer.compareCycle == due;
++        timer.statusFlags |= compareDue ? kStatusCompare : kStatusOverflow;
++        timer.counterBase = compareDue && (timer.liveMode & kModeResetAtCompare) == 0u ? timer.compare : 0u;
++        timer.counterBaseCycle = due;
++        if ((timer.liveMode & (compareDue ? kModeCompareInterrupt : kModeOverflowInterrupt)) != 0u)
++        {
++            m_raised |= 1u << timer.irq;
++            if ((timer.liveMode & kModeRepeat) == 0u)
++                timer.liveMode &= ~(kModeCompareInterrupt | kModeOverflowInterrupt); // one interrupt per mode write
++        }
++        schedule(timer, due);
++    }
++
++    uint32_t IopTimrman::takeRaisedInterrupts() noexcept
++    {
++        return std::exchange(m_raised, 0u);
++    }
++
+     uint64_t IopTimrman::nextEventCycle(uint64_t fallback) const noexcept
+     {
+         uint64_t next = fallback;
+diff -ruN a/ps2xIOP/src/emulator/imports/iop_timrman.h b/ps2xIOP/src/emulator/imports/iop_timrman.h
+--- a/ps2xIOP/src/emulator/imports/iop_timrman.h	2026-12-11 04:53:42.720940300 -0500
++++ b/ps2xIOP/src/emulator/imports/iop_timrman.h	2026-12-13 19:09:37.569756700 -0500
+@@ -12,11 +12,16 @@
+     class IopTimrman
+     {
+     public:
++        // ER-386 (B3): timers started through SetTimerMode raise their interrupt, as the hardware's do. Off: the original,
++        // where only SetTimerHandler / SetOverflowHandler callbacks fire.
++        void setHardwareInterrupts(bool on) noexcept { m_hardwareInterrupts = on; }
+         void reset() noexcept;
+ 
+         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
+         void serviceDue(uint64_t currentCycle, IopGuestExecutor &executor);
+         [[nodiscard]] uint64_t nextEventCycle(uint64_t fallback) const noexcept;
++        // Interrupts raised since the last call, one bit per IOP interrupt number.
++        [[nodiscard]] uint32_t takeRaisedInterrupts() noexcept;
+ 
+     private:
+         struct Callback
+@@ -46,6 +51,8 @@
+             uint64_t overflowCycle = UINT64_MAX;
+             bool configured = false;
+             bool running = false;
++            bool hardware = false;    // ER-386: started through SetTimerMode with an interrupt bit set
++            uint32_t statusFlags = 0u; // "compare reached" and "overflow", cleared when the status is read
+ 
+             Callback compareCallback;
+             Callback overflowCallback;
+@@ -59,9 +66,12 @@
+         [[nodiscard]] static uint32_t counterValue(const Timer &timer, uint64_t currentCycle) noexcept;
+         static void schedule(Timer &timer, uint64_t currentCycle) noexcept;
+         static void stop(Timer &timer, uint64_t currentCycle) noexcept;
++        void serviceHardware(Timer &timer, uint64_t currentCycle) noexcept;
+ 
+         std::array<Timer, 6> m_timers{};
+         uint32_t m_holdMode = 0u;
+         bool m_servicing = false;
++        bool m_hardwareInterrupts = false;
++        uint32_t m_raised = 0u;
+     };
+ }
+diff -ruN a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp	2026-12-12 14:16:42.787601300 -0500
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp	2026-12-13 19:25:26.942543100 -0500
+@@ -21,6 +21,10 @@
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <limits>
+ #include <map>
+ #include <optional>
+ #include <span>
+@@ -45,6 +49,49 @@
+             return IopMemory::physicalAddress(address);
+         }
+ 
++        // ER-386: the game's own sound driver runs: timer interrupts, interrupt masking, RPC order. Only with the sound chip;
++        // PS2X_SPU2_DRIVER=0: the chip as ER-384 left it, with a driver that never ticks.
++        bool soundDriverEnabled()
++        {
++            static const bool s_on = []
++            {
++                const char *v = std::getenv("PS2X_SPU2_DRIVER");
++                return spu2Enabled() && (v == nullptr || v[0] != '0');
++            }();
++            return s_on;
++        }
++
++        enum class IdleSkip
++        {
++            Off,
++            On,
++            Check,
++        };
++
++        // ER-386: a slice in which nothing is due only moves the clock. With the sound chip; PS2X_IOP_IDLE=1 / 0 turns it on
++        // or off by hand, "check" runs the original loop as well and reports if it did anything.
++        IdleSkip idleSkipMode()
++        {
++            static const IdleSkip s_mode = []
++            {
++                const char *v = std::getenv("PS2X_IOP_IDLE");
++                if (v == nullptr || v[0] == 0)
++                    return spu2Enabled() ? IdleSkip::On : IdleSkip::Off;
++                return v[0] == '0' ? IdleSkip::Off : (v[0] == 'c' ? IdleSkip::Check : IdleSkip::On);
++            }();
++            return s_mode;
++        }
++
++        bool profileEnabled()
++        {
++            static const bool s_on = []
++            {
++                const char *v = std::getenv("PS2X_IOP_PROF");
++                return v != nullptr && v[0] != 0 && v[0] != '0';
++            }();
++            return s_on;
++        }
++
+         int32_t sign16(uint32_t value)
+         {
+             return static_cast<int16_t>(value & 0xFFFFu);
+@@ -99,6 +146,9 @@
+             : host(hostRef),
+               spu2(hostRef),
+               spu2On(spu2Enabled()),
++              driverOn(soundDriverEnabled()),
++              idleSkip(idleSkipMode()),
++              profile(profileEnabled()),
+               sysmem(host, memory),
+               kernel(memory),
+               cdvd(host, memory, kernel),
+@@ -116,9 +166,12 @@
+         {
+             if (spu2On)
+             {
+-                spu2.attach(memory.ram().data(), IopMemory::RamSize, &totalCycles);
++                spu2.attach(memory.ramForDma(), IopMemory::RamSize, &totalCycles);
+                 memory.attachSpu2(&spu2);
+             }
++            timrman.setHardwareInterrupts(driverOn);
++            if (profile)
++                profileClockNanoseconds = clockCost();
+             reset();
+         }
+ 
+@@ -126,6 +179,11 @@
+         {
+             totalCycles = 0;
+             scheduledCycles = 0;
++            idleUntil = 0;
++            latchedInterrupts = 0;
++            lastThread = 0;
++            profileInstructions = 0;
++            profileNextCycle = kIopClockHz;
+             spu2.reset();
+             memory.reset();
+             kernel.reset();
+@@ -201,6 +259,166 @@
+                 pendingDmaInterrupts[*irq] = totalCycles;
+         }
+ 
++        // ER-386 (B9): the running code has switched interrupts off (CpuSuspendIntr, CpuDisableIntr) or is an interrupt handler.
++        bool interruptsHeld() const
++        {
++            return driverOn && memory.interruptControl() == 0u;
++        }
++
++        // A handler runs with interrupts off, as on the console.
++        void dispatchInterrupt(int irq)
++        {
++            if (!driverOn)
++            {
++                (void)intrman.dispatchInterrupt(irq, *this);
++                return;
++            }
++            memory.setInterruptControl(0u);
++            (void)intrman.dispatchInterrupt(irq, *this);
++            memory.setInterruptControl(1u);
++        }
++
++        // ER-386 (B3): timer interrupts. A masked one stays pending until its line is enabled (once, however often it was raised).
++        void serviceLatchedInterrupts()
++        {
++            if (latchedInterrupts == 0u || interruptsHeld())
++                return;
++            for (int irq = 0; irq < 32; ++irq)
++            {
++                const uint32_t bit = 1u << irq;
++                if ((latchedInterrupts & bit) == 0u || !intrman.isEnabled(irq))
++                    continue;
++                latchedInterrupts &= ~bit;
++                spu2.noteInterrupt(irq);
++                ++profileTicks;
++                dispatchInterrupt(irq);
++            }
++        }
++
++        void serviceTimers()
++        {
++            timrman.serviceDue(totalCycles, *this);
++            if (!driverOn)
++                return;
++            // After a long RPC several periods have passed: each gets its interrupt.
++            for (uint32_t guard = 0u;; ++guard)
++            {
++                latchedInterrupts |= timrman.takeRaisedInterrupts();
++                serviceLatchedInterrupts();
++                if (guard == kMaxTimerCatchUp || timrman.nextEventCycle(std::numeric_limits<uint64_t>::max()) > totalCycles)
++                    return;
++                timrman.serviceDue(totalCycles, *this);
++            }
++        }
++
++        IopThread *beginThread(uint32_t belowPriority = 0xFFFFFFFFu)
++        {
++            if (interruptsHeld())
++            {
++                // Nothing can take the processor from a thread that has switched interrupts off.
++                if (IopThread *same = kernel.beginIfReady(lastThread))
++                    return same;
++                memory.setInterruptControl(1u); // it waits or has ended; every other thread runs with its own, on
++            }
++            return kernel.beginNextReady(totalCycles, belowPriority);
++        }
++
++        void runThread(IopThread &thread, uint64_t target)
++        {
++            const uint64_t before = totalCycles;
++            lastThread = thread.id;
++            runCpu(thread.cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
++            kernel.endTimeslice(thread, kThreadReturnSentinel);
++            if (totalCycles == before)
++                ++totalCycles;
++        }
++
++        // ER-386 (B8): an RPC runs its function at once. On the console it is a thread's work and waits until threads of a
++        // higher priority have nothing to do: the driver's tick is never interrupted by a command.
++        void finishHigherPriorityThreads(uint32_t sid)
++        {
++            if (!driverOn || activeCpu != nullptr)
++                return;
++            const auto priority = rpc.serverPriority(sid);
++            if (!priority)
++                return;
++            const uint64_t limit = totalCycles + kMaxCallInstructions;
++            while (totalCycles < limit)
++            {
++                serviceSpu2();
++                servicePendingDmaInterrupts();
++                servicePendingGuestCallbacks();
++                serviceTimers();
++                IopThread *next = beginThread(*priority);
++                if (next == nullptr)
++                    return;
++                ++profileRpcWaits;
++                runThread(*next, limit);
++            }
++            if (!rpcLimitReported)
++            {
++                rpcLimitReported = true;
++                log(LogLevel::Warning, "[IOP] a thread of a higher priority did not stop before an RPC");
++            }
++        }
++
++        RpcResult handleRpc(const RpcRequest &request)
++        {
++            const ProfileScope scope(*this, profileRpcNanoseconds);
++            idleUntil = 0u;
++            finishHigherPriorityThreads(request.sid);
++            return rpc.handleRpc(request, *this);
++        }
++
++        struct ProfileScope
++        {
++            ProfileScope(Impl &implRef, uint64_t &sumRef, bool onRef = true) : on(implRef.profile && onRef), sum(sumRef)
++            {
++                if (on)
++                    start = std::chrono::steady_clock::now();
++            }
++            ~ProfileScope()
++            {
++                if (on)
++                    sum += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
++            }
++            const bool on;
++            uint64_t &sum;
++            std::chrono::steady_clock::time_point start;
++        };
++
++        // What a ProfileScope measures when nothing happens in it.
++        static uint64_t clockCost()
++        {
++            uint64_t least = std::numeric_limits<uint64_t>::max();
++            for (int i = 0; i < 1000; ++i)
++            {
++                const auto start = std::chrono::steady_clock::now();
++                for (int j = 0; j < 32; ++j)
++                    (void)std::chrono::steady_clock::now();
++                least = std::min(least, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()));
++            }
++            return least / 33u;
++        }
++
++        // Once per second of IOP time.
++        void reportProfile()
++        {
++            if (!profile || totalCycles < profileNextCycle)
++                return;
++            std::fprintf(stderr, "[iop-prof] t=%.2f run_ms=%.3f rpc_ms=%.3f instr=%llu imports=%llu ticks=%llu slices=%llu idle=%llu rpc_waits=%llu\n",
++                         static_cast<double>(totalCycles) / static_cast<double>(kIopClockHz),
++                         (static_cast<double>(profileRunNanoseconds) - static_cast<double>(profileClockNanoseconds) * static_cast<double>(profileSlices / kProfileEvery)) *
++                             kProfileEvery / 1.0e6,
++                         static_cast<double>(profileRpcNanoseconds) / 1.0e6,
++                         static_cast<unsigned long long>(totalInstructions - profileInstructions), static_cast<unsigned long long>(profileImports),
++                         static_cast<unsigned long long>(profileTicks), static_cast<unsigned long long>(profileSlices),
++                         static_cast<unsigned long long>(profileIdle), static_cast<unsigned long long>(profileRpcWaits));
++            profileRunNanoseconds = profileRpcNanoseconds = profileTicks = profileSlices = profileIdle = profileRpcWaits = profileImports = 0u;
++            profileInstructions = totalInstructions;
++            profileNextCycle = totalCycles + kIopClockHz;
++        }
++
+         bool readRam(uint32_t address, void *destination, size_t size) const
+         {
+             return memory.readRam(address, destination, size);
+@@ -402,6 +620,7 @@
+             if (const auto import = imports.decode(cpu.pc))
+             {
+                 const ImportDisposition disposition = dispatchImport(*import, cpu);
++                ++profileImports;
+                 ++totalInstructions;
+                 ++totalCycles;
+                 if (disposition == ImportDisposition::JumpToGuest)
+@@ -422,6 +641,7 @@
+         {
+             CpuState *previous = activeCpu;
+             activeCpu = &cpu;
++            idleUntil = 0u;
+             const uint64_t start = totalInstructions;
+             while (!cpu.stopped && !cpu.yielded && totalInstructions - start < instructionBudget)
+             {
+@@ -505,7 +725,7 @@
+         // Not that good to use exception handling for control flow but will do for now
+         void servicePendingDmaInterrupts()
+         {
+-            if (servicingDmaInterrupts || pendingDmaInterrupts.empty())
++            if (servicingDmaInterrupts || pendingDmaInterrupts.empty() || interruptsHeld())
+                 return;
+ 
+             servicingDmaInterrupts = true;
+@@ -524,7 +744,7 @@
+             try
+             {
+                 for (const int irq : completed)
+-                    (void)intrman.dispatchInterrupt(irq, *this);
++                    dispatchInterrupt(irq);
+             }
+             catch (...)
+             {
+@@ -579,20 +799,32 @@
+         {
+             try
+             {
++                const ProfileScope scope(*this, profileRunNanoseconds, (++profileSlices & (kProfileEvery - 1u)) == 0u);
+                 // ER-384: with the sound chip on, time spent in functions the EE called (an RPC, a module's start) is taken
+                 // out of the following slices, so the IOP clock, and with it the sample clock, keeps the console's rate.
+                 scheduledCycles = spu2On ? scheduledCycles + cycles : totalCycles + cycles;
+                 const uint64_t target = scheduledCycles;
++                const bool nothingDue = idleSkip != IdleSkip::Off && totalCycles < target && target <= idleUntil;
++                const uint64_t checkInstructions = totalInstructions;
++                if (nothingDue)
++                {
++                    ++profileIdle;
++                    if (idleSkip == IdleSkip::On)
++                        totalCycles = target;
++                }
+                 while (totalCycles < target)
+                 {
+                     serviceSpu2();
+                     servicePendingDmaInterrupts();
+                     servicePendingGuestCallbacks();
+-                    timrman.serviceDue(totalCycles, *this);
+-                    IopThread *next = kernel.beginNextReady(totalCycles);
++                    serviceTimers();
++                    if (totalCycles >= target && driverOn)
++                        break; // the handlers used the slice up
++                    IopThread *next = beginThread();
+                     if (!next)
+                     {
+-                        uint64_t nextWake = kernel.nextWakeCycle(target);
++                        // Nothing runs until one of these; only code that runs can change them, and runCpu clears idleUntil.
++                        uint64_t nextWake = kernel.nextWakeCycle(std::numeric_limits<uint64_t>::max());
+                         for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
+                             nextWake = std::min(nextWake, completionCycle);
+                         if (!pendingGuestCallbacks.empty())
+@@ -601,16 +833,17 @@
+                         if (spu2On)
+                             nextWake = std::min(nextWake, spu2.nextEventCycle());
+                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
++                        idleUntil = nextWake;
+                         continue;
+                     }
+-                    const uint64_t before = totalCycles;
+-                    runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+-                    kernel.endTimeslice(*next, kThreadReturnSentinel);
+-                    if (totalCycles == before)
+-                        ++totalCycles;
++                    runThread(*next, target);
+                 }
++                if (nothingDue && idleSkip == IdleSkip::Check && (totalInstructions != checkInstructions || totalCycles != target))
++                    std::fprintf(stderr, "[iop-idle] MISMATCH at cycle %llu: something ran in a slice without events\n",
++                                 static_cast<unsigned long long>(totalCycles));
+                 if (spu2On)
+                     spu2.endSlice(totalCycles);
++                reportProfile();
+             }
+             catch (...)
+             {
+@@ -712,6 +945,9 @@
+         IopMemory memory;
+         IopSpu2 spu2;
+         const bool spu2On;
++        const bool driverOn;
++        const IdleSkip idleSkip;
++        const bool profile;
+         IopSysmem sysmem;
+         IopKernel kernel;
+         IopCdvd cdvd;
+@@ -740,6 +976,22 @@
+         bool servicingDmaInterrupts = false;
+         bool servicingGuestCallbacks = false;
+         uint32_t callDepth = 0u;
++        static constexpr uint32_t kMaxTimerCatchUp = 64u;
++        uint64_t idleUntil = 0u;          // the first cycle at which anything happens, if no code runs before; 0: not known
++        uint32_t latchedInterrupts = 0u;  // raised timer interrupts whose line is masked
++        int lastThread = 0;
++        bool rpcLimitReported = false;
++        uint64_t profileRunNanoseconds = 0u;
++        uint64_t profileRpcNanoseconds = 0u;
++        static constexpr uint64_t kProfileEvery = 64u;
++        uint64_t profileClockNanoseconds = 0u;
++        uint64_t profileTicks = 0u;
++        uint64_t profileImports = 0u;
++        uint64_t profileSlices = 0u;
++        uint64_t profileIdle = 0u;
++        uint64_t profileRpcWaits = 0u;
++        uint64_t profileInstructions = 0u;
++        uint64_t profileNextCycle = kIopClockHz;
+         GuestCallback secrMcCommandHandler;
+         GuestCallback secrMcDevIdHandler;
+         GuestCallback checkKelfPathCallback;
+@@ -783,7 +1035,7 @@
+ 
+     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
+     {
+-        return m_impl->rpc.handleRpc(request, *m_impl);
++        return m_impl->handleRpc(request);
+     }
+ 
+     bool IopEmulator::hasRpcServer(uint32_t sid) const noexcept
+diff -ruN a/ps2xIOP/src/emulator/services/iop_rpc.cpp b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+--- a/ps2xIOP/src/emulator/services/iop_rpc.cpp	2026-12-11 04:53:42.722940300 -0500
++++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp	2026-12-13 19:09:37.571756800 -0500
+@@ -21,6 +21,7 @@
+     void IopRpcBridge::reset()
+     {
+         m_servers.clear();
++        m_queueThreads.clear();
+         m_nextDmaId = 1u;
+         m_sifInitialized = false;
+     }
+@@ -234,6 +235,7 @@
+             setV0(0);
+             return true;
+         case 19: // SetRpcQueue
++            m_queueThreads[cpu.gpr[4]] = static_cast<int>(cpu.gpr[5]);
+             setV0(cpu.gpr[4]);
+             return true;
+         case 20:
+@@ -341,6 +343,15 @@
+         }
+     }
+ 
++    std::optional<uint32_t> IopRpcBridge::serverPriority(uint32_t sid) const
++    {
++        const auto server = m_servers.find(sid);
++        if (server == m_servers.end())
++            return std::nullopt;
++        const auto thread = m_queueThreads.find(server->second.queue);
++        return thread != m_queueThreads.end() ? m_kernel.threadPriority(thread->second) : std::nullopt;
++    }
++
+     bool IopRpcBridge::hasServer(uint32_t sid) const noexcept
+     {
+         const auto server = m_servers.find(sid);
+diff -ruN a/ps2xIOP/src/emulator/services/iop_rpc.h b/ps2xIOP/src/emulator/services/iop_rpc.h
+--- a/ps2xIOP/src/emulator/services/iop_rpc.h	2026-12-11 04:53:42.722940300 -0500
++++ b/ps2xIOP/src/emulator/services/iop_rpc.h	2026-12-13 19:09:37.571756800 -0500
+@@ -4,6 +4,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <optional>
+ #include <unordered_map>
+ 
+ namespace ps2x::iop
+@@ -53,6 +54,8 @@
+         void removeServersInRange(uint32_t base, uint32_t size);
+ 
+         [[nodiscard]] bool hasServer(uint32_t sid) const noexcept;
++        // ER-386 (B8): the priority of the IOP thread that would answer this call on the console; none if it is not known.
++        [[nodiscard]] std::optional<uint32_t> serverPriority(uint32_t sid) const;
+         [[nodiscard]] size_t serverCount() const noexcept { return m_servers.size(); }
+ 
+     private:
+@@ -72,6 +75,7 @@
+         IopMemory &m_memory;
+         IopKernel &m_kernel;
+         std::unordered_map<uint32_t, RpcServer> m_servers;
++        std::unordered_map<uint32_t, int> m_queueThreads;
+         uint32_t m_nextDmaId = 1u;
+         bool m_sifInitialized = false;
+     };
+diff -ruN a/ps2xIOP/tests/iop_spu2_tests.cpp b/ps2xIOP/tests/iop_spu2_tests.cpp
+--- a/ps2xIOP/tests/iop_spu2_tests.cpp	2026-12-12 14:35:50.143959800 -0500
++++ b/ps2xIOP/tests/iop_spu2_tests.cpp	2026-12-13 19:13:35.312536200 -0500
+@@ -1,10 +1,13 @@
+ // ER-384: known-answer tests for the IOP heap's reuse of freed blocks and for the minimal SPU2 (registers, reset, the
+-// paced PCM input of both cores, the mixer's arithmetic, ordinary sound DMA's timing).
++// paced PCM input of both cores, the mixer's arithmetic, ordinary sound DMA's timing). ER-386: the chip's memory, and what a
++// sound driver needs of the IOP: timer interrupts at their rate, masked interrupts, RPCs that wait for the driver's tick.
+ #include "iop_compat_test_support.h"
+ 
+ #include "emulator/core/iop_memory.h"
+ #include "emulator/core/iop_spu2.h"
+ 
++#include <cstdlib>
++
+ using namespace iop_test;
+ using ps2x::iop::detail::IopMemory;
+ using ps2x::iop::detail::IopSpu2;
+@@ -23,7 +26,7 @@
+ 
+         Machine()
+         {
+-            chip.attach(memory.ram().data(), IopMemory::RamSize, &clock);
++            chip.attach(memory.ramForDma(), IopMemory::RamSize, &clock);
+             chip.reset();
+             memory.attachSpu2(&chip);
+         }
+@@ -56,6 +59,20 @@
+             memory.write16(dma + 6u, static_cast<uint16_t>(bytes / 64u));
+             memory.write32(dma + 8u, 0x01000201u);
+         }
++
++        // As LIBSD's sceSdVoiceTrans: the address in the chip's memory, then the DMA; runs to its end.
++        void data(uint32_t core, uint32_t ram, uint32_t chipAddress, uint32_t bytes, bool toChip)
++        {
++            const uint32_t at = core * 0x400u, dma = core == 0u ? 0xBF8010C0u : 0xBF801500u;
++            memory.write16(0xBF9001AAu + at, static_cast<uint16_t>(chipAddress >> 1u));
++            memory.write16(0xBF9001A8u + at, static_cast<uint16_t>(chipAddress >> 17u));
++            memory.write32(dma, ram);
++            memory.write32(dma + 4u, (bytes / 64u) << 16u | 0x10u);
++            memory.write32(dma + 8u, toChip ? 0x01000201u : 0x01000200u);
++            clock += bytes;
++            chip.runTo(clock);
++            require(chip.takeInterrupt() == (core == 0u ? 0x24 : 0x28), "the transfer did not end");
++        }
+     };
+ 
+     int32_t scaled(int32_t v, std::initializer_list<int32_t> volumes)
+@@ -169,6 +186,34 @@
+         require(std::all_of(m.host.samples.begin() + 1024, m.host.samples.end(), [](int16_t v) { return v == 0; }), "sound after the stop");
+     }
+ 
++    // ER-386: what goes in by DMA lies in the chip's memory byte for byte, comes back the same, and goes round its end.
++    void chipMemory()
++    {
++        constexpr uint32_t kBytes = 0xAD800u; // the system bank's size
++        Machine m;
++        std::vector<uint8_t> bank(kBytes);
++        for (uint32_t i = 0u; i < kBytes; ++i)
++            bank[i] = static_cast<uint8_t>((i * 2654435761u) >> 24u);
++        require(m.memory.writeRam(0x120000u, bank.data(), kBytes), "bank outside RAM");
++        m.data(0u, 0x120000u, 0x5010u, kBytes, true);
++        const uint8_t *chip = m.chip.memory();
++        require(std::memcmp(chip + 0x5010u, bank.data(), kBytes) == 0, "the bank differs");
++        require(std::all_of(chip, chip + 0x5010u, [](uint8_t v) { return v == 0u; }) && chip[0x5010u + kBytes] == 0u, "bytes outside the bank changed");
++        m.chip.reset();
++        require(std::memcmp(chip + 0x5010u, bank.data(), kBytes) == 0, "an IOP reset cleared the chip's memory");
++        m.data(1u, 0x40u, 0x5010u, 0x10000u, false);
++        require(std::memcmp(m.memory.ram().data() + 0x40u, bank.data(), 0x10000u) == 0, "what comes back differs");
++        m.data(1u, 0x120000u, IopSpu2::MemoryBytes - 0x40u, 0x80u, true);
++        require(std::memcmp(chip + IopSpu2::MemoryBytes - 0x40u, bank.data(), 0x40u) == 0 && std::memcmp(chip, bank.data() + 0x40u, 0x40u) == 0,
++                "a transfer over the end does not go on at 0");
++        // The silent block LIBSD's start writes through the data register, without DMA.
++        m.memory.write16(0xBF9001AAu, 0x2800u);
++        m.memory.write16(0xBF9001A8u, 0u);
++        for (uint32_t i = 0u; i < 8u; ++i)
++            m.memory.write16(0xBF9001ACu, static_cast<uint16_t>(0x0700u + i));
++        require(chip[0x5000u] == 0u && chip[0x5001u] == 7u && chip[0x500Eu] == 7u && chip[0x500Fu] == 7u, "data written by hand is not in its place");
++    }
++
+     void pcmCore0() { pcmInput(0u); }
+     void pcmCore1() { pcmInput(1u); }
+ 
+@@ -183,17 +228,152 @@
+         require(m.chip.takeInterrupt() == 0x24, "the interrupt was lost");
+         require(m.chip.nextEventCycle() == IopSpu2::Never, "an event is left over");
+     }
++
++    // A small sound driver of our own (made by an assembler script of ER-386): hardware timer 1 on horizontal lines with
++    // compare 0x42 and mode 0x158, as the disc's driver sets it; its handler tests "compare reached" and wakes a thread of
++    // priority 0x17, which is busy for about 8,000 cycles; a server thread of priority 0x19 answers RPC 0x7777 with these words.
++    struct Driver
++    {
++        enum Word : uint32_t
++        {
++            Timer, Thread, Ticks, Busy, SeenBusy, DmaInterrupts, DmaWhileHeld, DmaAfter
++        };
++        static constexpr uint64_t kSecond = 294'912'000u; // EE cycles
++
++        Host host;
++        IopSubsystem iop{host};
++
++        Driver()
++        {
++            Irx image(0x10000u, 0x900u);
++            image.words(0u, {
++            0x27BDFFD8u, 0xAFBF0024u, 0xAFB00020u, 0x3C100001u, 0x36100700u, 0x24040004u, 0x24050010u, 0x24060001u,
++            0x0C0040CCu, 0x00000000u, 0xAE020000u, 0x00402021u, 0x0C0040D4u, 0x00000000u, 0x00402021u, 0x24050001u,
++            0x3C060001u, 0x34C600F8u, 0x02003821u, 0x0C0040DDu, 0x00000000u, 0x8E040000u, 0x24050042u, 0x0C0040D2u,
++            0x00000000u, 0x8E040000u, 0x24050158u, 0x0C0040CEu, 0x00000000u, 0x24040024u, 0x24050001u, 0x3C060001u,
++            0x34C60144u, 0x02003821u, 0x0C0040DDu, 0x00000000u, 0x24040024u, 0x0C0040DFu, 0x00000000u, 0x3C040001u,
++            0x34840414u, 0x0C0040EEu, 0x00000000u, 0xAE020004u, 0x00402021u, 0x00002821u, 0x0C0040F0u, 0x00000000u,
++            0x3C040001u, 0x34840428u, 0x0C0040EEu, 0x00000000u, 0x00402021u, 0x00002821u, 0x0C0040F0u, 0x00000000u,
++            0x00001021u, 0x8FBF0024u, 0x8FB00020u, 0x00000000u, 0x03E00008u, 0x27BD0028u, 0x27BDFFD8u, 0xAFBF0024u,
++            0xAFB00020u, 0x3C100001u, 0x36100700u, 0x8E040000u, 0x0C0040D0u, 0x00000000u, 0x30420800u, 0x10400003u,
++            0x8E040004u, 0x0C0040F4u, 0x00000000u, 0x24020001u, 0x8FBF0024u, 0x8FB00020u, 0x00000000u, 0x03E00008u,
++            0x27BD0028u, 0x8C820014u, 0x00000000u, 0x24420001u, 0xAC820014u, 0x03E00008u, 0x24020001u, 0x3C100001u,
++            0x36100700u, 0x0C0040F2u, 0x00000000u, 0x24090001u, 0xAE09000Cu, 0x340807D0u, 0x2508FFFFu, 0x1500FFFEu,
++            0x00000000u, 0xAE00000Cu, 0x8E090008u, 0x00000000u, 0x25290001u, 0xAE090008u, 0x1000FFF2u, 0x00000000u,
++            0x27BDFFD8u, 0xAFBF0024u, 0xAFB00020u, 0x3C100001u, 0x36100700u, 0x3C040001u, 0x34840740u, 0x24050002u,
++            0x0C0040FFu, 0x00000000u, 0x3C040001u, 0x34840780u, 0x34057777u, 0x3C060001u, 0x34C60224u, 0x3C070001u,
++            0x34E70800u, 0xAFA00010u, 0xAFA00014u, 0x3C080001u, 0x35080740u, 0xAFA80018u, 0x0C0040FDu, 0x00000000u,
++            0x3C040001u, 0x34840740u, 0x0C004101u, 0x00000000u, 0x8FBF0024u, 0x8FB00020u, 0x00000000u, 0x03E00008u,
++            0x27BD0028u, 0x27BDFFD8u, 0xAFBF0024u, 0xAFB00020u, 0x3C100001u, 0x36100700u, 0x8E09000Cu, 0x8E0A0010u,
++            0x00000000u, 0x012A5025u, 0xAE0A0010u, 0x24090001u, 0x14890006u, 0x00000000u, 0x24040005u, 0x0C0040DFu,
++            0x00000000u, 0x10000027u, 0x00000000u, 0x24090002u, 0x14890007u, 0x00000000u, 0x24040005u, 0x27A50010u,
++            0x0C0040E1u, 0x00000000u, 0x1000001Eu, 0x00000000u, 0x24090003u, 0x1489001Bu, 0x00000000u, 0x26040020u,
++            0x0C0040E3u, 0x00000000u, 0x3C0BBF80u, 0xAD7010C0u, 0x3C0C0001u, 0x358C0010u, 0xAD6C10C4u, 0x3C0C0100u,
++            0x358C0201u, 0xAD6C10C8u, 0x340801F4u, 0x2508FFFFu, 0x1500FFFEu, 0x00000000u, 0x8E090014u, 0x00000000u,
++            0xAE090018u, 0x8E040020u, 0x0C0040E5u, 0x00000000u, 0x00000000u, 0x00000000u, 0x8E090014u, 0x00000000u,
++            0xAE09001Cu, 0x02001021u, 0x8FBF0024u, 0x8FB00020u, 0x00000000u, 0x03E00008u, 0x27BD0028u, 0x41E00000u,
++            0x00000000u, 0x00000101u, 0x726D6974u, 0x006E616Du, 0x03E00008u, 0x24000004u, 0x03E00008u, 0x24000007u,
++            0x03E00008u, 0x24000008u, 0x03E00008u, 0x2400000Bu, 0x03E00008u, 0x24000010u, 0x00000000u, 0x00000000u,
++            0x41E00000u, 0x00000000u, 0x00000101u, 0x72746E69u, 0x006E616Du, 0x03E00008u, 0x24000004u, 0x03E00008u,
++            0x24000006u, 0x03E00008u, 0x24000007u, 0x03E00008u, 0x24000011u, 0x03E00008u, 0x24000012u, 0x00000000u,
++            0x00000000u, 0x41E00000u, 0x00000000u, 0x00000101u, 0x61626874u, 0x00006573u, 0x03E00008u, 0x24000004u,
++            0x03E00008u, 0x24000006u, 0x03E00008u, 0x24000018u, 0x03E00008u, 0x2400001Au, 0x00000000u, 0x00000000u,
++            0x41E00000u, 0x00000000u, 0x00000101u, 0x63666973u, 0x0000646Du, 0x03E00008u, 0x24000011u, 0x03E00008u,
++            0x24000013u, 0x03E00008u, 0x24000016u, 0x00000000u, 0x00000000u, 0x02000000u, 0x00000000u, 0x0001015Cu,
++            0x00000800u, 0x00000017u, 0x02000000u, 0x00000000u, 0x000101A0u, 0x00000800u, 0x00000019u,
++            });
++            image.install(host);
++            require(iop.loadModuleBuffer(0x1000u, nullptr, 0u).moduleId > 0, "the test module does not load");
++            run(kSecond / 100u, 1000u);
++            (void)call(0u);
++        }
++
++        void run(uint64_t eeCycles, uint64_t slice)
++        {
++            for (uint64_t left = eeCycles; left != 0u; left -= std::min(left, slice))
++                iop.runEeCycles(std::min(left, slice));
++        }
++
++        std::array<uint32_t, 8> call(uint32_t function)
++        {
++            require(iop.handleRpc(request(0x7777u, function, 32u)).handled, "the test module does not answer");
++            std::array<uint32_t, 8> words{};
++            require(host.readGuest(0x800u, words.data(), sizeof(words)), "no answer");
++            return words;
++        }
++    };
++
++    void timerRate()
++    {
++        for (const uint64_t slice : {1'000u, 77'777u, 14'745'600u}) // 3.4 us, a block of game code, the longest catch-up (50 ms)
++        {
++            Driver d;
++            d.run(Driver::kSecond, slice);
++            require(d.call(0u)[Driver::Ticks] == 0u, "ticks although the line is masked");
++            (void)d.call(1u);
++            d.run(Driver::kSecond * 10u, slice);
++            const uint32_t ticks = d.call(0u)[Driver::Ticks];
++            // 15,734 lines / 66 = 238.39 a second; one more for the interrupt that waited.
++            require(ticks >= 2383u && ticks <= 2386u, "not 238.4 ticks a second");
++        }
++    }
++
++    void maskedLine()
++    {
++        Driver d;
++        (void)d.call(1u);
++        d.run(Driver::kSecond, 50'000u);
++        const uint32_t before = d.call(2u)[Driver::Ticks];
++        d.run(Driver::kSecond, 50'000u);
++        require(d.call(0u)[Driver::Ticks] == before, "a masked line still ticks");
++        (void)d.call(1u);
++        d.run(Driver::kSecond / 1000u, 50'000u);
++        const uint32_t after = d.call(0u)[Driver::Ticks];
++        require(after >= before + 1u && after <= before + 2u, "a masked interrupt is not kept once");
++    }
++
++    // B9: a transfer that ends while interrupts are off; its handler runs when they come back, not before.
++    void heldInterrupts()
++    {
++        Driver d;
++        const auto words = d.call(3u);
++        require(words[Driver::DmaWhileHeld] == 0u, "a sound interrupt came through CpuSuspendIntr");
++        require(words[Driver::DmaAfter] == 1u, "the held interrupt did not come after CpuResumeIntr");
++    }
++
++    // B8: calls at every point of the tick; the server (a lower priority) must never find the tick half done.
++    void rpcWaitsForTick()
++    {
++        Driver d;
++        (void)d.call(1u);
++        for (uint32_t i = 0u; i < 4000u; ++i)
++        {
++            d.run(7'919u, 7'919u);
++            require(d.call(0u)[Driver::SeenBusy] == 0u, "an RPC ran in the middle of the tick");
++        }
++        require(d.call(0u)[Driver::Ticks] > 20u, "no ticks");
++    }
+ }
+ 
+ int main()
+ {
++#ifdef _WIN32
++    _putenv_s("PS2X_SPU2", "1"); // the driver tests need the chip; PS2X_SPU2_DRIVER=0 makes them fail, as it must
++#else
++    setenv("PS2X_SPU2", "1", 1);
++#endif
+     const std::array tests{
+         Test{"heap: freed blocks are used again", heapReuse},
+         Test{"registers and reset", registersAndReset},
+         Test{"ordinary DMA timing", dataTransferTiming},
++        Test{"the chip's memory", chipMemory},
+         Test{"PCM input, core 0 through core 1", pcmCore0},
+         Test{"PCM input, core 1", pcmCore1},
+         Test{"an interrupt found by a register read", interruptAfterPoll},
++        Test{"driver: 238.4 ticks a second", timerRate},
++        Test{"driver: a masked timer line", maskedLine},
++        Test{"driver: interrupts switched off", heldInterrupts},
++        Test{"driver: an RPC waits for the tick", rpcWaitsForTick},
+     };
+     return run(tests);
+ }

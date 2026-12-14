@@ -8142,6 +8142,100 @@ modules as the host's "not created" lines in the four cases where the renderer s
 - Recomp: `patches/er437_gs_subgroup_check.patch`, `patches/README.md` row 52, this section.
 - Patch 52's files: `src/lib/gs/gpu/er277_vk.h`, `er277_vk.cpp`, `gs_gpu_backend.cpp`. Outside git: `C:\rs\recomp\work_er437\`.
 
+## 70. ER-386: sound S3, the game's sound driver runs (still silent) (sound_design.md) (Sun 13 Dec 2026)
+
+Written by ER-386 (Opus 5.5, high, Ultracode off), Sun 13 Dec 2026, from 19:03 Eastern. Question (`sound_design.md` section 7, card
+S3): let the disc's own sound driver run on the emulated IOP and drive the chip: timer interrupts (B3), interrupt masking (B9), command order
+(B8), data into the chip's memory, and a recording of all it does for S4. Patch 53, `patches/er386_sound_s3.patch`.
+
+**Short answer: the driver runs.** The timer interrupt comes 238.4 times a second, music, effects and movies included; every bank the game
+loads lies in the chip's memory byte for byte; the driver starts notes in Cliff Forest, Disposal Valley and the boat scene. Nothing is heard yet,
+on purpose: envelope levels and end flags still read 0 (B10, S4). Movie sound is unchanged. **A script's change of music works** (the boat scene at 150 s), which the design feared
+would hang.
+
+### 70.1 The changes
+
+| Part | What |
+|---|---|
+| Timer interrupts (B3) | A timer started through `SetTimerMode` with an interrupt bit raises its IOP interrupt, and its status shows "compare reached" (0x800) until it is read. The next one is reckoned from the moment this one was due, so the rate does not depend on when the emulator looks. Before, only `SetTimerHandler` callbacks fired, which this driver does not use |
+| Interrupt masking (B9) | While the running code has interrupts off (`CpuSuspendIntr`, `CpuDisableIntr`) or is a handler, sound-DMA and timer interrupts wait. A timer whose own line is masked stays pending once; the driver masks it at the end of every tick |
+| Command order (B8) | An RPC is the work of an IOP thread (priority 0x19 in this driver, read from its RPC queue). Before its function runs, threads of a higher priority (the tick, 0x17) finish what they have begun |
+| Chip memory | 2 MB. Ordinary DMA copies both ways at the start of the transfer (its time is S1's), wraps at the end, and goes on where the last one stopped. Register 0x1AC writes into it too: LIBSD's start puts one silent block at 0x5000 that way. The PCM input's buffers now lie where the console has them (words 0x2000 to 0x27FF) |
+| Idle early-out | When no IOP code can run before the end of a slice, the slice only moves the clock. 97 to 99.9 % of all slices |
+| Capture | `PS2X_SPU2_CAPTURE=<file>`: every register write, transfer, PCM block and reset with its sample time, and all 2 MB one second after each load (`iop_spu2_capture.h`) |
+
+### 70.2 Proofs
+
+| Proof | Result |
+|---|---|
+| Tick rate (the capture's own sample times) | 238 or 239 in every full second outside loads, in five runs (260 s the longest). Ticks are 201 or 202 samples apart (15,734 / 66 lines = 201.35); the only others are in loads, where a tick that falls into a long RPC comes up to 5 ms late, and where the driver is closed and started again (after a movie) and stops its own timer for 2 to 4 ticks. No other tick is lost |
+| Chip memory against the disc (`bankcmp.py`, the 2 MB pictures of four runs) | system bank (0xAD7F0 bytes), three areas' effects (0x35DF0, 0x3CE20, 0x255F0) and four loads of music (up to 0xB3B60): **0 bytes differ**. Several music entries on the disc hold the same samples |
+| The capture is complete (`replay_pcm.py`) | NEWGAME, 260 s: replayed without the game through a second mixer written for this, 12,500,627 stereo samples, 11.6 million values not 0: **0 differ** from the run's recording. Its transfers rebuild every memory picture |
+| Movie sound against the disc (ER-384's `proof_movie.py`) | `ERDEMO.PSS` 2,769,920 and `TEXT0.PSS` 5,470,464 stereo samples in full: 0 differ. `EROPEN.PSS`: equal up to 62.59 s, then the known repeat of the ring (67.7). No block late, no `SPU:T/O` |
+| Early-out (`PS2X_IOP_IDLE=check`: the original loop runs as well and may find nothing to do) | 1,014,741,666 slices in four runs, **0 wrong**: with the chip in Cliff Forest and Disposal Valley, muted in Disposal Valley and through NEWGAME into the boat scene |
+| Sound card open at volume 0 (`PS2X_AUDIO=1`, 80 s, opening movie and title) | no PCM block late; the driver ticks; 0.5 ms of chip work per second of sound |
+| Known-answer tests (`ps2_iop_spu2_tests`) | 11 of 11. New: the chip's memory (a bank in and out, the wrap, the silent block); with a small sound driver of our own: the tick rate in slices of 3.4 us to 50 ms, a masked timer line, a sound interrupt held by `CpuSuspendIntr`, 4,000 RPCs that never find the tick half done. With `PS2X_SPU2_DRIVER=0` the last four fail; without the command order (B8) the last one fails. Upstream's four programs pass with the chip off and on |
+
+### 70.3 Cost
+
+Software renderer, standing still, two rounds in turn, 40 s each (`PS2X_IOP_PROF=1`, `cost2.py`). IOP time is on the game thread; "per frame" is at 60 a second.
+
+| | IOP per frame, Cliff Forest | game thread per VBlank | IOP per frame, Disposal Valley | game thread per VBlank |
+|---|---|---|---|---|
+| Muted, no chip (players today) | 0.61, 0.60 ms | 2.79, 2.71 ms | 1.26, 1.27 ms | 8.96, 8.96 ms |
+| Before: the chip as S1 left it (`PS2X_SPU2_DRIVER=0;PS2X_IOP_IDLE=0`) | 0.63, 0.69 ms | 2.73, 3.23 ms (the second in a run of 37 FPS) | 1.29, 1.28 ms | 8.98, 8.97 ms |
+| The driver, without the early-out (`PS2X_IOP_IDLE=0`) | 0.93, 0.97 ms | 3.02, 3.08 ms | 1.80, 1.87 ms | 9.29, 9.29 ms |
+| **After: the driver with the early-out** | **0.37, 0.36 ms** | **2.41, 2.46 ms** | **0.57, 0.48 ms** | **8.43, 8.44 ms** |
+| Muted with the early-out (`PS2X_SPU2=0;PS2X_IOP_IDLE=1`, one run each) | **0.04 ms** | **2.11 ms** | **0.10 ms** | **8.00 ms** |
+
+- The driver itself adds 0.3 to 0.5 ms a frame (0.9 to 1.2 million instructions a second, about 19 ns each); looking for work that is not there cost 0.6 to 1.3 ms, and that is
+  gone. With sound on, a frame is now 0.3 to 0.5 ms cheaper than before.
+- **The same saving waits for muted runs**: 0.6 to 0.95 ms a frame with `PS2X_IOP_IDLE=1`. It is off there for now; LuciDin
+  decides whether it becomes the default for everyone.
+- It was that dear because the runtime calls the IOP 0.8 to 1.7 million times a second (3 million in movies).
+- Busiest second seen: 1.4 million instructions (Disposal Valley, run dv1), about 0.5 ms a frame. RPCs: 0.01 ms a frame; loads as before.
+
+### 70.4 What the driver asks of the chip (for S4 and S5)
+
+From five captures (title, Cliff Forest twice, the boat scene, Disposal Valley):
+- All 48 voices; 15 or 16 samples per area; volumes always fixed; **noise and pitch modulation never on**; three or four envelopes per area.
+- The reverb is on for music and effects (core 1, return volume 0x2700), as the design said.
+- **The title screen plays nothing**, and the game's code asks for no music there: banks are loaded at an area's start (`func_00163840`) and by scripts
+  (`func_00164398`). Walking in Cliff Forest started no effect; menu beeps and sword swings do.
+  **Unconfirmed, both:** whether the real game is silent there too. LuciDin is being asked; until then Cliff Forest's music, a menu beep and the sword stand for "title music and footsteps".
+- LIBSD uses register 0x1AC at its start (design 2.1 and ER-384 thought the game never did).
+
+S4's hand-over, with the captures' contents and timings: `ER-386_for_S4_ER-387.md` in the dispatcher's notes folder, copied to `C:\rs\recomp\work_er386\docs\`.
+
+### 70.5 Switches
+
+| Variable | Value | Effect |
+|---|---|---|
+| `PS2X_AUDIO` / `PS2X_SPU2` | as before | without the chip nothing of this card is active |
+| `PS2X_SPU2_DRIVER` | `0` | the chip as S1 left it: no ticks, interrupts not held, RPCs at once |
+| `PS2X_IOP_IDLE` | `0` / `1` / `check` | early-out off / on (also without the chip) / both ways, differences reported. Unset: on with the chip |
+| `PS2X_SPU2_CAPTURE` | a file | the recording for S4. **It holds disc audio: never into git** |
+| `PS2X_IOP_PROF` | `1` | a line per second: the IOP's time (one slice in 64 is measured), instructions, ticks |
+
+### 70.6 Not verified / Unconfirmed / Unofficial
+
+- **No comparison with a console or PCSX2**: the tick rate, note times and volumes are the port's own.
+- **The captures are from before B10.** The driver believes every voice is free at the next tick, so which voice a note gets may differ from the console.
+- **Unconfirmed:** that the real timer counts 66 lines a tick and not 67 (234.8 a second); the transfer time (2 cycles a word, S1's); the whole transfer lands in the
+  chip's memory at its start; that the chip's memory outlives an IOP reset; what a masked sound-DMA interrupt does (dropped, as before).
+- RPCs are not interrupted by the tick, as they would be on the console; the tick follows at once.
+- Not run: the Hardware renderer, voice lines (S2), the other areas, a long session. With the sound card open there was one run, at volume 0: **nobody has
+  listened**.
+- Costs are from the Software renderer on a PC in normal use.
+- **Unofficial:** the switch names, the capture format, "early-out".
+
+### 70.7 Files
+
+- Patch 53 goes on top of patch 50 (made on patches 1-52 and 56; no file in common with 51, 52, 56 and 57). New: `iop_spu2_capture.h` / `.cpp`. No
+  generated file changes.
+- Outside git, `C:\rs\recomp\work_er386\`: `base\` (the files before), `scripts\` (edits, `cap.py`, `bankcmp.py`, `kons.py`, `usage.py`, `replay_pcm.py`,
+  `cost2.py`, the test module's assembler `mkirx.py`, the temporary key presser `er386_keys.py`, not in the patch), `cap\` and `wav\` (disc audio), `logs\`.
+
 ## 74. ER-435: looking up and down to 85 degrees, an option (Sat 12 Dec 2026)
 
 Written by ER-435 (Opus 5.5, high, Ultracode off; in ER-429's session), Sat 12 Dec 2026, from 16:41 Eastern. Specification:
