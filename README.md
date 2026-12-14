@@ -154,6 +154,16 @@ unless asked. The live-run script `tools/recomp/run_live.ps1` takes `-Renderer s
 With none of them set the window opens at (2020, 100), or in the middle of the main monitor when no monitor is there. A
 variable wins over the file. The game looks for `ringsmith.ini` beside itself only when it is started without arguments.
 
+## Picture settings (ER-428, Mon 14 Dec 2026)
+
+| Environment variable | Value | Effect |
+|---|---|---|
+| `PS2X_ASPECT` | unset or `square` / `4:3` / `stretch` | the picture's shape: square pixels, a TV's, the whole window |
+| `PS2X_FILTER` | unset or `sharp` / `smooth` / `crisp` | how it is enlarged: nearest pixel, bilinear, sharp pixels of even width |
+| `PS2X_VSYNC` | unset or `0` / `1` | one drawn picture per refresh of the monitor; the game's speed stays the same |
+
+With none of them set the picture is the one of always. The launcher has them as Picture shape, Scaling and Vsync.
+
 ## Sound settings (ER-384, Sat 12 Dec 2026)
 
 Movies have sound (`docs/sound_design.md`, S1); voice lines, music and effects are still to come. Sound is off unless asked

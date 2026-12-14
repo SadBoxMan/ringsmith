@@ -1,0 +1,479 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-14 13:47:17.467128700 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-14 13:47:17.553289800 -0500
+@@ -395,6 +395,7 @@
+     src/lib/er_free_look_install.cpp
+     src/lib/ps2_host_kbm.cpp
+     src/lib/er345_window.cpp
++    src/lib/er345_picture.cpp
+     src/lib/er345_settings.cpp
+     src/lib/ringsmith/ini.cpp
+     src/lib/ringsmith/setting_values.cpp
+diff -ruN a/ps2xRuntime/src/lib/er345_picture.cpp b/ps2xRuntime/src/lib/er345_picture.cpp
+--- a/ps2xRuntime/src/lib/er345_picture.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er345_picture.cpp	2026-12-14 13:47:17.730978300 -0500
+@@ -0,0 +1,297 @@
++// ER-428 (Ringsmith local patch): see er345_picture.h.
++#include "er345_picture.h"
++
++#include "er345_picture_place.h"
++#include "er345_settings.h"
++
++#include "rlgl.h"
++
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
++extern "C" void (*glfwGetProcAddress(const char *name))(void); // raylib contains GLFW
++#endif
++
++namespace er345_picture
++{
++    namespace
++    {
++        Shape g_shape = Shape::Square;
++        Filter g_filter = Filter::Sharp;
++        bool g_vsync = false;
++        bool g_wait = true; // waitForSwap; only F8 of the tests turns it off
++        bool g_log = false;
++        bool g_keys = false;
++        std::string g_shotFile;
++        double g_shotAt = 0.0;
++
++        Shader g_shader{};
++        int g_sizeAt = -1, g_lastAt = -1, g_stepAt = -1;
++        unsigned int g_prepared = 0; // the texture that has its filter
++        bool g_preparedPlain = true;
++
++        VsyncGuard g_guard;
++        bool g_timer = true;
++        int g_hz = 0;
++        double g_nextHz = 0.0;
++
++        void logLine(const char *fmt, ...)
++        {
++            char buf[256];
++            va_list ap;
++            va_start(ap, fmt);
++            std::vsnprintf(buf, sizeof(buf), fmt, ap);
++            va_end(ap);
++            std::fprintf(stdout, "[picture] %s\n", buf);
++            std::fflush(stdout);
++        }
++
++        // Both filters read the texture bilinearly and stop at the middle of the picture's last texels: the picture fills
++        // only a part of the texture (448 of 512 lines), and beyond it is black.
++        // Crisp: within a texel the colour stays; only in the one pixel of the window that a border between two texels
++        // crosses are both mixed, by the part each has of it. With one texel or more per pixel (a window
++        // smaller than the picture) it is the same as smooth.
++#if defined(PLATFORM_VITA) || defined(__ANDROID__)
++        constexpr const char *kFragment = nullptr; // no shader there: both are raylib's bilinear
++#else
++        constexpr const char *kFragment = R"(#version 330
++in vec2 fragTexCoord;
++in vec4 fragColor;
++out vec4 finalColor;
++uniform sampler2D texture0;
++uniform vec4 colDiffuse;
++uniform vec2 size; // of the texture
++uniform vec2 last; // the middle of the picture's last texels
++uniform vec2 ratio; // texels per pixel of the window; 1, 1 for smooth
++void main()
++{
++    vec2 p = fragTexCoord*size;
++    vec2 border = floor(p + 0.5);
++    p = border + clamp((p - border)/ratio, -0.5, 0.5);
++    finalColor = texture(texture0, clamp(p, vec2(0.5), last)/size)*colDiffuse*fragColor;
++}
++)";
++#endif
++
++        void loadShader()
++        {
++            if (kFragment != nullptr)
++            {
++                g_shader = LoadShaderFromMemory(nullptr, kFragment);
++                g_sizeAt = GetShaderLocation(g_shader, "size");
++                g_lastAt = GetShaderLocation(g_shader, "last");
++                g_stepAt = GetShaderLocation(g_shader, "ratio");
++            }
++            if (g_sizeAt < 0 || g_lastAt < 0 || g_stepAt < 0) // raylib then gives its own standard shader
++            {
++                g_shader = Shader{};
++                logLine("the filter's shader does not work here: plain bilinear instead");
++            }
++        }
++
++        void logOptions()
++        {
++            static const char *const kShapes[] = {"square", "4:3", "stretch"}, *const kFilters[] = {"sharp", "smooth", "crisp"};
++            logLine("shape %s, filter %s, vsync %s", kShapes[static_cast<int>(g_shape)], kFilters[static_cast<int>(g_filter)],
++                    !g_vsync ? "off" : g_wait ? "on" : "on, without the wait");
++        }
++
++        void prepareFilter(const Texture2D &picture)
++        {
++            const bool plain = g_filter == Filter::Sharp;
++            if (g_prepared == picture.id && g_preparedPlain == plain)
++                return;
++            g_prepared = picture.id;
++            g_preparedPlain = plain;
++            SetTextureFilter(picture, plain ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
++            if (!plain)
++                SetTextureWrap(picture, TEXTURE_WRAP_CLAMP);
++        }
++
++        // PS2X_PICTURE_KEYS=1, to compare while playing: F6 the next shape, F7 the next filter, F8 vsync:
++        // on, on without waitForSwap, off.
++        void keys()
++        {
++            const bool shape = IsKeyPressed(KEY_F6), filter = IsKeyPressed(KEY_F7), vsync = IsKeyPressed(KEY_F8);
++            if (shape)
++                g_shape = static_cast<Shape>((static_cast<int>(g_shape) + 1) % 3);
++            if (filter)
++                g_filter = static_cast<Filter>((static_cast<int>(g_filter) + 1) % 3);
++            if (vsync && g_vsync && g_wait)
++                g_wait = false;
++            else if (vsync)
++            {
++                g_vsync = !g_vsync;
++                g_wait = true;
++                if (g_vsync)
++                    SetWindowState(FLAG_VSYNC_HINT);
++                else
++                {
++                    ClearWindowState(FLAG_VSYNC_HINT);
++                    SetTargetFPS(60);
++                    g_timer = true;
++                }
++                g_guard = VsyncGuard{};
++            }
++            if (shape || filter || vsync)
++                logOptions();
++        }
++
++        // With vsync the driver takes pictures ahead and shows them later: 2 refreshes of the monitor at 144 Hz, 4 to 5 at
++        // 180 Hz (measured, ER-428 L1). Waiting here until the last one is out leaves one, so the next picture is the
++        // game's newest.
++        void waitForSwap()
++        {
++#if defined(_WIN32)
++            using Finish = void(__stdcall *)();
++            static const Finish s_finish = reinterpret_cast<Finish>(glfwGetProcAddress("glFinish"));
++            if (s_finish != nullptr)
++                s_finish();
++#endif
++        }
++
++        void openShot()
++        {
++            const char *v = std::getenv("PS2X_PICTURE_SHOT");
++            const std::string s = v != nullptr ? v : "";
++            const std::size_t comma = s.find(',');
++            if (comma == std::string::npos)
++                return;
++            g_shotAt = std::atof(s.c_str());
++            g_shotFile = s.substr(comma + 1);
++        }
++
++        // PS2X_PICTURE_LOG: how evenly the pictures come. "held" counts for how many draws each of the game's pictures
++        // stayed: with vsync a draw is one refresh of the monitor.
++        void logFrame(double now, bool newPicture)
++        {
++            static double s_since = -1.0, s_last = 0.0, s_longest = 0.0, s_shortest = 1.0e9;
++            static int s_draws = 0, s_held = 0, s_count[6] = {};
++            if (s_since < 0.0)
++            {
++                s_since = s_last = now;
++                return;
++            }
++            const double step = now - s_last;
++            s_last = now;
++            s_longest = std::max(s_longest, step);
++            s_shortest = std::min(s_shortest, step);
++            ++s_draws;
++            if (newPicture)
++            {
++                ++s_count[std::min(s_held, 5)];
++                s_held = 0;
++            }
++            ++s_held;
++            const double dt = now - s_since;
++            if (dt < 1.0)
++                return;
++            logLine("t=%.1f draws=%.1f ms=%.2f (%.2f to %.2f) held 1:%d 2:%d 3:%d 4:%d 5+:%d%s", now, s_draws / dt, dt * 1000.0 / s_draws,
++                    s_shortest * 1000.0, s_longest * 1000.0, s_count[1], s_count[2], s_count[3], s_count[4], s_count[5],
++                    g_vsync ? (g_timer ? " vsync, timer" : " vsync") : "");
++            s_since = now;
++            s_longest = 0.0;
++            s_shortest = 1.0e9;
++            s_draws = 0;
++            std::fill(std::begin(s_count), std::end(s_count), 0);
++        }
++    }
++
++    void open()
++    {
++        const auto shape = er345_settings::fromVariable("video", "aspect");
++        const auto filter = er345_settings::fromVariable("video", "filter");
++        const auto vsync = er345_settings::fromVariable("video", "vsync");
++        g_shape = shape == "4:3" ? Shape::Tv : shape == "stretch" ? Shape::Stretch : Shape::Square;
++        g_filter = filter == "smooth" ? Filter::Smooth : filter == "crisp" ? Filter::Crisp : Filter::Sharp;
++        g_vsync = vsync == "on";
++        g_prepared = 0;
++        const char *keysOn = std::getenv("PS2X_PICTURE_KEYS");
++        g_keys = keysOn != nullptr && keysOn[0] == '1';
++        const char *log = std::getenv("PS2X_PICTURE_LOG");
++        g_log = log != nullptr && log[0] == '1';
++        openShot();
++        if (shape || filter || vsync)
++            logOptions();
++        if (g_filter != Filter::Sharp || g_keys)
++            loadShader();
++        if (g_vsync)
++            SetWindowState(FLAG_VSYNC_HINT); // the timer goes with the first picture, in frame()
++    }
++
++    bool draw(const Texture2D &picture, const Rectangle &src)
++    {
++        if (g_shape == Shape::Square && g_filter == Filter::Sharp)
++        {
++            if (g_keys)
++                prepareFilter(picture);
++            return false;
++        }
++        const Place p = place(g_shape, src.width, src.height, static_cast<float>(GetScreenWidth()), static_cast<float>(GetScreenHeight()));
++        const Rectangle dst{p.x, p.y, p.w, p.h};
++        prepareFilter(picture);
++        const bool shader = g_shader.id != 0 && g_filter != Filter::Sharp;
++        if (shader)
++        {
++            const bool crisp = g_filter == Filter::Crisp;
++            const float size[2] = {static_cast<float>(picture.width), static_cast<float>(picture.height)};
++            const float last[2] = {src.width - 0.5f, src.height - 0.5f};
++            const float step[2] = {crisp ? std::min(1.0f, src.width / p.w) : 1.0f, crisp ? std::min(1.0f, src.height / p.h) : 1.0f};
++            SetShaderValue(g_shader, g_sizeAt, size, SHADER_UNIFORM_VEC2);
++            SetShaderValue(g_shader, g_lastAt, last, SHADER_UNIFORM_VEC2);
++            SetShaderValue(g_shader, g_stepAt, step, SHADER_UNIFORM_VEC2);
++            BeginShaderMode(g_shader);
++        }
++        DrawTexturePro(picture, src, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        if (shader)
++            EndShaderMode();
++        return true;
++    }
++
++    void beforeSwap()
++    {
++        if (g_shotFile.empty() || GetTime() < g_shotAt)
++            return;
++        rlDrawRenderBatchActive(); // raylib keeps what was drawn until EndDrawing
++        const Image image = LoadImageFromScreen();
++        ExportImage(image, g_shotFile.c_str());
++        UnloadImage(image);
++        g_shotFile.clear();
++    }
++
++    void frame(bool newPicture)
++    {
++        if (g_keys)
++            keys();
++        if (!g_vsync && !g_log)
++            return;
++        if (g_vsync && g_wait && !g_timer)
++            waitForSwap();
++        const double now = GetTime();
++        if (g_vsync)
++        {
++            if (now >= g_nextHz) // the window may move to a monitor with another rate
++            {
++                g_nextHz = now + 1.0;
++                const int hz = GetMonitorRefreshRate(GetCurrentMonitor());
++                if (hz != g_hz)
++                    logLine("vsync: the monitor runs at %d Hz", hz);
++                g_hz = hz;
++            }
++            const bool hidden = IsWindowMinimized();
++            const bool timer = g_guard.timerNeeded(now, g_hz, hidden);
++            if (timer != g_timer)
++            {
++                g_timer = timer;
++                SetTargetFPS(timer ? 60 : 0);
++                if (timer && !hidden)
++                    logLine("vsync: the driver does not wait for the monitor; the 60 FPS timer is used");
++            }
++        }
++        if (g_log)
++            logFrame(now, newPicture);
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/er345_picture.h b/ps2xRuntime/src/lib/er345_picture.h
+--- a/ps2xRuntime/src/lib/er345_picture.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er345_picture.h	2026-12-14 13:47:17.729978600 -0500
+@@ -0,0 +1,29 @@
++#ifndef ER345_PICTURE_H
++#define ER345_PICTURE_H
++
++// ER-428 (Ringsmith local patch): the picture's shape, filter and vsync. Specification: Ringsmith docs/launcher_design.md
++// section 2.2. All of it runs on the window's own thread.
++//
++// PS2X_ASPECT  4:3, square, stretch
++// PS2X_FILTER  sharp (nearest), smooth (bilinear), crisp (sharp pixels of even width at any size)
++// PS2X_VSYNC   0, 1
++// With none of them set the presenter draws as it always did (square, sharp, the 60 FPS timer).
++//
++// For tests: PS2X_PICTURE_LOG=1, one line a second about the drawn pictures; PS2X_PICTURE_SHOT=<seconds>,<file.png>,
++// what the window shows at that moment, once; PS2X_PICTURE_KEYS=1, F6, F7 and F8 change shape, filter and vsync.
++
++#include "raylib.h"
++
++namespace er345_picture
++{
++    void open(); // after InitWindow and SetTargetFPS
++
++    // Draws the picture (srcRect of the texture) between BeginDrawing and EndDrawing; false: nothing is set, the caller
++    // draws it as always.
++    bool draw(const Texture2D &picture, const Rectangle &srcRect);
++
++    void beforeSwap();          // just before EndDrawing
++    void frame(bool newPicture); // once per drawn picture, after EndDrawing
++}
++
++#endif
+diff -ruN a/ps2xRuntime/src/lib/er345_picture_place.h b/ps2xRuntime/src/lib/er345_picture_place.h
+--- a/ps2xRuntime/src/lib/er345_picture_place.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er345_picture_place.h	2026-12-14 13:47:17.735558900 -0500
+@@ -0,0 +1,81 @@
++#ifndef ER345_PICTURE_PLACE_H
++#define ER345_PICTURE_PLACE_H
++
++// ER-428 (Ringsmith local patch): the picture options' numbers, without a window, so that they can be tested offline.
++
++#include <algorithm>
++#include <cmath>
++
++namespace er345_picture
++{
++    // Square is the presenter's shape of always: one pixel of the game is as wide as high.
++    // ER-445's wide view is one more shape here: 16:9, as Tv is 4:3.
++    enum class Shape { Square, Tv, Stretch };
++    enum class Filter { Sharp, Smooth, Crisp };
++
++    struct Place
++    {
++        float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
++    };
++
++    // Where a picture of srcW x srcH goes in a window of winW x winH: as large as fits, centred, on whole pixels.
++    inline Place place(Shape shape, float srcW, float srcH, float winW, float winH)
++    {
++        if (shape == Shape::Stretch)
++            return {0.0f, 0.0f, winW, winH};
++        const float wide = shape == Shape::Tv ? 4.0f : srcW, high = shape == Shape::Tv ? 3.0f : srcH;
++        const float scale = std::min(winW / wide, winH / high);
++        Place p;
++        p.w = std::min(winW, std::max(1.0f, std::round(wide * scale)));
++        p.h = std::min(winH, std::max(1.0f, std::round(high * scale)));
++        p.x = std::floor((winW - p.w) * 0.5f);
++        p.y = std::floor((winH - p.h) * 0.5f);
++        return p;
++    }
++
++    // With vsync the picture's loop waits for the monitor alone. Where the driver does not wait (its own setting says so,
++    // or the window is minimised) the loop would run free: then the 60 FPS timer of always paces it.
++    class VsyncGuard
++    {
++    public:
++        static constexpr double kLook = 0.25, kRetry = 10.0; // seconds
++
++        // Once per drawn picture. True: the timer is needed.
++        bool timerNeeded(double now, int monitorHz, bool hidden)
++        {
++            if (hidden || (m_timer && now < m_retryAt))
++            {
++                if (hidden)
++                    m_retryAt = now; // vsync again as soon as it is seen
++                m_timer = true;
++                m_since = -1.0;
++                return true;
++            }
++            m_timer = false;
++            if (m_since < 0.0)
++            {
++                m_since = now;
++                m_count = 0;
++                return false;
++            }
++            ++m_count;
++            const double dt = now - m_since;
++            if (dt < kLook)
++                return false;
++            if (m_count / dt > 1.5 * (monitorHz > 0 ? std::max(monitorHz, 60) : 240))
++            {
++                m_timer = true;
++                m_retryAt = now + kRetry;
++            }
++            m_since = -1.0;
++            return m_timer;
++        }
++
++    private:
++        bool m_timer = false;
++        double m_since = -1.0, m_retryAt = 0.0;
++        int m_count = 0;
++    };
++}
++
++#endif
+diff -ruN a/ps2xRuntime/src/lib/er345_settings.cpp b/ps2xRuntime/src/lib/er345_settings.cpp
+--- a/ps2xRuntime/src/lib/er345_settings.cpp	2026-12-14 13:47:17.467128700 -0500
++++ b/ps2xRuntime/src/lib/er345_settings.cpp	2026-12-14 13:47:17.578522400 -0500
+@@ -108,6 +108,9 @@
+             {"window", "monitor", Type::Monitor, "PS2X_WINDOW_MONITOR", "primary", "", ""},
+             {"window", "fps_title", Type::Switch, "PS2X_FPS_TITLE", "on", "", ""},
+             {"video", "renderer", Type::Choice, "PS2X_GS_RENDERER", "hardware", "", "hardware|software"},
++            {"video", "aspect", Type::Choice, "PS2X_ASPECT", "square", "", "4:3|square|stretch"},
++            {"video", "filter", Type::Choice, "PS2X_FILTER", "sharp", "", "sharp|smooth|crisp"},
++            {"video", "vsync", Type::Switch, "PS2X_VSYNC", "off", "", ""},
+             {"sound", "enabled", Type::Switch, "PS2X_AUDIO", "off", "", ""},
+             {"advanced", "hw_arith", Type::Choice, "PS2X_GS_HW_ARITH", "hf", "", "hf|sf"},
+             {"advanced", "gpu", Type::Choice, "PS2X_GS_HW_DEVICE", "auto", "", "auto|0|1|2|3|4|5|6|7"},
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-14 13:47:17.466020400 -0500
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-14 13:47:17.671255100 -0500
+@@ -11,6 +11,7 @@
+ #include "runtime/er_free_look.h" // ER-429 local (Ringsmith): keyboard and mouse
+ #include "runtime/ps2_host_kbm.h"
+ #include "er345_window.h" // ER-427 local (Ringsmith): window modes
++#include "er345_picture.h" // ER-428 local (Ringsmith): shape, filter, vsync
+ #ifdef PS2X_GS_HARDWARE
+ #include "runtime/gs/gs_gpu_backend.h" // ER-358 local (Ringsmith): the game's default renderer
+ #endif
+@@ -763,6 +764,7 @@
+             m_audioBackend.startChipStream(); // ER-384: only with the audio device open
+ #endif
+         SetTargetFPS(60);
++        er345_picture::open(); // ER-428 local: PS2X_ASPECT, PS2X_FILTER, PS2X_VSYNC
+         if (m_debugUiInitCallback)
+         {
+             m_debugUiInitCallback(*this, m_debugUiUserData);
+@@ -2475,12 +2477,15 @@
+             (screenHeight - dstHeight) * 0.5f,
+             dstWidth,
+             dstHeight};
+-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        if (!er345_picture::draw(frameTex, srcRect)) // ER-428 local: false = nothing set, the lines of always
++            DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+         if (m_debugUiInitialized && m_debugUiDrawCallback)
+         {
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+         }
++        er345_picture::beforeSwap();
+         EndDrawing();
++        er345_picture::frame(s_er347Latched);
+ #if !defined(PLATFORM_VITA)
+         // ER-429 local: the pointer is held and hidden while free-look wants it; ER-427 local: Alt+Enter, and hidden
+         // in Borderless and Fullscreen too

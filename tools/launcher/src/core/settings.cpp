@@ -25,8 +25,8 @@ namespace
 {
 // Variables read before main() starts (PS2X_SPEEDUPS, PS2X_XGKICK_PATH, PS2X_VIF1_UNPACK, PS2X_VU1_BULK,
 // PS2X_VU1_CAPTURE) must never be added here: the game reads this file too late for them.
-// PS2X_ASPECT, PS2X_FILTER, PS2X_VSYNC (ER-428) and PS2X_VOLUME (ER-389) are not in the game yet; it ignores them until
-// then. The game has its own, shorter list (er345_settings.cpp, patch 55): a new setting goes into both.
+// PS2X_VOLUME (ER-389) is not in the game yet; it ignores it until then. The game has its own, shorter list
+// (er345_settings.cpp, patch 55): a new setting goes into both.
 constexpr Setting kSettings[] = {
     {"game", "files", Type::Text, "", "", "", ""},
     {"game", "program", Type::Text, "", "ps2EntryRunner.exe", "ps2EntryRunner.exe", ""},

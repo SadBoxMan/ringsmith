@@ -65,10 +65,10 @@ static void planTests()
                         "[advanced]\r\nhw_arith = hf\r\ngpu = auto\r\n";
     p = er345_settings::plan(first, fakeEnv);
     same(sets(p), "PS2X_WINDOW_MODE=windowed PS2X_WINDOW_SIZE=1280x960 PS2X_WINDOW_MONITOR=primary PS2X_FPS_TITLE=1 "
-                  "PS2X_GS_RENDERER=hardware PS2X_AUDIO=1 PS2X_GS_HW_ARITH=hf ", "the launcher's first file");
+                  "PS2X_GS_RENDERER=hardware PS2X_ASPECT=4:3 PS2X_FILTER=crisp PS2X_VSYNC=0 PS2X_AUDIO=1 PS2X_GS_HW_ARITH=hf ", "the launcher's first file");
     same(p.gameFiles, "D:\\Games\\Eternal Ring", "the game's folder");
     same(p.ini.get("keyboard", "walk.attack").value_or("-"), "X, Space", "a key without a variable can be read");
-    check(!says(p, "aspect") && !says(p, "walk.attack") && !says(p, "pad_start"), "unknown keys are ignored without a word");
+    check(!says(p, "volume") && !says(p, "walk.attack") && !says(p, "pad_start"), "unknown keys are ignored without a word");
     check(!says(p, "not a value"), "and nothing is wrong with that file");
 
     g_env = {{"PS2X_WINDOW_MODE", "fullscreen"}, {"PS2X_AUDIO", ""}, {"PS2X_FPS_TITLE", "1"}};
@@ -87,6 +87,10 @@ static void planTests()
     check(sets(p) == "PS2X_WINDOW_MODE=borderless " && says(p, "newer program"), "a newer file: the known keys are read");
     p = er345_settings::plan("[file]\nversion = x\nhello\n", fakeEnv);
     check(says(p, "not a version") && says(p, "line 3 is not a setting"), "an odd version, an odd line");
+    p = er345_settings::plan("[video]\naspect = Stretch\nfilter = SMOOTH\nvsync = yes\n", fakeEnv); // ER-428
+    same(sets(p), "PS2X_ASPECT=stretch PS2X_FILTER=smooth PS2X_VSYNC=1 ", "the picture options");
+    p = er345_settings::plan("[video]\naspect = 16:9\nfilter = big\nvsync = 2\n", fakeEnv);
+    check(p.set.empty() && p.lines.size() == 3, "and three values they do not take");
     for (const std::string &bad : {std::string("[window]\nmode = borderless\n\0", 29), std::string("[window]\nmode = borderless\n\xFF"),
                                    "[window]\nmode = borderless\n" + std::string(ringsmith::kMaxSettingsBytes, ';')})
     {
@@ -98,7 +102,7 @@ static void planTests()
         check(*s.variable != 0, "every listed setting has a variable");
         same(ringsmith::normalized(s, s.builtIn).value_or("(no)"), s.builtIn, std::string("built-in default of ") + s.key);
         for (const char *never : {"PS2X_SPEEDUPS", "PS2X_XGKICK_PATH", "PS2X_VIF1_UNPACK", "PS2X_VU1_BULK", "PS2X_VU1_CAPTURE",
-                                  "PS2X_ASPECT", "PS2X_FILTER", "PS2X_VSYNC", "PS2X_VOLUME"})
+                                  "PS2X_VOLUME"})
             check(std::string_view(s.variable) != never, "read before main, or not in this program yet");
     }
 }

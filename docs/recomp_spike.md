@@ -8467,3 +8467,123 @@ Standing still, 36 to 38 s each, on a quiet PC (Mon 14 Dec 2026, 03:46 to 04:27;
   `tests/iop_spu2_replay.cpp`.
 - Outside git, `C:\rs\recomp\work_er387\`: `base\` (the files before), `scripts\` (the edits, `levels.py`, `same_wav.py`, `notes.py`, `batch1.ps1`, `cost.ps1`, `gpu_busy.ps1`; the temporary key
   presser `er387_keys.py`, not in the patch), `cap\` and `wav\` (**disc audio**), `refs\` (the two public documents), `docs\ER-387_for_S2_ER-385_and_S5_ER-388.md` (the hand-over).
+
+## 77. ER-428: picture options: shape, filter, vsync (Mon 14 Dec 2026)
+
+Written by ER-428 (Opus 5.5, medium, Ultracode off), Mon 14 Dec 2026, from 00:30 Eastern. Specification:
+`docs/launcher_design.md` 2.2 (ER-345), its card W2. Patch 60, `patches/er428_picture_options.patch`.
+
+**Short answer: the picture has a shape (4:3, square, stretch), a filter (sharp, smooth, crisp) and vsync, from a variable,
+`ringsmith.ini` or the launcher, and costs at most 0.02 ms more than before.** With nothing set it is the old picture in every
+pixel. LuciDin on the filters and shapes, from pictures of the title screen: "Yes, all right".
+
+### 77.1 How it is built
+
+| Part | File (in the tree's `ps2xRuntime/src/lib`) | What it does |
+|---|---|---|
+| Picture | `er345_picture.h` / `.cpp` | reads the three settings, draws the picture, vsync, the test switches |
+| Numbers | `er345_picture_place.h` | where the picture goes; when the 60 FPS timer must help vsync. No window, tested offline |
+| Changed | `ps2_runtime.cpp` (5 lines), `er345_settings.cpp` (the list), `CMakeLists.txt` | with nothing set the presenter's own lines draw the picture |
+
+| Variable | Values | File key |
+|---|---|---|
+| `PS2X_ASPECT` | `4:3`, `square` (as unset), `stretch` | `[video] aspect` |
+| `PS2X_FILTER` | `sharp` (as unset), `smooth`, `crisp` | `[video] filter` |
+| `PS2X_VSYNC` | `1`, `0` (as unset) | `[video] vsync` |
+
+Tests only: `PS2X_PICTURE_LOG=1` (a line a second: draws, their spacing, for how many draws each game picture stayed),
+`PS2X_PICTURE_SHOT=<seconds>,<file.png>`, `PS2X_PICTURE_KEYS=1` (F6 shape, F7 filter, F8 vsync while playing).
+
+### 77.2 What to know
+
+- **4:3 is the TV's shape, whatever size the game's picture has**: a larger picture (ER-218) needs no change. The wide view
+  (ER-445) is one more entry of `Shape`, with 16:9 in `place()`.
+- **Smooth and crisp are one shader**, which stops at the middle of the picture's last texels: the picture fills 448 of the
+  texture's 512 lines, and plain bilinear would pull in the black below. If it does not compile, both are plain bilinear.
+- **Crisp** mixes two texels only in the window's one pixel that their border crosses. At exactly 2x it is the sharp picture;
+  in a window smaller than the picture it is smooth.
+- **With vsync the loop waits until its last picture is out** (`glFinish`, `waitForSwap`). Without it the driver takes pictures
+  ahead: two or more refreshes of delay instead of one (77.5).
+  The draw that fetches a new game picture may then take two refreshes, so the loop draws 120 to 180 times a second at 180 Hz.
+- **Vsync** takes the 60 FPS timer away, so the loop runs at the monitor's rate. Where the driver does not wait (a minimised
+  window, monitors that sleep or are dimmed, the driver's own setting) the loop would run free at some 3,000 draws a second: the timer
+  comes back within 0.3 s and vsync is tried again every 10 s.
+
+### 77.3 Proof
+
+| Check | Result |
+|---|---|
+| Offline (`tools/recomp/er345_picture_tests.cpp`: places, the vsync guard with made-up clocks) | 131,239 checks, 0 failed |
+| With the graphics card (`--gpu`, a made-up picture, 9 window sizes from 401 x 299 to 2560 x 1440) | 318 checks, 0 failed: nothing set, or square and sharp = the presenter's lines of always in every pixel; 72 shape / filter / size pairs within 2 of 255 of the same filter computed on the processor; the bars black, no dark last line; crisp at 2x = clean 2 x 2 pixels |
+| Settings reader (`er345_tests.cpp`) | 6,929 checks, 0 failed |
+| Nothing set, 40 s on a hidden desktop, against the exe before (patches 53 and 57 without this one) | same window, stdout and stderr equal but for times and the two function places of the `[kbm]` line; 60.0 FPS (median) in both. Patches 53 and 57 against the exe of ER-427: equal too, but for `yet sif hasn't been init`, which earlier cards saw come and go between runs |
+| Title screen, 1920 x 1080, all nine pairs (outside git, `work_er428\shots`) | as designed |
+| The launcher with this exe (`--supported`) | Picture shape, Scaling and Vsync appear by themselves |
+| Live run L1 (LuciDin, Hardware, 13:27 to 13:36, beside another project's load; the build before the wait of 77.2) | vsync on: 144.0 draws a second in Borderless on the second monitor, 180.0 in Fullscreen on the main one, 60.0 in Fullscreen with the second monitor at 60 Hz (put back to 144 Hz after it). LuciDin: "Noticeable screen tearing on Run 3, first F8": that press turned vsync off |
+| Live run L2 (LuciDin, Hardware, 13:49 to 13:51, this patch, Fullscreen, 180 Hz) | vsync on, without the wait, off, on again at one spot in the game: 60, 50-60, 48-60, 60 FPS; no GPU fault |
+| Filters and shapes | LuciDin looked at pictures of the title screen (1920 x 1080), not in the game: no F6 or F7 is in the log of either run |
+
+### 77.4 Cost (RTX 3050, the card's time for one picture, middle of 400)
+
+| Window | sharp | smooth | crisp |
+|---|---|---|---|
+| 1280 x 960, 4:3 | 0.032 ms | 0.034 | 0.033 |
+| 1920 x 1080, 4:3 | 0.039 | 0.047 | 0.043 |
+| 3840 x 2160, 4:3 | 0.125 | 0.142 | 0.126 |
+
+Stretch adds 0.01 ms at 1920 x 1080. With vsync the picture is drawn 144 or 180 times a second instead of 60.
+
+### 77.5 Vsync at 60, 144 and 180 Hz
+
+By calculation (`work_er428\scripts\vsync_model.py`: the game at 59.94 fields, a composed window, no delay of the driver's own):
+
+| Monitor | off: pictures lost a minute, delay | on: lost, delay | on: how long a picture stays |
+|---|---|---|---|
+| 60 Hz | 187, 23.6 ms | 0, 24.0 ms | 16.7 ms |
+| 144 Hz | 35, 11.9 ms | 0, 9.4 ms | 13.9 ms (60 %) or 20.8 (40 %) |
+| 180 Hz | 34, 13.1 ms | 0, 7.3 ms | 16.7 ms |
+
+Measured, from the draw to the swap (the test program's `--vsync`, middle of 540 draws, two rounds each):
+
+| Where | without the wait | with it (as the game does) |
+|---|---|---|
+| 144 Hz, hidden desktop, window and whole monitor, 14:14 | 14.1 to 14.4 ms | 7.0 ms |
+| 180 Hz, hidden desktop, window and whole monitor, 14:15 | 11.2 to 11.5 ms | 5.6 ms |
+| L1, window on the 144 Hz monitor | 14.1, 14.2 ms | 7.0 ms |
+| L1, whole 180 Hz monitor, visible | 21.1, 27.5 ms | 5.6 ms |
+
+L1's rows were taken beside another project's game and build, the others beside the desktop's own load (dwm 19 to 27 % at low
+clock). Why the visible 180 Hz monitor had more pictures waiting was not looked into. The wait costs the window's thread 3 to 27 %
+of one processor core (1 to 9 % without it).
+
+**Beside a GPU-bound view** (the bridge of spike 74.3, its capture replayed 60 times on the Hardware renderer while the test
+program draws at 1920 x 1080 and 180 Hz; watchdog on; beside the same desktop load; two rounds each, 14:16 to 14:17):
+
+| The window | Middle of the replay time |
+|---|---|
+| none | 151.7, 152.2 ms |
+| vsync off (60 draws a second) | 154.2, 157.9 ms |
+| vsync on, without the wait | 162.7, 159.7 ms |
+| vsync on (as the game does) | 168.1, 161.5 ms |
+
+So at 180 Hz vsync costs about 3 to 9 % there, mostly the more frequent drawing; the wait's part is 1 to 3 %, no more than the
+two rounds differ. The replay is slower than the live view (82 ms), so the percentages count, not the milliseconds.
+
+**Reading.** 60 and 180 Hz show every game picture for the same time; 144 Hz cannot (2 or 3 refreshes in turn), but loses none.
+Without vsync a Fullscreen picture tears (LuciDin, L1).
+
+### 77.6 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: the filters and shapes by LuciDin in motion; F6 and F7 on a real keyboard (they work when posted to a hidden
+  window); the frame rate at a GPU-bound spot in the live game (only the replay above); a window across two monitors; a monitor with variable refresh; other graphics cards.
+- **Unconfirmed**: that a TV showed exactly 4:3. By the video timing the 640 x 448 picture would be about 2.6 % narrower.
+- **Seen, not looked into**: the top-left 64 x 2 pixels of the title screen are dark on white, with nothing set too.
+- **Unofficial**: every name in the new files and the `PS2X_` names above.
+
+### 77.7 Files
+
+- Recomp: this section, `patches/er428_picture_options.patch` and its row, `README.md` ("Picture settings"), `docs/controls.md`,
+  `docs/launcher_design.md` (5), `tools/recomp/er345_picture_tests.cpp`, `build_er345_picture_tests.bat`, `er345_tests.cpp`,
+  `tools/launcher/src/core/settings.cpp` (a comment).
+- Outside git: `C:\rs\recomp\work_er428` (`scripts\deskrun.py`, `desktool.py`, `batch1.sh`, `live.ps1`, `rate.ps1`,
+  `rate_guard.ps1`, `vsync_model.py`, `make_patch60.sh`; `shots`, `logs`).
