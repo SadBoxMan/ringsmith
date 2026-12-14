@@ -1,0 +1,1327 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-13 19:21:20.350951500 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-13 19:21:20.434733600 -0500
+@@ -394,6 +394,10 @@
+     src/lib/er_free_look.cpp
+     src/lib/er_free_look_install.cpp
+     src/lib/ps2_host_kbm.cpp
++    src/lib/er345_window.cpp
++    src/lib/er345_settings.cpp
++    src/lib/ringsmith/ini.cpp
++    src/lib/ringsmith/setting_values.cpp
+     src/lib/ps2_rom_device.cpp
+     src/lib/ps2_vfs.cpp
+     src/lib/ps2_runtime.cpp
+@@ -406,6 +410,12 @@
+     src/lib/games_database.cpp
+ )
+ 
++# ER-427 local (Ringsmith): the window modes call GLFW, which raylib contains
++if(raylib_SOURCE_DIR)
++    set_source_files_properties(src/lib/er345_window.cpp PROPERTIES
++        INCLUDE_DIRECTORIES "${raylib_SOURCE_DIR}/src/external/glfw/include")
++endif()
++
+ if(PS2X_ENABLE_RUNTIME_LOGS)
+     target_compile_definitions(ps2_runtime PUBLIC
+         PS2_RUNTIME_LOGS=1
+diff -ruN a/ps2xRuntime/include/runtime/ps2_host_kbm.h b/ps2xRuntime/include/runtime/ps2_host_kbm.h
+--- a/ps2xRuntime/include/runtime/ps2_host_kbm.h	2026-12-13 19:21:20.350951500 -0500
++++ b/ps2xRuntime/include/runtime/ps2_host_kbm.h	2026-12-13 19:21:20.470930200 -0500
+@@ -34,6 +34,7 @@
+ 
+     // The debug panel is open: the pointer is free and mouse buttons do not reach the game.
+     void setUiOpen(bool open);
++    bool uiOpen(); // ER-427
+ 
+     // Game thread: free-look would like the pointer.
+     void wantCapture(bool on);
+diff -ruN a/ps2xRuntime/src/lib/er345_settings.cpp b/ps2xRuntime/src/lib/er345_settings.cpp
+--- a/ps2xRuntime/src/lib/er345_settings.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er345_settings.cpp	2026-12-13 19:21:20.700761700 -0500
+@@ -0,0 +1,232 @@
++// ER-427 (Ringsmith local patch): see er345_settings.h.
++#include "er345_settings.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++
++#if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++namespace fs = std::filesystem;
++
++namespace er345_settings
++{
++    namespace
++    {
++        using ringsmith::Setting;
++        using ringsmith::Type;
++
++        constexpr int kVersion = 1;
++        constexpr const char *kFileName = "ringsmith.ini";
++        constexpr const char *kMainFile = "SLUS_200.15";
++
++        ringsmith::Ini g_ini;
++
++        void logLine(const std::string &text)
++        {
++            std::fprintf(stdout, "[settings] %s\n", text.c_str());
++            std::fflush(stdout);
++        }
++
++        std::string utf8(const fs::path &p)
++        {
++            const std::u8string u = p.u8string();
++            return std::string(u.begin(), u.end());
++        }
++
++        std::optional<std::string> processVariable(const char *name)
++        {
++            const char *v = std::getenv(name);
++            return v != nullptr ? std::optional<std::string>(v) : std::nullopt;
++        }
++
++        bool given(const std::optional<std::string> &v) { return v && !v->empty(); } // an empty variable is unset
++
++        fs::path settingsVariable()
++        {
++#if defined(_WIN32)
++            const wchar_t *v = _wgetenv(L"PS2X_SETTINGS");
++#else
++            const char *v = std::getenv("PS2X_SETTINGS");
++#endif
++            return v != nullptr ? fs::path(v) : fs::path();
++        }
++
++        fs::path programFolder()
++        {
++#if defined(_WIN32)
++            std::wstring room(32768u, L'\0');
++            const DWORD n = GetModuleFileNameW(nullptr, room.data(), static_cast<DWORD>(room.size()));
++            return fs::path(room.substr(0, n)).parent_path();
++#else
++            return fs::current_path();
++#endif
++        }
++
++        void setVariable(const std::string &name, const std::string &value)
++        {
++#if defined(_WIN32)
++            _putenv_s(name.c_str(), value.c_str());
++#else
++            setenv(name.c_str(), value.c_str(), 1);
++#endif
++        }
++
++        std::string variableForm(const Setting &s, const std::string &value)
++        {
++            if (s.type == Type::Switch)
++                return value == "on" ? "1" : "0";
++            return value;
++        }
++
++        const Setting *find(const char *section, const char *key)
++        {
++            for (const Setting &s : settings())
++                if (ringsmith::sameText(section, s.section) && ringsmith::sameText(key, s.key))
++                    return &s;
++            return nullptr;
++        }
++    }
++
++    const std::vector<Setting> &settings()
++    {
++        // Only what this program knows. The launcher shows a setting when its variable's name is in the program, so a
++        // name must not stand here before the program uses it (docs/launcher_design.md 4.2). Variables read before
++        // main() (PS2X_SPEEDUPS, PS2X_XGKICK_PATH, PS2X_VIF1_UNPACK, PS2X_VU1_BULK, PS2X_VU1_CAPTURE) can never be here.
++        // [input], [keyboard], [mouse] and [pad] come with ER-430.
++        static const std::vector<Setting> s_settings = {
++            {"window", "mode", Type::Choice, "PS2X_WINDOW_MODE", "windowed", "", "windowed|borderless|fullscreen"},
++            {"window", "size", Type::Size, "PS2X_WINDOW_SIZE", "640x448", "", ""},
++            {"window", "monitor", Type::Monitor, "PS2X_WINDOW_MONITOR", "primary", "", ""},
++            {"window", "fps_title", Type::Switch, "PS2X_FPS_TITLE", "on", "", ""},
++            {"video", "renderer", Type::Choice, "PS2X_GS_RENDERER", "hardware", "", "hardware|software"},
++            {"sound", "enabled", Type::Switch, "PS2X_AUDIO", "off", "", ""},
++            {"advanced", "hw_arith", Type::Choice, "PS2X_GS_HW_ARITH", "hf", "", "hf|sf"},
++            {"advanced", "gpu", Type::Choice, "PS2X_GS_HW_DEVICE", "auto", "", "auto|0|1|2|3|4|5|6|7"},
++        };
++        return s_settings;
++    }
++
++    Plan plan(std::string_view text, const Environment &env)
++    {
++        Plan out;
++        std::string why;
++        if (!out.ini.parse(text, &why))
++        {
++            out.lines.push_back(why + "; the defaults are used");
++            return out;
++        }
++        if (const auto v = out.ini.get("file", "version"))
++        {
++            const auto n = ringsmith::wholeNumber(*v);
++            if (!n || *n < 1)
++                out.lines.push_back("file.version: \"" + *v + "\" is not a version; read as version 1");
++            else if (*n > kVersion)
++                out.lines.push_back("written by a newer program; the settings this one knows are used");
++        }
++        for (const int line : out.ini.oddLines())
++            out.lines.push_back("line " + std::to_string(line) + " is not a setting; it is ignored");
++        out.gameFiles = out.ini.get("game", "files").value_or("");
++        for (const Setting &s : settings())
++        {
++            const std::string name = std::string(s.section) + "." + s.key;
++            const auto raw = out.ini.get(s.section, s.key);
++            if (!raw)
++                continue;
++            const auto value = ringsmith::normalized(s, *raw);
++            if (!value)
++            {
++                out.lines.push_back(name + ": \"" + *raw + "\" is not a value of this setting; the default, " + s.builtIn +
++                                    ", is used");
++                continue;
++            }
++            const std::string form = variableForm(s, *value);
++            if (const auto v = env(s.variable); given(v))
++            {
++                if (*v != form) // equal when the launcher has set it from the same file
++                    out.lines.push_back(name + " = " + *value + " in the file; the variable " + s.variable + " = " + *v + " wins");
++                continue;
++            }
++            if (form == "auto")
++                continue; // unset is the game's own choice
++            out.set.emplace_back(s.variable, form);
++            out.lines.push_back(name + " = " + *value);
++        }
++        return out;
++    }
++
++    fs::path load(bool startedWithArguments)
++    {
++        fs::path path = settingsVariable();
++        const bool named = !path.empty();
++        if (!named)
++        {
++            if (startedWithArguments)
++                return {};
++            path = programFolder() / kFileName;
++        }
++        std::error_code ec;
++        path = fs::absolute(path, ec);
++        if (!fs::exists(path, ec))
++        {
++            logLine("no settings file at " + utf8(path) + (named ? "; the defaults are used" : ""));
++            return {};
++        }
++        std::ifstream in(path, std::ios::binary);
++        if (!fs::is_regular_file(path, ec) || !in)
++        {
++            logLine(utf8(path) + " cannot be opened; the defaults are used");
++            return {};
++        }
++        std::string text(ringsmith::kMaxSettingsBytes + 1u, '\0');
++        in.read(text.data(), static_cast<std::streamsize>(text.size()));
++        text.resize(static_cast<std::size_t>(in.gcount()));
++
++        Plan p = plan(text, processVariable);
++        logLine(utf8(path));
++        for (const std::string &line : p.lines)
++            logLine(line);
++        for (const auto &[name, value] : p.set)
++            setVariable(name, value);
++        g_ini = std::move(p.ini);
++        if (p.gameFiles.empty())
++            return {};
++        // a folder given without a drive is looked for beside the settings file
++        const fs::path files(std::u8string(p.gameFiles.begin(), p.gameFiles.end()));
++        return (path.parent_path() / files / kMainFile).lexically_normal();
++    }
++
++    const ringsmith::Ini &file()
++    {
++        return g_ini;
++    }
++
++    bool isGiven(const char *section, const char *key)
++    {
++        const Setting *s = find(section, key);
++        return s != nullptr && given(processVariable(s->variable));
++    }
++
++    std::optional<std::string> fromVariable(const char *section, const char *key)
++    {
++        const Setting *s = find(section, key);
++        if (s == nullptr)
++            return std::nullopt;
++        const auto v = processVariable(s->variable);
++        if (!given(v))
++            return std::nullopt;
++        auto n = ringsmith::normalized(*s, *v);
++        if (!n)
++            logLine(std::string(s->variable) + " = \"" + *v + "\" is not a value of this setting; the default, " + s->builtIn +
++                    ", is used");
++        return n;
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/er345_settings.h b/ps2xRuntime/src/lib/er345_settings.h
+--- a/ps2xRuntime/src/lib/er345_settings.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er345_settings.h	2026-12-13 19:21:20.699761700 -0500
+@@ -0,0 +1,51 @@
++#ifndef ER345_SETTINGS_H
++#define ER345_SETTINGS_H
++
++// ER-427 (Ringsmith local patch): the game's reader of ringsmith.ini. Specification: Ringsmith docs/launcher_design.md
++// section 3. A variable (PS2X_...) wins over the file, the file over the built-in default. The file's values are put
++// into the variables that are not set, so every other part of the runtime keeps using getenv.
++//
++// The file is read only when PS2X_SETTINGS names it, or when the program is started without arguments (then the one
++// beside the program). A run started with the game's path and without PS2X_SETTINGS never looks for a file.
++
++#include "ringsmith/ini.h"
++#include "ringsmith/setting_values.h"
++
++#include <filesystem>
++#include <functional>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace er345_settings
++{
++    // First thing in main(), before any other part reads its variables. Returns the game's main file as the settings
++    // file gives it ([game] files), empty when there is none; the caller uses it only when it was given no path.
++    std::filesystem::path load(bool startedWithArguments);
++
++    // For settings without a variable (the key bindings, ER-430): the file as read; empty when none was read.
++    const ringsmith::Ini &file();
++
++    // The variable of a setting of the game's list is set, to whatever value.
++    bool isGiven(const char *section, const char *key);
++
++    // That variable's value in its one written form; nothing when it is unset or no value of the setting (then one log
++    // line says so).
++    std::optional<std::string> fromVariable(const char *section, const char *key);
++
++    // The reader without access to files or variables, for the tests.
++    struct Plan
++    {
++        std::vector<std::pair<std::string, std::string>> set; // variables to set
++        std::vector<std::string> lines;                       // for the log
++        std::string gameFiles;                                // [game] files, UTF-8
++        ringsmith::Ini ini;
++    };
++    using Environment = std::function<std::optional<std::string>(const char *)>;
++    Plan plan(std::string_view text, const Environment &env);
++    const std::vector<ringsmith::Setting> &settings(); // the game's list
++}
++
++#endif
+diff -ruN a/ps2xRuntime/src/lib/er345_window.cpp b/ps2xRuntime/src/lib/er345_window.cpp
+--- a/ps2xRuntime/src/lib/er345_window.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er345_window.cpp	2026-12-13 19:21:20.693760200 -0500
+@@ -0,0 +1,371 @@
++// ER-427 (Ringsmith local patch): see er345_window.h.
++//
++// GLFW is called directly, not through raylib's toggles: ToggleBorderlessWindowed makes the window topmost, and
++// ToggleFullscreen takes the window's size as the video mode. raylib does not learn of the mode, which is wanted: its
++// size callback then keeps GetScreenWidth / Height right, and the presenter uses those.
++#include "er345_window.h"
++
++#if defined(PLATFORM_VITA) || defined(__ANDROID__)
++
++namespace er345_window
++{
++    void beforeInit() {}
++    void open() {}
++    int frame(int kbmPointer, bool) { return kbmPointer; }
++    bool enterIsTaken() { return false; }
++}
++
++#else
++
++#include "er345_settings.h"
++#include "er345_window_place.h"
++
++#include "raylib.h"
++#define GLFW_INCLUDE_NONE
++#include "GLFW/glfw3.h"
++
++#include <atomic>
++#include <cstdarg>
++#include <cstdio>
++
++#if defined(_WIN32)
++// <windows.h> and raylib.h clash
++extern "C" __declspec(dllimport) unsigned long __stdcall SetThreadExecutionState(unsigned long);
++#endif
++
++namespace er345_window
++{
++    namespace
++    {
++        enum class Mode { Windowed, Borderless, Fullscreen };
++
++        constexpr int kOldX = 1920 + 100, kOldY = 100; // ER-008 local: secondary monitor
++        constexpr double kCheckSeconds = 1.0;
++
++        // window thread only
++        GLFWwindow *g_window = nullptr;
++        GLFWkeyfun g_raylibKeys = nullptr;
++        bool g_given = false; // one of the three variables is set
++        Mode g_mode = Mode::Windowed;
++        Mode g_lastFull = Mode::Borderless;
++        int g_wantW = 640, g_wantH = 448;
++        Rect g_on;   // the monitor of the full modes
++        Rect g_back; // the window before a full mode; w = 0: there was none
++        bool g_backMaximized = false;
++        bool g_toggle = false;
++        bool g_monitorsChanged = false;
++        double g_nextCheck = 0.0;
++        bool g_awake = false;
++        bool g_kbmHides = false, g_hidden = false;
++
++        std::atomic<bool> g_enterTaken{false};
++
++        void logLine(const char *fmt, ...)
++        {
++            char buf[256];
++            va_list ap;
++            va_start(ap, fmt);
++            std::vsnprintf(buf, sizeof(buf), fmt, ap);
++            va_end(ap);
++            std::fprintf(stdout, "[window] %s\n", buf);
++            std::fflush(stdout);
++        }
++
++        // In GLFW's own order, so that an index fits both lists.
++        std::vector<Screen> screens()
++        {
++            std::vector<Screen> out;
++            int n = 0;
++            GLFWmonitor **list = glfwGetMonitors(&n);
++            const GLFWmonitor *primary = glfwGetPrimaryMonitor();
++            for (int i = 0; i < n; ++i)
++            {
++                Screen s;
++                glfwGetMonitorPos(list[i], &s.full.x, &s.full.y);
++                if (const GLFWvidmode *v = glfwGetVideoMode(list[i]))
++                {
++                    s.full.w = v->width;
++                    s.full.h = v->height;
++                }
++                glfwGetMonitorWorkarea(list[i], &s.work.x, &s.work.y, &s.work.w, &s.work.h);
++                s.primary = list[i] == primary;
++                out.push_back(s);
++            }
++            return out;
++        }
++
++        const Screen &pick(const std::vector<Screen> &list, int index)
++        {
++            return list[static_cast<std::size_t>(index >= 0 ? index : primaryScreen(list))];
++        }
++
++        Rect pictureArea()
++        {
++            Rect r;
++            glfwGetWindowPos(g_window, &r.x, &r.y);
++            glfwGetWindowSize(g_window, &r.w, &r.h);
++            return r;
++        }
++
++        Frame frameSize()
++        {
++            Frame f;
++            glfwGetWindowFrameSize(g_window, &f.left, &f.top, &f.right, &f.bottom);
++            return f;
++        }
++
++        void moveTo(const Rect &r)
++        {
++            if (glfwGetWindowMonitor(g_window) != nullptr)
++            {
++                glfwSetWindowMonitor(g_window, nullptr, r.x, r.y, r.w, r.h, GLFW_DONT_CARE);
++                return;
++            }
++            // place first: on a monitor with another scale Windows resizes the window as it arrives
++            glfwSetWindowPos(g_window, r.x, r.y);
++            glfwSetWindowSize(g_window, r.w, r.h);
++            glfwSetWindowPos(g_window, r.x, r.y);
++        }
++
++        // Does for the window and Borderless what GLFW does in Fullscreen: a pad alone does not keep the screen on.
++        void keepAwake(bool on)
++        {
++#if defined(_WIN32)
++            constexpr unsigned long kContinuous = 0x80000000ul, kDisplay = 0x00000002ul;
++            if (on || g_awake)
++                SetThreadExecutionState(on ? (kContinuous | kDisplay) : kContinuous);
++#endif
++            g_awake = on;
++        }
++
++        void toWindow(const Rect &r)
++        {
++            glfwSetWindowAttrib(g_window, GLFW_DECORATED, GLFW_TRUE);
++            moveTo(r);
++            g_mode = Mode::Windowed;
++            logLine("windowed, %d x %d at %d,%d", r.w, r.h, r.x, r.y);
++        }
++
++        void toWindowOn(const Screen &s)
++        {
++            glfwSetWindowAttrib(g_window, GLFW_DECORATED, GLFW_TRUE);
++            moveTo(centred(s, g_wantW, g_wantH, frameSize()));
++            toWindow(centred(s, g_wantW, g_wantH, frameSize())); // again, with the frame it has on that monitor
++        }
++
++        void toFull(Mode mode, const std::vector<Screen> &list, int index)
++        {
++            const Rect full = list[static_cast<std::size_t>(index)].full;
++            if (mode == Mode::Fullscreen)
++            {
++                int n = 0;
++                GLFWmonitor *monitor = glfwGetMonitors(&n)[index];
++                const GLFWvidmode *now = glfwGetVideoMode(monitor);
++                if (now == nullptr)
++                    return;
++                const GLFWvidmode v = *now; // the desktop's own mode, so the monitor does not switch
++                glfwSetWindowAttrib(g_window, GLFW_AUTO_ICONIFY, GLFW_TRUE); // raylib turns it off
++                glfwSetWindowMonitor(g_window, monitor, 0, 0, v.width, v.height, v.refreshRate);
++                logLine("fullscreen on the monitor at %d,%d: %d x %d, %d Hz", full.x, full.y, v.width, v.height, v.refreshRate);
++            }
++            else
++            {
++                glfwSetWindowAttrib(g_window, GLFW_DECORATED, GLFW_FALSE);
++                moveTo(full);
++                logLine("borderless on the monitor at %d,%d: %d x %d", full.x, full.y, full.w, full.h);
++            }
++            g_mode = mode;
++            g_lastFull = mode;
++            g_on = full;
++        }
++
++        void toggle()
++        {
++            const std::vector<Screen> list = screens();
++            if (list.empty())
++                return;
++            if (g_mode == Mode::Windowed)
++            {
++                const Rect now = pictureArea();
++                int index = screenAt(list, now.x + now.w / 2, now.y + now.h / 2);
++                if (index < 0)
++                    index = primaryScreen(list);
++                g_backMaximized = glfwGetWindowAttrib(g_window, GLFW_MAXIMIZED) == GLFW_TRUE;
++                if (g_backMaximized)
++                    glfwRestoreWindow(g_window);
++                g_back = pictureArea();
++                toFull(g_lastFull, list, index);
++            }
++            else
++            {
++                if (g_back.w > 0 && screenAt(list, g_back.x, g_back.y) >= 0)
++                    toWindow(g_back);
++                else
++                    toWindowOn(pick(list, screenWithCorner(list, g_on.x, g_on.y)));
++                if (g_backMaximized)
++                    glfwMaximizeWindow(g_window);
++                g_backMaximized = false;
++            }
++            if (g_given)
++                keepAwake(true); // GLFW lets go of the screen when it leaves Fullscreen
++        }
++
++        // A monitor may go away, or change its size, while the game runs.
++        void check()
++        {
++            const bool changed = g_monitorsChanged;
++            g_monitorsChanged = false;
++            const bool iconified = glfwGetWindowAttrib(g_window, GLFW_ICONIFIED) == GLFW_TRUE;
++            if (g_given && g_awake == iconified)
++                keepAwake(!iconified);
++            if (g_mode == Mode::Windowed && !changed)
++                return;
++            const bool lost = g_mode == Mode::Fullscreen && glfwGetWindowMonitor(g_window) == nullptr;
++            const std::vector<Screen> list = screens();
++            if ((iconified && !lost) || list.empty())
++            {
++                g_monitorsChanged = changed; // looked at again when the window, or a monitor, is back
++                return;
++            }
++            const Rect now = pictureArea();
++            if (g_mode == Mode::Windowed)
++            {
++                if (screenAt(list, now.x, now.y) < 0 && screenAt(list, now.x + now.w / 2, now.y + now.h / 2) < 0)
++                {
++                    logLine("the window's monitor is gone: the main monitor");
++                    toWindowOn(pick(list, -1));
++                }
++                return;
++            }
++            if (!lost)
++                for (const Screen &s : list)
++                    if (s.full == now) // also after Windows key + Shift + arrow
++                    {
++                        g_on = s.full;
++                        return;
++                    }
++            int index = screenWithCorner(list, g_on.x, g_on.y);
++            if (index < 0)
++            {
++                logLine("the window's monitor is gone: the main monitor");
++                index = primaryScreen(list);
++            }
++            toFull(g_mode, list, index);
++        }
++
++        void onKey(GLFWwindow *window, int key, int scancode, int action, int mods)
++        {
++            if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER)
++            {
++                if (action == GLFW_PRESS && (mods & GLFW_MOD_ALT) != 0 && (mods & GLFW_MOD_CONTROL) == 0) // AltGr is both
++                {
++                    g_enterTaken.store(true);
++                    g_toggle = true; // frame() does it: not from inside a callback
++                }
++                else if (action == GLFW_RELEASE)
++                    g_enterTaken.store(false);
++            }
++            if (g_raylibKeys != nullptr)
++                g_raylibKeys(window, key, scancode, action, mods);
++        }
++
++        void onMonitor(GLFWmonitor *, int)
++        {
++            g_monitorsChanged = true;
++        }
++    }
++
++    void beforeInit()
++    {
++        for (const char *key : {"mode", "size", "monitor"})
++            g_given = er345_settings::isGiven("window", key) || g_given;
++        if (g_given)
++            SetConfigFlags(FLAG_WINDOW_HIDDEN); // open() shows it, in its place
++    }
++
++    void open()
++    {
++        g_window = glfwGetCurrentContext();
++        if (g_window == nullptr)
++            return;
++        g_raylibKeys = glfwSetKeyCallback(g_window, onKey);
++        glfwSetMonitorCallback(onMonitor);
++        const std::vector<Screen> list = screens();
++        if (!g_given)
++        {
++            if (list.empty() || screenAt(list, kOldX, kOldY) >= 0)
++                SetWindowPosition(kOldX, kOldY);
++            else
++            {
++                logLine("no monitor at %d,%d: the main monitor", kOldX, kOldY);
++                toWindowOn(pick(list, -1));
++            }
++            return;
++        }
++
++        Mode mode = Mode::Windowed;
++        if (const auto v = er345_settings::fromVariable("window", "mode"))
++            mode = *v == "borderless" ? Mode::Borderless : *v == "fullscreen" ? Mode::Fullscreen : Mode::Windowed;
++        if (const auto v = er345_settings::fromVariable("window", "size"))
++            if (const auto n = ringsmith::twoNumbers(*v, 'x'))
++            {
++                g_wantW = n->first;
++                g_wantH = n->second;
++            }
++        const auto monitor = er345_settings::fromVariable("window", "monitor");
++        if (!list.empty())
++        {
++            int index = primaryScreen(list);
++            if (const auto n = monitor ? ringsmith::twoNumbers(*monitor, ',') : std::nullopt)
++            {
++                if (const int wanted = screenWithCorner(list, n->first, n->second); wanted >= 0)
++                    index = wanted;
++                else
++                    logLine("no monitor at %d,%d: the main monitor", n->first, n->second);
++            }
++            if (mode == Mode::Windowed)
++                toWindowOn(pick(list, index));
++            else
++                toFull(mode, list, index);
++        }
++        ClearWindowState(FLAG_WINDOW_HIDDEN); // shows it and gives it the focus
++        if (mode == Mode::Fullscreen)
++            glfwFocusWindow(g_window); // GLFW's show does nothing in Fullscreen
++        BeginDrawing(); // black until the game's first picture
++        ClearBackground(BLACK);
++        EndDrawing();
++        keepAwake(true);
++    }
++
++    int frame(int kbmPointer, bool panelOpen)
++    {
++        if (kbmPointer != 0)
++            g_kbmHides = kbmPointer > 0;
++        if (g_window == nullptr)
++            return kbmPointer;
++        if (g_toggle)
++        {
++            g_toggle = false;
++            toggle();
++        }
++        const double now = glfwGetTime();
++        if (now >= g_nextCheck)
++        {
++            g_nextCheck = now + kCheckSeconds;
++            check();
++        }
++        const bool hide = g_kbmHides || (g_mode != Mode::Windowed && !panelOpen &&
++                                         glfwGetWindowAttrib(g_window, GLFW_FOCUSED) == GLFW_TRUE);
++        if (hide == g_hidden)
++            return 0;
++        g_hidden = hide;
++        return hide ? 1 : -1;
++    }
++
++    bool enterIsTaken()
++    {
++        return g_enterTaken.load();
++    }
++}
++
++#endif
+diff -ruN a/ps2xRuntime/src/lib/er345_window.h b/ps2xRuntime/src/lib/er345_window.h
+--- a/ps2xRuntime/src/lib/er345_window.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er345_window.h	2026-12-13 19:21:20.690251000 -0500
+@@ -0,0 +1,25 @@
++#ifndef ER345_WINDOW_H
++#define ER345_WINDOW_H
++
++// ER-427 (Ringsmith local patch): Windowed, Borderless and Fullscreen, size and monitor. Specification: Ringsmith
++// docs/launcher_design.md section 2.1. All of it runs on the window's own thread but enterIsTaken().
++//
++// PS2X_WINDOW_MODE    windowed, borderless, fullscreen
++// PS2X_WINDOW_SIZE    1280x960 (the picture's area of the window, in pixels)
++// PS2X_WINDOW_MONITOR primary, or the monitor's top-left corner: 1920,0
++// With none of them set the window opens where it always did.
++
++namespace er345_window
++{
++    void beforeInit(); // before InitWindow
++    void open();       // after InitWindow: size and place, then shows the window
++
++    // Once per drawn frame, after EndDrawing. kbmPointer: what ps2_host_kbm::windowFrame() returned; panelOpen: the debug
++    // panel needs the pointer. Returns +1 when the caller should hide the pointer now, -1 to show it, 0 otherwise.
++    int frame(int kbmPointer, bool panelOpen);
++
++    // Any thread: the Enter key went down as Alt+Enter and is not up again, so it is not for the game.
++    bool enterIsTaken();
++}
++
++#endif
+diff -ruN a/ps2xRuntime/src/lib/er345_window_place.h b/ps2xRuntime/src/lib/er345_window_place.h
+--- a/ps2xRuntime/src/lib/er345_window_place.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er345_window_place.h	2026-12-13 19:21:20.698762300 -0500
+@@ -0,0 +1,83 @@
++#ifndef ER345_WINDOW_PLACE_H
++#define ER345_WINDOW_PLACE_H
++
++// ER-427 (Ringsmith local patch): where the window goes. Numbers only: no window, no GLFW, so the offline tests cover it.
++
++#include <algorithm>
++#include <cstddef>
++#include <vector>
++
++namespace er345_window
++{
++    struct Rect
++    {
++        int x = 0, y = 0, w = 0, h = 0;
++        bool operator==(const Rect &) const = default;
++    };
++
++    struct Screen
++    {
++        Rect full; // the whole monitor, in the desktop's pixels
++        Rect work; // without the taskbar
++        bool primary = false;
++    };
++
++    struct Frame // the window's title bar and edges
++    {
++        int left = 0, top = 0, right = 0, bottom = 0;
++    };
++
++    inline int primaryScreen(const std::vector<Screen> &screens)
++    {
++        for (std::size_t i = 0; i < screens.size(); ++i)
++            if (screens[i].primary)
++                return static_cast<int>(i);
++        return screens.empty() ? -1 : 0;
++    }
++
++    inline int screenWithCorner(const std::vector<Screen> &screens, int x, int y)
++    {
++        for (std::size_t i = 0; i < screens.size(); ++i)
++            if (screens[i].full.x == x && screens[i].full.y == y)
++                return static_cast<int>(i);
++        return -1;
++    }
++
++    inline int screenAt(const std::vector<Screen> &screens, int x, int y)
++    {
++        for (std::size_t i = 0; i < screens.size(); ++i)
++        {
++            const Rect &r = screens[i].full;
++            if (x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h)
++                return static_cast<int>(i);
++        }
++        return -1;
++    }
++
++    // The picture's area of a window of w x h in the middle of a monitor's free area. Too large: made smaller in the
++    // same shape until it fits with its frame.
++    inline Rect centred(const Screen &s, int w, int h, const Frame &f)
++    {
++        const int roomW = std::max(1, s.work.w - f.left - f.right);
++        const int roomH = std::max(1, s.work.h - f.top - f.bottom);
++        if (w > roomW || h > roomH)
++        {
++            const long long byWidth = static_cast<long long>(roomW) * h, byHeight = static_cast<long long>(roomH) * w;
++            if (byWidth <= byHeight) // the width is the tighter side
++            {
++                h = static_cast<int>(byWidth / w);
++                w = roomW;
++            }
++            else
++            {
++                w = static_cast<int>(byHeight / h);
++                h = roomH;
++            }
++            w = std::max(1, w);
++            h = std::max(1, h);
++        }
++        return {s.work.x + f.left + (roomW - w) / 2, s.work.y + f.top + (roomH - h) / 2, w, h};
++    }
++}
++
++#endif
+diff -ruN a/ps2xRuntime/src/lib/ps2_host_kbm.cpp b/ps2xRuntime/src/lib/ps2_host_kbm.cpp
+--- a/ps2xRuntime/src/lib/ps2_host_kbm.cpp	2026-12-13 19:21:20.351951400 -0500
++++ b/ps2xRuntime/src/lib/ps2_host_kbm.cpp	2026-12-13 19:21:20.502774400 -0500
+@@ -401,6 +401,11 @@
+         g_uiOpen.store(open);
+     }
+ 
++    bool uiOpen()
++    {
++        return g_uiOpen.load();
++    }
++
+     void wantCapture(bool on)
+     {
+         g_wantCapture.store(on);
+@@ -424,6 +429,7 @@
+     int windowFrame() { return 0; }
+     void stop() {}
+     void setUiOpen(bool) {}
++    bool uiOpen() { return false; }
+     void wantCapture(bool) {}
+     void drain(std::vector<kbm::Event> &) {}
+     kbm::TimeUs now()
+diff -ruN a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp	2026-12-13 19:21:20.351951400 -0500
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp	2026-12-13 19:21:20.534068100 -0500
+@@ -3,6 +3,7 @@
+ #include "runtime/er_free_look.h" // ER-429
+ #include "runtime/ps2_host_kbm.h" // ER-429
+ #include "ps2_host_backend.h"
++#include "er345_window.h" // ER-427
+ #include <cstdlib>
+ #include <cstring>
+ 
+@@ -69,7 +70,7 @@
+             b |= PAD_L2;
+         if (IsKeyDown(KEY_RIGHT_SHIFT))
+             b |= PAD_R2;
+-        if (IsKeyDown(KEY_ENTER))
++        if (IsKeyDown(KEY_ENTER) && !er345_window::enterIsTaken()) // ER-427: not the Enter of Alt+Enter
+             b |= PAD_START;
+         if (IsKeyDown(KEY_TAB))
+             b |= PAD_SELECT;
+@@ -251,7 +252,7 @@
+             clearBit(PAD_L2);
+         if (IsKeyDown(KEY_RIGHT_SHIFT))
+             clearBit(PAD_R2);
+-        if (IsKeyDown(KEY_ENTER))
++        if (IsKeyDown(KEY_ENTER) && !er345_window::enterIsTaken()) // ER-427: not the Enter of Alt+Enter
+             clearBit(PAD_START);
+         if (IsKeyDown(KEY_TAB))
+             clearBit(PAD_SELECT);
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-13 19:21:20.351951400 -0500
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-13 19:21:20.563978600 -0500
+@@ -10,6 +10,7 @@
+ #include "runtime/er347_fps.h" // ER-347 local (Ringsmith)
+ #include "runtime/er_free_look.h" // ER-429 local (Ringsmith): keyboard and mouse
+ #include "runtime/ps2_host_kbm.h"
++#include "er345_window.h" // ER-427 local (Ringsmith): window modes
+ #ifdef PS2X_GS_HARDWARE
+ #include "runtime/gs/gs_gpu_backend.h" // ER-358 local (Ringsmith): the game's default renderer
+ #endif
+@@ -749,9 +750,10 @@
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
+ #else
+         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
++        er345_window::beforeInit();
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+         SetExitKey(KEY_NULL); // ER-429 local: Esc never closes the game (raylib's standard exit key)
+-        SetWindowPosition(1920 + 100, 100); // ER-008 local: secondary monitor
++        er345_window::open(); // ER-427 local: PS2X_WINDOW_*; unset = ER-008's place on the secondary monitor
+         // ER-008 local: muted run. ER-074 local run convenience: PS2X_AUDIO=1 opens the audio device (LuciDin's
+         // driving sessions); muted stays the default.
+         if (const char *a = std::getenv("PS2X_AUDIO"); a != nullptr && a[0] != 0 && a[0] != '0')
+@@ -2480,8 +2482,9 @@
+         }
+         EndDrawing();
+ #if !defined(PLATFORM_VITA)
+-        // ER-429 local: the pointer is held and hidden only while free-look wants it
+-        if (const int pointer = ps2_host_kbm::windowFrame(); pointer > 0)
++        // ER-429 local: the pointer is held and hidden while free-look wants it; ER-427 local: Alt+Enter, and hidden
++        // in Borderless and Fullscreen too
++        if (const int pointer = er345_window::frame(ps2_host_kbm::windowFrame(), ps2_host_kbm::uiOpen()); pointer > 0)
+             HideCursor();
+         else if (pointer < 0)
+             ShowCursor();
+diff -ruN a/ps2xRuntime/src/lib/ringsmith/ini.cpp b/ps2xRuntime/src/lib/ringsmith/ini.cpp
+--- a/ps2xRuntime/src/lib/ringsmith/ini.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/ringsmith/ini.cpp	2026-12-13 19:21:20.739986800 -0500
+@@ -0,0 +1,193 @@
++// Ringsmith launcher (ER-424): see ini.h.
++#include "ini.h"
++
++namespace ringsmith
++{
++std::string trimmed(std::string_view s)
++{
++    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
++    while (!s.empty() && space(s.front()))
++        s.remove_prefix(1);
++    while (!s.empty() && space(s.back()))
++        s.remove_suffix(1);
++    return std::string(s);
++}
++
++std::string lowered(std::string_view s)
++{
++    std::string out(s);
++    for (char &c : out)
++        if (c >= 'A' && c <= 'Z')
++            c = static_cast<char>(c - 'A' + 'a');
++    return out;
++}
++
++bool sameText(std::string_view a, std::string_view b) { return a.size() == b.size() && lowered(a) == lowered(b); }
++
++bool validUtf8(std::string_view s)
++{
++    for (std::size_t i = 0; i < s.size();)
++    {
++        const unsigned c = static_cast<unsigned char>(s[i]);
++        std::size_t n = 0;
++        unsigned cp = 0, least = 0;
++        if (c < 0x80)
++        {
++            ++i;
++            continue;
++        }
++        if ((c & 0xE0) == 0xC0) { n = 1; cp = c & 0x1F; least = 0x80; }
++        else if ((c & 0xF0) == 0xE0) { n = 2; cp = c & 0x0F; least = 0x800; }
++        else if ((c & 0xF8) == 0xF0) { n = 3; cp = c & 0x07; least = 0x10000; }
++        else return false;
++        if (n >= s.size() - i)
++            return false;
++        for (std::size_t k = 1; k <= n; ++k)
++        {
++            const unsigned d = static_cast<unsigned char>(s[i + k]);
++            if ((d & 0xC0) != 0x80)
++                return false;
++            cp = (cp << 6) | (d & 0x3F);
++        }
++        if (cp < least || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
++            return false;
++        i += n + 1;
++    }
++    return true;
++}
++
++bool Ini::parse(std::string_view text, std::string *why)
++{
++    *this = Ini{};
++    const auto bad = [&](const char *reason) { if (why) *why = reason; return false; };
++    if (text.size() > kMaxSettingsBytes)
++        return bad("the file is far too large for a settings file");
++    if (text.find('\0') != std::string_view::npos)
++        return bad("the file is not plain text");
++    if (!validUtf8(text))
++        return bad("the file is not UTF-8 text");
++    if (text.substr(0, 3) == "\xEF\xBB\xBF")
++    {
++        m_bom = true;
++        text.remove_prefix(3);
++    }
++    if (const auto nl = text.find('\n'); nl != std::string_view::npos && nl > 0 && text[nl - 1] == '\r')
++        m_eol = "\r\n";
++    std::string section;
++    int number = 0;
++    while (!text.empty())
++    {
++        const auto nl = text.find('\n');
++        std::string_view raw = text.substr(0, nl);
++        text.remove_prefix(nl == std::string_view::npos ? text.size() : nl + 1);
++        if (!raw.empty() && raw.back() == '\r')
++            raw.remove_suffix(1);
++        ++number;
++        Line line;
++        line.raw = std::string(raw);
++        const std::string t = trimmed(raw);
++        if (!t.empty() && t[0] != ';' && t[0] != '#')
++        {
++            const auto eq = t.find('=');
++            if (t.front() == '[' && t.back() == ']')
++            {
++                section = lowered(trimmed(std::string_view(t).substr(1, t.size() - 2)));
++                line.kind = Kind::Section;
++            }
++            else if (eq != std::string::npos && eq > 0)
++            {
++                line.kind = Kind::Entry;
++                line.key = lowered(trimmed(std::string_view(t).substr(0, eq)));
++                line.value = trimmed(std::string_view(t).substr(eq + 1));
++            }
++            else
++                m_odd.push_back(number);
++        }
++        line.section = section;
++        m_lines.push_back(std::move(line));
++    }
++    return true;
++}
++
++std::string Ini::text() const
++{
++    std::string out = m_bom ? "\xEF\xBB\xBF" : "";
++    for (const Line &l : m_lines)
++        out += l.raw + m_eol;
++    return out;
++}
++
++std::optional<std::string> Ini::get(std::string_view section, std::string_view key) const
++{
++    const std::string s = lowered(section), k = lowered(key);
++    for (auto it = m_lines.rbegin(); it != m_lines.rend(); ++it)
++        if (it->kind == Kind::Entry && it->section == s && it->key == k)
++            return it->value;
++    return std::nullopt;
++}
++
++void Ini::set(std::string_view section, std::string_view key, std::string_view value)
++{
++    const std::string s = lowered(section), k = lowered(key);
++    std::string v = trimmed(value);
++    for (char &c : v) // one line per value, whatever comes in
++        if (c == '\n' || c == '\r' || c == '\0')
++            c = ' ';
++    Line entry;
++    entry.kind = Kind::Entry;
++    entry.section = s;
++    entry.key = k;
++    entry.value = v;
++    entry.raw = std::string(key) + " =" + (v.empty() ? "" : " " + v);
++    for (auto it = m_lines.rbegin(); it != m_lines.rend(); ++it)
++        if (it->kind == Kind::Entry && it->section == s && it->key == k)
++        {
++            if (it->value != v)
++                *it = entry;
++            return;
++        }
++    // behind the section's last setting: a comment after it may belong to the next section
++    std::size_t at = m_lines.size();
++    bool found = false;
++    for (std::size_t i = 0; i < m_lines.size(); ++i)
++        if (m_lines[i].section == s && m_lines[i].kind != Kind::Other)
++        {
++            at = i + 1;
++            found = true;
++        }
++    if (!found)
++    {
++        if (!m_lines.empty() && !trimmed(m_lines.back().raw).empty())
++        {
++            Line blank;
++            blank.section = m_lines.back().section;
++            m_lines.push_back(blank);
++        }
++        Line head;
++        head.kind = Kind::Section;
++        head.section = s;
++        head.raw = "[" + s + "]";
++        m_lines.push_back(head);
++        at = m_lines.size();
++    }
++    m_lines.insert(m_lines.begin() + static_cast<std::ptrdiff_t>(at), entry);
++}
++
++void Ini::comment(std::string_view line)
++{
++    Line l;
++    l.raw = "; " + std::string(line);
++    l.section = m_lines.empty() ? std::string() : m_lines.back().section;
++    m_lines.push_back(l);
++}
++
++std::vector<std::pair<std::string, std::string>> Ini::entries(std::string_view section) const
++{
++    std::vector<std::pair<std::string, std::string>> out;
++    const std::string s = lowered(section);
++    for (const Line &l : m_lines)
++        if (l.kind == Kind::Entry && l.section == s)
++            out.emplace_back(l.key, l.value);
++    return out;
++}
++} // namespace ringsmith
+diff -ruN a/ps2xRuntime/src/lib/ringsmith/ini.h b/ps2xRuntime/src/lib/ringsmith/ini.h
+--- a/ps2xRuntime/src/lib/ringsmith/ini.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/ringsmith/ini.h	2026-12-13 19:21:20.748493800 -0500
+@@ -0,0 +1,47 @@
++// Ringsmith launcher (ER-424): the settings file's text format. One source file for the launcher and the game (ER-427).
++// UTF-8, "[section]", "key = value", whole-line comments with ';' or '#'. Everything the program does not know
++// (comments, unknown keys, odd lines, line ends) is kept when the file is written back. GPL-3.0, as the port.
++#pragma once
++#include <cstddef>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace ringsmith
++{
++constexpr std::size_t kMaxSettingsBytes = 256u * 1024u;
++
++std::string trimmed(std::string_view s);
++std::string lowered(std::string_view s); // ASCII only
++bool sameText(std::string_view a, std::string_view b); // ASCII case ignored
++bool validUtf8(std::string_view s);
++
++class Ini
++{
++public:
++    // False when the text cannot be a settings file (a NUL byte, not UTF-8, over kMaxSettingsBytes); the Ini is then
++    // empty and why says what is wrong.
++    bool parse(std::string_view text, std::string *why = nullptr);
++    std::string text() const;
++
++    // Section and key names ignore ASCII case. A key given twice: the last one counts.
++    std::optional<std::string> get(std::string_view section, std::string_view key) const;
++    void set(std::string_view section, std::string_view key, std::string_view value);
++    void comment(std::string_view line); // appends "; line"
++    std::vector<std::pair<std::string, std::string>> entries(std::string_view section) const;
++    const std::vector<int> &oddLines() const { return m_odd; } // line numbers (from 1) that are none of the three forms
++
++private:
++    enum class Kind { Other, Section, Entry };
++    struct Line
++    {
++        Kind kind = Kind::Other;
++        std::string raw, section, key, value;
++    };
++    std::vector<Line> m_lines;
++    std::vector<int> m_odd;
++    std::string m_eol = "\n";
++    bool m_bom = false;
++};
++} // namespace ringsmith
+diff -ruN a/ps2xRuntime/src/lib/ringsmith/setting_values.cpp b/ps2xRuntime/src/lib/ringsmith/setting_values.cpp
+--- a/ps2xRuntime/src/lib/ringsmith/setting_values.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/ringsmith/setting_values.cpp	2026-12-13 19:21:20.749493900 -0500
+@@ -0,0 +1,94 @@
++// Ringsmith: see setting_values.h.
++#include "setting_values.h"
++
++#include "ini.h"
++
++#include <charconv>
++#include <vector>
++
++namespace ringsmith
++{
++namespace
++{
++std::vector<std::string_view> split(std::string_view s)
++{
++    std::vector<std::string_view> out;
++    while (true)
++    {
++        const auto bar = s.find('|');
++        out.push_back(s.substr(0, bar));
++        if (bar == std::string_view::npos)
++            return out;
++        s.remove_prefix(bar + 1);
++    }
++}
++} // namespace
++
++std::optional<int> wholeNumber(std::string_view s)
++{
++    int v = 0;
++    const auto r = std::from_chars(s.data(), s.data() + s.size(), v);
++    if (s.empty() || r.ec != std::errc{} || r.ptr != s.data() + s.size())
++        return std::nullopt;
++    return v;
++}
++
++std::optional<std::pair<int, int>> twoNumbers(std::string_view s, char between)
++{
++    const auto at = s.find(between);
++    if (at == std::string_view::npos)
++        return std::nullopt;
++    const auto a = wholeNumber(trimmed(s.substr(0, at))), b = wholeNumber(trimmed(s.substr(at + 1)));
++    if (!a || !b)
++        return std::nullopt;
++    return std::pair{*a, *b};
++}
++
++std::optional<std::string> normalized(const Setting &s, std::string_view given)
++{
++    const std::string v = trimmed(given), low = lowered(v);
++    switch (s.type)
++    {
++    case Type::Switch:
++        if (low == "on" || low == "yes" || low == "true" || low == "1")
++            return "on";
++        if (low == "off" || low == "no" || low == "false" || low == "0")
++            return "off";
++        return std::nullopt;
++    case Type::Choice:
++        for (const auto c : split(s.choices))
++            if (low == c)
++                return low;
++        return std::nullopt;
++    case Type::Number:
++    {
++        const auto limits = split(s.choices);
++        const auto n = wholeNumber(v);
++        if (!n || *n < *wholeNumber(limits[0]) || *n > *wholeNumber(limits[1]))
++            return std::nullopt;
++        return std::to_string(*n);
++    }
++    case Type::Size:
++    {
++        const auto n = twoNumbers(low, 'x');
++        if (!n || n->first < 320 || n->second < 224 || n->first > 16384 || n->second > 16384)
++            return std::nullopt;
++        return std::to_string(n->first) + "x" + std::to_string(n->second);
++    }
++    case Type::Monitor:
++    {
++        if (low == "primary")
++            return low;
++        const auto n = twoNumbers(low, ',');
++        if (!n)
++            return std::nullopt;
++        return std::to_string(n->first) + "," + std::to_string(n->second);
++    }
++    case Type::Text:
++        if (v.empty())
++            return std::nullopt;
++        return v;
++    }
++    return std::nullopt;
++}
++} // namespace ringsmith
+diff -ruN a/ps2xRuntime/src/lib/ringsmith/setting_values.h b/ps2xRuntime/src/lib/ringsmith/setting_values.h
+--- a/ps2xRuntime/src/lib/ringsmith/setting_values.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/ringsmith/setting_values.h	2026-12-13 19:21:20.750494400 -0500
+@@ -0,0 +1,29 @@
++// Ringsmith: what one setting is and which values it takes. One source file for the launcher and the game (ER-427): the
++// game's copies of this file and of ini.* (src/lib/ringsmith in its patch) have the same bytes. GPL-3.0, as the port.
++#pragma once
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++
++namespace ringsmith
++{
++enum class Type { Switch, Choice, Number, Size, Monitor, Text };
++
++struct Setting
++{
++    const char *section, *key;
++    Type type;
++    const char *variable;  // the environment variable that sets it and always wins; "" = none
++    const char *builtIn;   // what the game does when nothing is set (as shipped / as today)
++    const char *firstRun;  // what the launcher writes into a new file
++    const char *choices;   // Choice: "a|b|c"; Number: "low|high"
++};
++
++// The value in its one written form ("ON" -> "on"), or nothing when it is not a value of this setting.
++std::optional<std::string> normalized(const Setting &s, std::string_view value);
++
++std::optional<int> wholeNumber(std::string_view s);
++// "AxB" or "A,B"
++std::optional<std::pair<int, int>> twoNumbers(std::string_view s, char between);
++} // namespace ringsmith
+diff -ruN a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
+--- a/ps2xRuntime/src/main.cpp	2026-12-13 19:21:20.352951300 -0500
++++ b/ps2xRuntime/src/main.cpp	2026-12-13 19:21:20.595012500 -0500
+@@ -1,5 +1,6 @@
+ #include "ps2_runtime.h"
+ #include "games_database.h"
++#include "lib/er345_settings.h" // ER-427 local (Ringsmith)
+ #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+ #include "ps2_debug_panel.h"
+ #endif
+@@ -140,13 +141,18 @@
+         return result;
+     }
+ 
+-    std::filesystem::path getExecutablePath(int argc, char *argv[])
++    std::filesystem::path getExecutablePath(int argc, char *argv[], const std::filesystem::path &fromSettings)
+     {
+         if (argc >= 2 && argv[1] && argv[1][0] != '\0')
+         {
+             std::cout << "Using argv boot path" << std::endl;
+             return std::filesystem::path(argv[1]);
+         }
++        if (!fromSettings.empty()) // ER-427 local: started without arguments
++        {
++            std::cout << "Using the game files named in the settings file" << std::endl;
++            return fromSettings;
++        }
+ #if defined(PS2X_DEFAULT_BOOT_ELF)
+         std::cout << "Using default boot file" << std::endl;
+         const std::filesystem::path configuredPath = std::filesystem::path(PS2X_DEFAULT_BOOT_ELF);
+@@ -173,7 +179,9 @@
+ 
+     try
+     {
+-        std::filesystem::path pathObj = getExecutablePath(argc, argv);
++        // ER-427 local: ringsmith.ini, before anything reads a PS2X_ variable
++        const std::filesystem::path fromSettings = er345_settings::load(argc >= 2);
++        std::filesystem::path pathObj = getExecutablePath(argc, argv, fromSettings);
+ 
+         std::string filePathStr = pathObj.string();
+         std::string elfName = pathObj.filename().string();

@@ -142,6 +142,18 @@ and the window title (`Eternal Ring | Hardware (HF) | 60 FPS (VBlank 60)`) name 
 The offline tools (`er142_gs_replay`, `er276_gs_fuzz`) keep Software as their default, so they never start GPU work
 unless asked. The live-run script `tools/recomp/run_live.ps1` takes `-Renderer software` and `-Arith sf`.
 
+## Window settings and the settings file (ER-427, Sun 13 Dec 2026)
+
+| Environment variable | Value | Effect |
+|---|---|---|
+| `PS2X_WINDOW_MODE` | `windowed` / `borderless` / `fullscreen` | Alt+Enter switches while playing |
+| `PS2X_WINDOW_SIZE` | `1280x960` | the picture's area of the window, in pixels; made smaller if it does not fit |
+| `PS2X_WINDOW_MONITOR` | `primary`, or a monitor's top-left corner, `1920,0` | centred there |
+| `PS2X_SETTINGS` | a file | reads this `ringsmith.ini` (the launcher sets it) |
+
+With none of them set the window opens at (2020, 100), or in the middle of the main monitor when no monitor is there. A
+variable wins over the file. The game looks for `ringsmith.ini` beside itself only when it is started without arguments.
+
 ## Sound settings (ER-384, Sat 12 Dec 2026)
 
 Movies have sound (`docs/sound_design.md`, S1); voice lines, music and effects are still to come. Sound is off unless asked

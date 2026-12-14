@@ -8236,6 +8236,80 @@ S4's hand-over, with the captures' contents and timings: `ER-386_for_S4_ER-387.m
 - Outside git, `C:\rs\recomp\work_er386\`: `base\` (the files before), `scripts\` (edits, `cap.py`, `bankcmp.py`, `kons.py`, `usage.py`, `replay_pcm.py`,
   `cost2.py`, the test module's assembler `mkirx.py`, the temporary key presser `er386_keys.py`, not in the patch), `cap\` and `wav\` (disc audio), `logs\`.
 
+## 72. ER-427: window modes and the settings file in the game (Sun 13 - Mon 14 Dec 2026)
+
+Written by ER-427 (Opus 5.5, medium, Ultracode off), Sun 13 Dec 2026, from 19:03 Eastern. Specification:
+`docs/launcher_design.md` 2.1 and 3 (ER-345), its card W1. Patch 55, `patches/er345_window_settings.patch`.
+
+**Short answer: the game opens Windowed, Borderless or Fullscreen, on the monitor and in the size asked for, and
+Alt+Enter switches while playing; it reads `ringsmith.ini`.** With nothing set it opens where it always did, with the same
+start-up log. LuciDin ran every mode on
+both monitors on Sun 13 Dec: "All looked right".
+
+### 72.1 How it is built
+
+| Part | File (in the tree's `ps2xRuntime/src/lib`) | What it does |
+|---|---|---|
+| Window | `er345_window.h` / `.cpp` | the three modes through GLFW, size, monitor, Alt+Enter, a monitor that goes away, the pointer, the screen kept on |
+| Placing | `er345_window_place.h` | numbers only: which monitor, centred, made smaller to fit |
+| Settings | `er345_settings.h` / `.cpp` | finds the file, puts its good values into the variables that are not set; `file()` gives ER-430 the key bindings |
+| Shared with the launcher | `ringsmith/ini.*`, `ringsmith/setting_values.*` | the same bytes as `tools/launcher/src/core`; `setting_values.*` was cut out of the launcher's `settings.*` for this |
+| Changed | `main.cpp`, `ps2_runtime.cpp`, `ps2_pad.cpp`, `ps2_host_kbm.*`, `CMakeLists.txt` | the reader runs first in `main`; three hooks at the window; the Enter of Alt+Enter is not START; a getter for "the F1 panel is open" |
+
+| Variable | Values | File key |
+|---|---|---|
+| `PS2X_WINDOW_MODE` | `windowed`, `borderless`, `fullscreen` | `[window] mode` |
+| `PS2X_WINDOW_SIZE` | `1280x960`: the picture's area in pixels; too large = made smaller in the same shape | `[window] size` |
+| `PS2X_WINDOW_MONITOR` | `primary`, or the monitor's top-left corner, `1920,0` | `[window] monitor` |
+| `PS2X_SETTINGS` | the settings file | |
+
+As soon as one of the three window variables is set, the others count as `windowed`, `640x448`, `primary`.
+
+### 72.2 What to know
+
+- **The file is read in two cases only**: `PS2X_SETTINGS` names it, or the program is started without arguments (then the one
+  beside the program, with the game's folder from `[game] files`). `run_live.ps1` also clears `PS2X_SETTINGS` and the window
+  variables.
+- **The game's list holds only what the game uses.** The launcher shows a setting when its variable's name is in the exe, so
+  a name listed too early would put a dead control on the page. ER-428 and ER-389 add theirs when they work.
+- **raylib is not told of the mode.** With its own full-screen flag set its size callback stops, and the presenter would draw
+  at the old size.
+- Alt+Enter from the window goes to the monitor the window is on, and back to the same place and size. Nothing is saved.
+- Fullscreen is the desktop's own mode, and minimises when it loses the focus; Borderless stays. Neither has a close button:
+  Alt+F4.
+- The pointer is hidden in both full modes while the window is in front and the F1 panel is closed.
+- With a window setting given, Windows does not turn the screen off while the game is not minimised. Without one that stays as
+  it was, except in Fullscreen, where GLFW does it.
+
+### 72.3 Proof
+
+| Check | Result |
+|---|---|
+| Offline tests (`tools/recomp/er345_tests.cpp`, the tree's own sources; the parser compared with the launcher's byte for byte) | 6,927 checks, 0 failed: the launcher's first file, bad, empty, newer, broken, locked and missing files, a variable against the file, a path given = no file looked for, placing for 6,700 sizes |
+| The launcher's own tests after the split | 472 checks, 0 failed |
+| Automatic runs on an invisible Windows desktop (Software, no input, `deskrun.py`) | each mode on each monitor: outer and inner place, frame, topmost flag as designed; Alt+Enter there and back three times; 1440 x 1080 becomes 1324 x 993 on a 1080 line monitor; 144 Hz kept in Fullscreen |
+| Nothing set, 40 s, against the exe before (patches 1-52 and 56) | the window at 2012,69 (picture at 2020,100) in both; stdout and stderr equal but for times and the two function places of the `[kbm]` line; 59.9 FPS in both |
+| `ringsmith.ini` beside the exe | started by path: not seen, window as always; without arguments: read, the game starts from its folder; a variable beats it |
+| Without arguments and without a file | one line names the place looked at, then the message of always |
+| The launcher with this exe | Window, Window size and Monitor appear by themselves |
+| Live run L1 (LuciDin, Hardware, 20:08:53 to 20:23:42, free-look on, the exe of 19:11 = this patch) | window and Borderless, then Fullscreen at 144 Hz on the second monitor; Borderless, then Fullscreen at 180 Hz on the main one: every place and size in the log as designed, 9 switches with Alt+Enter; on Alt+Tab Borderless stays, Fullscreen minimises and comes back; the pointer was held and let go 45 times, also after Alt+Tab, in the window, Borderless and Fullscreen; 60 FPS (median) in starts 1 to 3; no GPU fault. LuciDin: "All looked right" (asked about flashes, places, the pointer, clicks and mouse look) |
+
+### 72.4 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: a monitor unplugged while playing (the code is there, no run); the start without a second monitor (the
+  choice of place is tested offline only); monitors with different scaling; `PS2X_KBM=old` with Alt+Enter; a screen that
+  stays on for hours with a pad only; trees 2 and 3 (the patch applies there in a dry run).
+- **Not covered by the live run**: free-look in Fullscreen on the main monitor (start 4 was 9 seconds at the start of the game); free-look off in a full mode: the hidden pointer is then not held (by design), so a click could land on the other monitor.
+- **Unofficial**: every name in the new files, `PS2X_WINDOW_*`, `PS2X_SETTINGS`, the run tags.
+
+### 72.5 Files
+
+- Recomp: this section, `patches/er345_window_settings.patch` and its row, `README.md` ("Window settings"), `docs/controls.md`,
+  `docs/launcher_design.md` (2.1, 5), `tools/launcher` (`setting_values.*`, `settings.*`, `CMakeLists.txt`, `README.md`),
+  `tools/recomp/er345_tests.cpp`, `build_er345_tests.bat`, `run_live.ps1`.
+- Outside git: `C:\rs\recomp\work_er427` (`scripts\deskrun.py` = the game on an invisible desktop, `batch1.sh`, `live.ps1`,
+  `make_patch55.sh`; `boot` = hard links to the game files with empty cards of its own).
+
 ## 74. ER-435: looking up and down to 85 degrees, an option (Sat 12 Dec 2026)
 
 Written by ER-435 (Opus 5.5, high, Ultracode off; in ER-429's session), Sat 12 Dec 2026, from 16:41 Eastern. Specification:

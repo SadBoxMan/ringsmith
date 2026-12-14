@@ -37,6 +37,8 @@ port knows which applies. Keys are taken by their position, so W A S D stays in 
 * **Changing rings restarts the charge**, as on the PS2.
 * **Cross on a pad** still walks slowly and acts, as shipped; on the keyboard the two are split (Shift and E).
 * **Esc never closes the game.** It closes by its window button or Alt+F4.
+* **Alt+Enter** switches between the window and Borderless or Fullscreen (the one used last); it is never START. In both
+  the pointer is hidden (ER-427).
 * F1 (debug panel), F9 (capture) and F12 (screenshot) stay as they were. With Alt or a Windows key held no key reaches
   the game.
 * **A key or click held while the context changes counts as released** until it is pressed again, so the click that ends

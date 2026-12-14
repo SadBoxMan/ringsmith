@@ -60,6 +60,8 @@ Remove-Item Env:PS2X_GS_HW_HFRASTER, Env:PS2X_GS_HW_SPVDIR, Env:PS2X_GS_HW_SPVDI
 if ($HfRaster) { $env:PS2X_GS_HW_HFRASTER = $HfRaster }
 Remove-Item Env:PS2X_GS_HW_DRYRUN, Env:PS2X_GS_HW_TIMING, Env:PS2X_GS_HW_PASSLOG, Env:PS2X_GS_HW_FORCE_SELFTEST_FAIL, Env:PS2X_GS_HW_DRAW -ErrorAction SilentlyContinue
 Remove-Item Env:PS2X_GS_RASTER, Env:PS2X_GS_PRESENT, Env:PS2X_VU1_RECOMP, Env:PS2X_VU1_CAPTURE, Env:PS2X_GS_CAPTURE_AT -ErrorAction SilentlyContinue
+# ER-427: the place and size of always, and no settings file, whatever this shell has set
+Remove-Item Env:PS2X_SETTINGS, Env:PS2X_WINDOW_MODE, Env:PS2X_WINDOW_SIZE, Env:PS2X_WINDOW_MONITOR -ErrorAction SilentlyContinue
 if ($Mc0) { $env:PS2X_MC0_IMPORT = $Mc0 } else { Remove-Item Env:PS2X_MC0_IMPORT -ErrorAction SilentlyContinue }
 if ($Mc1) { $env:PS2X_MC1_IMPORT = $Mc1 } else { Remove-Item Env:PS2X_MC1_IMPORT -ErrorAction SilentlyContinue }
 $stderrLog = Join-Path $logDir "${Tag}_stderr.txt"

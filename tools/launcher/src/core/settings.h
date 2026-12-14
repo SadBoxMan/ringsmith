@@ -2,6 +2,7 @@
 // (docs/launcher_design.md section 3). GPL-3.0, as the port.
 #pragma once
 #include "ini.h"
+#include "setting_values.h"
 
 #include <filesystem>
 #include <functional>
@@ -11,23 +12,8 @@ namespace ringsmith
 {
 constexpr int kSettingsVersion = 1;
 
-enum class Type { Switch, Choice, Number, Size, Monitor, Text };
-
-struct Setting
-{
-    const char *section, *key;
-    Type type;
-    const char *variable;  // the environment variable that sets it and always wins; "" = none
-    const char *builtIn;   // what the game does when nothing is set (as shipped / as today)
-    const char *firstRun;  // what the launcher writes into a new file
-    const char *choices;   // Choice: "a|b|c"; Number: "low|high"
-};
-
 std::span<const Setting> allSettings();
 const Setting *findSetting(std::string_view section, std::string_view key);
-
-// The value in its one written form ("ON" -> "on"), or nothing when it is not a value of this setting.
-std::optional<std::string> normalized(const Setting &s, std::string_view value);
 
 enum class FileState
 {

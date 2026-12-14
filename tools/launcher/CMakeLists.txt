@@ -21,7 +21,7 @@ target_link_libraries(imgui PUBLIC raylib)
 add_compile_options(/W4 /WX /utf-8 /permissive- /MP4)
 add_compile_definitions(UNICODE _UNICODE)
 
-add_library(ringsmith_core STATIC src/core/ini.cpp src/core/settings.cpp src/core/gamefiles.cpp src/core/run.cpp
+add_library(ringsmith_core STATIC src/core/ini.cpp src/core/setting_values.cpp src/core/settings.cpp src/core/gamefiles.cpp src/core/run.cpp
     src/core/theme.cpp src/core/view.cpp src/core/extract.cpp)
 
 add_executable(ringsmith_watch WIN32 src/watch/main.cpp)

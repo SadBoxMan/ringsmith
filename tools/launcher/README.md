@@ -7,7 +7,8 @@ Design and LuciDin's decisions: `docs/launcher_design.md`. Licence: GPL-3.0, as 
 
 | Part | What | State |
 |---|---|---|
-| `src/core/ini.*` | the settings file's text: reads it, changes values in place, keeps everything else | ER-424. The game will use the same file (ER-427) |
+| `src/core/ini.*` | the settings file's text: reads it, changes values in place, keeps everything else | ER-424. The game has the same file (patch 55, ER-427) |
+| `src/core/setting_values.*` | what one setting is and which values it takes; the game has the same file | ER-427 |
 | `src/core/settings.*` | the list of settings, their values, variables and defaults; odd, broken and newer files | ER-424 |
 | `src/core/gamefiles.*` | is this the player's complete US copy? Sizes, one SHA-1, disc drives | ER-424 |
 | `src/core/run.*` | starts the game with a log, judges how it ended, keeps the crash list | ER-424 |
@@ -33,7 +34,9 @@ Read-only checks on real files:
 - `launcher_tests.exe --extract <iso or drive> <folder>`: the copy, without the window.
 - `launcher_tests.exe --judge <log> <exit code>`: what the crash check says about a game log.
 
-**Adding a setting:** one line in `kSettings` (`settings.cpp`), one in `kWords` (`view.cpp`). The switches the game reads before `main` can never be
+**Adding a setting:** one line in `kSettings` (`settings.cpp`), one in `kWords` (`view.cpp`), one in the game's own list
+(`er345_settings.cpp`, patch 55), there only once the game uses it. A change to `ini.*` or `setting_values.*` goes into the
+game's copy too (`tools/recomp/build_er345_tests.bat` compares them). The switches the game reads before `main` can never be
 settings; the test names them.
 
 **Looking at the layout without a visible window:** `ringsmith_launcher.exe --settings <file> --shot <png> <page number>`

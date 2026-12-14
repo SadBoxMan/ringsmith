@@ -2,7 +2,6 @@
 #include "settings.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 
@@ -26,8 +25,8 @@ namespace
 {
 // Variables read before main() starts (PS2X_SPEEDUPS, PS2X_XGKICK_PATH, PS2X_VIF1_UNPACK, PS2X_VU1_BULK,
 // PS2X_VU1_CAPTURE) must never be added here: the game reads this file too late for them.
-// The PS2X_WINDOW_*, PS2X_ASPECT, PS2X_FILTER, PS2X_VSYNC (ER-427, ER-428) and PS2X_VOLUME (ER-389) variables are
-// not in the game yet; it ignores them until then.
+// PS2X_ASPECT, PS2X_FILTER, PS2X_VSYNC (ER-428) and PS2X_VOLUME (ER-389) are not in the game yet; it ignores them until
+// then. The game has its own, shorter list (er345_settings.cpp, patch 55): a new setting goes into both.
 constexpr Setting kSettings[] = {
     {"game", "files", Type::Text, "", "", "", ""},
     {"game", "program", Type::Text, "", "ps2EntryRunner.exe", "ps2EntryRunner.exe", ""},
@@ -47,40 +46,6 @@ constexpr Setting kSettings[] = {
     {"advanced", "hw_arith", Type::Choice, "PS2X_GS_HW_ARITH", "hf", "hf", "hf|sf"},
     {"advanced", "gpu", Type::Choice, "PS2X_GS_HW_DEVICE", "auto", "auto", "auto|0|1|2|3|4|5|6|7"},
 };
-
-std::vector<std::string_view> split(std::string_view s)
-{
-    std::vector<std::string_view> out;
-    while (true)
-    {
-        const auto bar = s.find('|');
-        out.push_back(s.substr(0, bar));
-        if (bar == std::string_view::npos)
-            return out;
-        s.remove_prefix(bar + 1);
-    }
-}
-
-std::optional<int> number(std::string_view s)
-{
-    int v = 0;
-    const auto r = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (s.empty() || r.ec != std::errc{} || r.ptr != s.data() + s.size())
-        return std::nullopt;
-    return v;
-}
-
-// "AxB" or "A,B"
-std::optional<std::pair<int, int>> twoNumbers(std::string_view s, char between)
-{
-    const auto at = s.find(between);
-    if (at == std::string_view::npos)
-        return std::nullopt;
-    const auto a = number(trimmed(s.substr(0, at))), b = number(trimmed(s.substr(at + 1)));
-    if (!a || !b)
-        return std::nullopt;
-    return std::pair{*a, *b};
-}
 } // namespace
 
 std::span<const Setting> allSettings() { return kSettings; }
@@ -91,54 +56,6 @@ const Setting *findSetting(std::string_view section, std::string_view key)
         if (sameText(section, s.section) && sameText(key, s.key))
             return &s;
     return nullptr;
-}
-
-std::optional<std::string> normalized(const Setting &s, std::string_view given)
-{
-    const std::string v = trimmed(given), low = lowered(v);
-    switch (s.type)
-    {
-    case Type::Switch:
-        if (low == "on" || low == "yes" || low == "true" || low == "1")
-            return "on";
-        if (low == "off" || low == "no" || low == "false" || low == "0")
-            return "off";
-        return std::nullopt;
-    case Type::Choice:
-        for (const auto c : split(s.choices))
-            if (low == c)
-                return low;
-        return std::nullopt;
-    case Type::Number:
-    {
-        const auto limits = split(s.choices);
-        const auto n = number(v);
-        if (!n || *n < *number(limits[0]) || *n > *number(limits[1]))
-            return std::nullopt;
-        return std::to_string(*n);
-    }
-    case Type::Size:
-    {
-        const auto n = twoNumbers(low, 'x');
-        if (!n || n->first < 320 || n->second < 224 || n->first > 16384 || n->second > 16384)
-            return std::nullopt;
-        return std::to_string(n->first) + "x" + std::to_string(n->second);
-    }
-    case Type::Monitor:
-    {
-        if (low == "primary")
-            return low;
-        const auto n = twoNumbers(low, ',');
-        if (!n)
-            return std::nullopt;
-        return std::to_string(n->first) + "," + std::to_string(n->second);
-    }
-    case Type::Text:
-        if (v.empty())
-            return std::nullopt;
-        return v;
-    }
-    return std::nullopt;
 }
 
 Environment processEnvironment()
@@ -288,7 +205,7 @@ void Settings::check()
     m_version = kSettingsVersion;
     if (const auto v = m_ini.get("file", "version"))
     {
-        const auto n = number(*v);
+        const auto n = wholeNumber(*v);
         if (n && *n >= 1)
             m_version = *n;
         else
