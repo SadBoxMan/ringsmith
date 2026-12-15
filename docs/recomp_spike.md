@@ -8684,3 +8684,104 @@ Hardware renderer, sound chip on, the same build with and without `PS2X_VOICE_LI
 - Outside git, `C:\rs\recomp\work_er385\`: `base\` (the files before), `scripts\` (the edits `apply*.py`, `proof_voice.py`, `q.ps1` (a run when the PC is quiet), `hw.ps1`, `run.ps1`; the
   temporary key presser `er385_keys.py`, not in the patch), `voice_tool\` (`voice_lines`), `boot\`, `boot_npc\` (boot folders with copies of saves), `cap\` and `wav\` (**disc audio**),
   `p2s\` (the memory of LuciDin's save states), `docs\ER-385_for_S5_ER-388.md` (the hand-over for the reverb).
+
+## 79. ER-445: the wide view (16:9), first prototype (Mon 14 - Tue 15 Dec 2026)
+
+Written by ER-445 (Opus 5.5, medium, Ultracode off), Mon 14 Dec 2026, from 13:58 Eastern. Specification:
+`docs/widescreen_design.md` (ER-434), its card WS1. Patch 62, `patches/er434_wide_view.patch`.
+
+**Short answer: with `PS2X_WIDE=16:9` the game draws a true 16:9 view: the same height, 80 degrees across instead of 64, nothing bare
+at the sides, at the same frame rate; where it was already slow (looking down in the Worshipping Area) a frame takes 9 % longer.** With
+nothing set the game is as before. LuciDin, after two live walks: "Looked right" (the opening cutscene) and "All looked right".
+
+### 79.1 How it is built
+
+| Part | File (in the tree's `ps2xRuntime/src/lib`) | What it does |
+|---|---|---|
+| Hooks | `er434_wide.h` / `.cpp` (new) | three small functions in front of the game's, put into the function table as free-look does |
+| Shape | `er345_picture_place.h`, `er345_picture.h` / `.cpp` | one more `Shape`, `Wide` = 16:9; the wide view decides the shape, whatever `PS2X_ASPECT` says |
+| Changed | `er345_settings.cpp` (the list), `ps2_runtime.cpp` (2 lines), `CMakeLists.txt` (1) | |
+
+| Hook (design, section 4) | The game's function | What ours does |
+|---|---|---|
+| H1 | `func_001D7B18`, called twice at the start | x scale x 3/4, then the game's: the matrix `D_001FF100` begins with 384.0 instead of 512.0, `D_001FF140` with 15.36 instead of 20.48 |
+| H2 | `func_001BF260` (an event zooms) | the game's, then the matrix's first number x 3/4. A log line names each new zoom |
+| H3 | `func_0012C098` (an enemy asks whether a point is near the picture's centre) | the limit from side to side x 3/4 (80 -> 60, 300 -> 225), then the game's |
+
+| Variable | Values | File key |
+|---|---|---|
+| `PS2X_WIDE` | `16:9`, `off` (as unset) | `[video] wide_view` |
+
+Tests only, with the wide view on: `PS2X_WIDE_TEST=keys` (F5 changes between the wide view and the game's own at 4:3),
+`PS2X_WIDE_TEST=<seconds>` (it changes by itself that often). Both work only while the player can walk; they put a fourth function
+in front of `func_00119FE0`, and the exact matrix values come back.
+
+### 79.2 What to know
+
+- The hooks change numbers before or after the game's own functions; those run unchanged, and no generated file is touched.
+- H3 may be interrupted by the scheduler: the limit is read before the first place where that can happen.
+- Windowed with no size given, the window is still 640 x 448 and the wide picture 640 x 360 in it.
+- **Still stretched in this prototype** (the design's H5 is not small): title, logos, movies, memory card screens, by a third in width.
+- **Still a third too wide** until ER-446: everything 2D (HUD, text, menus).
+
+### 79.3 Proof
+
+| Check | Result |
+|---|---|
+| Offline, against the game's own generated functions (`tools/recomp/er434_wide_tests.cpp`) | 601,168 checks, 0 failed: nothing set = nothing replaced; the first matrix 384.0 / 256.0, every other number of both as shipped; zooms; F5 gives the exact old values back |
+| The enemy rule in the same test | 255,626 points on a grid to twice the limits, seven depths, both limit pairs: 130 differ, all within a third of a pixel past the right limit (the game cuts to whole pixels); the same answers when the scheduler interrupts inside it |
+| Picture places, settings (`er345_picture_tests.cpp`, `er345_tests.cpp`) | 174,979 and 6,939 checks, 0 failed |
+| Nothing set, and `PS2X_WIDE=off`, 40 s each on a hidden desktop (Software), against the same tree without this patch | same window; stdout and stderr equal but for times, the `[fps]` lines and the two function places of the `[kbm]` line; 60.0 FPS (median) in all three |
+| Wide, in the game | the log's matrix lines: 384 and 15.36 |
+| GS captures at the start of the bridge (Worshipping Area), Hardware, wide and 4:3, level and 57 degrees down | **0 pixels without an opaque triangle**, in the outer 80 columns of each side and in the middle (`holes_wide.py`: ER-434's count, colours only); the picture shows posts and planks in their old shape and more cliff on both sides |
+| Replays of those and of two captures of four frames | all six: end VRAM Hardware = Software |
+| Live run | LuciDin, Hardware, Borderless 1920 x 1080 on the second monitor, sound on, vsync on, F5 at hand. L1 (Tue 15 Dec, 12:55-13:02): the opening cutscene, 28 changes with F5, 60 FPS; no event zoom in it. L2 (13:03-13:07): 4.5 minutes of walking, 16 changes, 60 FPS but for 16 of 272 seconds; no GPU fault, no capture taken. LuciDin: "Looked right", "All looked right" (asked about the edges, the arm, sky and water). Which places L2 reached was not said |
+
+### 79.4 Cost
+
+The view changed by itself every 5 s on one spot (`PS2X_WIDE_TEST=5`), automatic runs, Hardware, hidden desktop; medians of whole
+seconds, those with a change in them and the one after left out.
+
+| Spot | Seconds each | FPS, 4:3 / wide | Game CPU ms | GS thread ms |
+|---|---|---|---|---|
+| Worshipping Area, start of the bridge, level | 12 | 60.0 / 60.0 | 2.78 / 2.90 | 2.04 / 2.08 |
+| the same, 57 degrees down | 16 | 11.6 / 10.7 (85.8 / 93.5 ms a frame, **+9 %**) | 2.70 / 2.79 | 2.01 / 2.11 |
+| card 2, save 6 (a heavier view) | 21 | 60.0 / 60.0 | 8.59 / 8.73 | 4.36 / 4.35 |
+
+GPU ms by replay (the command profile's sum, the lowest of three interleaved rounds):
+
+| Capture | 4:3 | wide |
+|---|---|---|
+| level, one frame | 2.38 | 2.37 |
+| 57 degrees down, four frames, per frame | 68.0 | 77.3 |
+
+- The wide view costs about 0.1 ms of game CPU and, where the GPU is not the limit, nothing that can be seen.
+- **Looking down there is slow with and without it** (spike 74.3; ER-444), and a little slower wide. For ER-444: 97 % of that time is one command
+  kind, `gs_draw` (2.1 ms each), and it is **not in every frame**: 64 commands in one of the single frames and none in the other, 128 and
+  136 in the two captures of four frames. So a capture of one frame can miss it.
+
+### 79.5 What looks wrong at the sides (for ER-446 and ER-447)
+
+Nothing was seen wrong by LuciDin in the opening cutscene and in L2. Known and as designed, for ER-446:
+
+- HUD, text, menus: a third too wide (H4).
+- Title, logos, movies, memory card screens: stretched by a third (H5).
+- Screen-space sparkles fill the whole width (design 5).
+
+For ER-447's tour: the places L2 did not reach or LuciDin did not name; an event zoom (none came: no `[wide] event zoom` line); the enemies
+with behaviour 31 or 41; near walls at the far sides; cutscenes with people waiting outside the old picture.
+
+### 79.6 Not verified / Unconfirmed / Unofficial
+
+- **Unconfirmed**: which enemies use the rule of H3 (behaviours 31 and 41 of the table `D_00330080`; only 31 takes the 80-pixel
+  question); which events zoom.
+- **Not verified**: an event zoom in the game (none came in the runs); an enemy using the H3 rule live; the places of L2 by name; the game thread at the 14 to 15 ms of spike 66.5 (save 6 needed that in ER-435's runs on a busier PC and 8.6 here);
+  other cards than the RTX 3050; trees 2 and 3; shapes other than 16:9.
+- **Unofficial**: every name in the new files, `PS2X_WIDE`, `PS2X_WIDE_TEST`, `wide_view`, the run tags.
+
+### 79.7 Files
+
+- Recomp: this section, `patches/er434_wide_view.patch` and its row, `README.md` ("Picture settings"), `docs/controls.md` (F5),
+  `docs/widescreen_design.md` (the state line), `tools/recomp/er434_wide_tests.cpp`, `build_er434_wide_tests.bat`,
+  `er345_tests.cpp`, `er345_picture_tests.cpp`, `run_live.ps1` (clears the picture variables).
+- Outside git: `C:\rs\recomp\work_er445` (`scripts\deskrun.py`, `batch1.sh`, `batch2.sh`, `rep.py`, `ab.py`, `mkhold.py`, `holes_wide.py`, `live.ps1`; `logs`, `shots`).

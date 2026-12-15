@@ -40,7 +40,8 @@ port knows which applies. Keys are taken by their position, so W A S D stays in 
 * **Alt+Enter** switches between the window and Borderless or Fullscreen (the one used last); it is never START. In both
   the pointer is hidden (ER-427).
 * For tests only, with `PS2X_PICTURE_KEYS=1`: F6 the next picture shape, F7 the next filter, F8 vsync: on, on without the wait
-  for the monitor, off (ER-428).
+  for the monitor, off (ER-428). With `PS2X_WIDE=16:9` and `PS2X_WIDE_TEST=keys`: F5 changes between the wide view and the game's
+  own 4:3 view while walking (ER-445).
 * F1 (debug panel), F9 (capture) and F12 (screenshot) stay as they were. With Alt or a Windows key held no key reaches
   the game.
 * **A key or click held while the context changes counts as released** until it is pressed again, so the click that ends

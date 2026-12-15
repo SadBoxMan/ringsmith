@@ -9,6 +9,8 @@ or general knowledge that no run has tested. `func_...` and `D_...` are the game
 `rt` = `ps2xRuntime\src\lib\ps2_runtime.cpp` in `C:\rs\recomp\game_build`,
 line numbers as of patch 57 (ER-427 is changing that file now).
 
+**State (Tue 15 Dec 2026):** card WS1 is built: ER-445, patch 62, `PS2X_WIDE=16:9` (spike 79). WS2 to WS4 are open.
+
 ## 0. Short answer
 
 - **A true wider view is possible, and it is small.** The whole 3D picture gets its width from one number in one matrix.

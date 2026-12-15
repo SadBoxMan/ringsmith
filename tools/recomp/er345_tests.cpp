@@ -91,6 +91,10 @@ static void planTests()
     same(sets(p), "PS2X_ASPECT=stretch PS2X_FILTER=smooth PS2X_VSYNC=1 ", "the picture options");
     p = er345_settings::plan("[video]\naspect = 16:9\nfilter = big\nvsync = 2\n", fakeEnv);
     check(p.set.empty() && p.lines.size() == 3, "and three values they do not take");
+    p = er345_settings::plan("[video]\nwide_view = 16:9\n", fakeEnv); // ER-445
+    same(sets(p), "PS2X_WIDE=16:9 ", "the wide view");
+    p = er345_settings::plan("[video]\nwide_view = 21:9\n", fakeEnv);
+    check(p.set.empty() && p.lines.size() == 1, "and a shape it does not have yet");
     for (const std::string &bad : {std::string("[window]\nmode = borderless\n\0", 29), std::string("[window]\nmode = borderless\n\xFF"),
                                    "[window]\nmode = borderless\n" + std::string(ringsmith::kMaxSettingsBytes, ';')})
     {

@@ -50,7 +50,11 @@ static void placeTests()
     same(place(Shape::Tv, 640, 224, 1920, 1080), "240,0 1440x1080"); // the shape is the TV's, not the picture's
     same(place(Shape::Tv, 1280, 896, 1920, 1080), "240,0 1440x1080"); // ER-218: a larger picture changes no place
     same(place(Shape::Square, 1280, 896, 1920, 1080), "188,0 1543x1080");
-    for (const Shape s : {Shape::Square, Shape::Tv, Shape::Stretch})
+    same(place(Shape::Wide, 640, 448, 1920, 1080), "0,0 1920x1080"); // ER-445: the 16:9 view
+    same(place(Shape::Wide, 640, 448, 1280, 960), "0,120 1280x720");
+    same(place(Shape::Wide, 640, 448, 640, 448), "0,44 640x360");
+    same(place(Shape::Wide, 640, 448, 2560, 1080), "320,0 1920x1080");
+    for (const Shape s : {Shape::Square, Shape::Tv, Shape::Stretch, Shape::Wide})
         for (int w = 1; w <= 4000; w += 13)
             for (int h = 1; h <= 2400; h += 17)
             {
@@ -58,7 +62,7 @@ static void placeTests()
                 const bool inside = p.x >= 0 && p.y >= 0 && p.w >= 1 && p.h >= 1 && p.x + p.w <= w && p.y + p.h <= h;
                 const bool whole = p.x == std::floor(p.x) && p.y == std::floor(p.y) && p.w == std::floor(p.w) && p.h == std::floor(p.h);
                 const bool middle = std::abs((w - p.w) - 2 * p.x) <= 1 && std::abs((h - p.h) - 2 * p.y) <= 1;
-                const double want = s == Shape::Tv ? 4.0 / 3 : s == Shape::Square ? 640.0 / 448 : double(w) / h;
+                const double want = s == Shape::Tv ? 4.0 / 3 : s == Shape::Wide ? 16.0 / 9 : s == Shape::Square ? 640.0 / 448 : double(w) / h;
                 const bool shape = std::abs(p.w - p.h * want) <= 0.51 * (1 + want) || p.w == 1 || p.h == 1;
                 const bool full = p.w == w || p.h == h;
                 ++g_checks;

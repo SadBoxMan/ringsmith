@@ -1,0 +1,334 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-14 14:30:08.841800200 -0500
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-14 14:30:08.841800200 -0500
+@@ -396,6 +396,7 @@
+     src/lib/ps2_host_kbm.cpp
+     src/lib/er345_window.cpp
+     src/lib/er345_picture.cpp
++    src/lib/er434_wide.cpp
+     src/lib/er345_settings.cpp
+     src/lib/ringsmith/ini.cpp
+     src/lib/ringsmith/setting_values.cpp
+diff -ruN a/ps2xRuntime/src/lib/er345_picture.cpp b/ps2xRuntime/src/lib/er345_picture.cpp
+--- a/ps2xRuntime/src/lib/er345_picture.cpp	2026-12-14 14:30:08.841800200 -0500
++++ b/ps2xRuntime/src/lib/er345_picture.cpp	2026-12-14 14:30:08.841800200 -0500
+@@ -3,6 +3,7 @@
+ 
+ #include "er345_picture_place.h"
+ #include "er345_settings.h"
++#include "er434_wide.h"
+ 
+ #include "rlgl.h"
+ 
+@@ -94,7 +95,7 @@
+ 
+         void logOptions()
+         {
+-            static const char *const kShapes[] = {"square", "4:3", "stretch"}, *const kFilters[] = {"sharp", "smooth", "crisp"};
++            static const char *const kShapes[] = {"square", "4:3", "stretch", "16:9 (wide view)"}, *const kFilters[] = {"sharp", "smooth", "crisp"};
+             logLine("shape %s, filter %s, vsync %s", kShapes[static_cast<int>(g_shape)], kFilters[static_cast<int>(g_filter)],
+                     !g_vsync ? "off" : g_wait ? "on" : "on, without the wait");
+         }
+@@ -116,7 +117,7 @@
+         void keys()
+         {
+             const bool shape = IsKeyPressed(KEY_F6), filter = IsKeyPressed(KEY_F7), vsync = IsKeyPressed(KEY_F8);
+-            if (shape)
++            if (shape && g_shape != Shape::Wide) // the wide view has one shape
+                 g_shape = static_cast<Shape>((static_cast<int>(g_shape) + 1) % 3);
+             if (filter)
+                 g_filter = static_cast<Filter>((static_cast<int>(g_filter) + 1) % 3);
+@@ -205,7 +206,10 @@
+         const auto shape = er345_settings::fromVariable("video", "aspect");
+         const auto filter = er345_settings::fromVariable("video", "filter");
+         const auto vsync = er345_settings::fromVariable("video", "vsync");
++        const bool wideView = er345_settings::fromVariable("video", "wide_view") == "16:9";
+         g_shape = shape == "4:3" ? Shape::Tv : shape == "stretch" ? Shape::Stretch : Shape::Square;
++        if (wideView)
++            g_shape = Shape::Wide;
+         g_filter = filter == "smooth" ? Filter::Smooth : filter == "crisp" ? Filter::Crisp : Filter::Sharp;
+         g_vsync = vsync == "on";
+         g_prepared = 0;
+@@ -214,7 +218,7 @@
+         const char *log = std::getenv("PS2X_PICTURE_LOG");
+         g_log = log != nullptr && log[0] == '1';
+         openShot();
+-        if (shape || filter || vsync)
++        if (shape || filter || vsync || wideView)
+             logOptions();
+         if (g_filter != Filter::Sharp || g_keys)
+             loadShader();
+@@ -222,6 +226,11 @@
+             SetWindowState(FLAG_VSYNC_HINT); // the timer goes with the first picture, in frame()
+     }
+ 
++    bool wide()
++    {
++        return g_shape == Shape::Wide;
++    }
++
+     bool draw(const Texture2D &picture, const Rectangle &src)
+     {
+         if (g_shape == Shape::Square && g_filter == Filter::Sharp)
+@@ -230,7 +239,8 @@
+                 prepareFilter(picture);
+             return false;
+         }
+-        const Place p = place(g_shape, src.width, src.height, static_cast<float>(GetScreenWidth()), static_cast<float>(GetScreenHeight()));
++        const Shape shape = g_shape == Shape::Wide && !er434_wide::g_shown ? Shape::Tv : g_shape;
++        const Place p = place(shape, src.width, src.height, static_cast<float>(GetScreenWidth()), static_cast<float>(GetScreenHeight()));
+         const Rectangle dst{p.x, p.y, p.w, p.h};
+         prepareFilter(picture);
+         const bool shader = g_shader.id != 0 && g_filter != Filter::Sharp;
+@@ -266,6 +276,8 @@
+     {
+         if (g_keys)
+             keys();
++        if (er434_wide::g_keys && IsKeyPressed(KEY_F5))
++            er434_wide::g_change = true;
+         if (!g_vsync && !g_log)
+             return;
+         if (g_vsync && g_wait && !g_timer)
+diff -ruN a/ps2xRuntime/src/lib/er345_picture.h b/ps2xRuntime/src/lib/er345_picture.h
+--- a/ps2xRuntime/src/lib/er345_picture.h	2026-12-14 14:30:08.841800200 -0500
++++ b/ps2xRuntime/src/lib/er345_picture.h	2026-12-14 14:30:08.841800200 -0500
+@@ -5,6 +5,7 @@
+ // section 2.2. All of it runs on the window's own thread.
+ //
+ // PS2X_ASPECT  4:3, square, stretch
++// PS2X_WIDE    16:9, off: the wide view, which decides the shape by itself (ER-445, er434_wide.h)
+ // PS2X_FILTER  sharp (nearest), smooth (bilinear), crisp (sharp pixels of even width at any size)
+ // PS2X_VSYNC   0, 1
+ // With none of them set the presenter draws as it always did (square, sharp, the 60 FPS timer).
+@@ -17,6 +18,7 @@
+ namespace er345_picture
+ {
+     void open(); // after InitWindow and SetTargetFPS
++    bool wide(); // ER-445: PS2X_WIDE=16:9, the shape of the 16:9 view (er434_wide); known after open()
+ 
+     // Draws the picture (srcRect of the texture) between BeginDrawing and EndDrawing; false: nothing is set, the caller
+     // draws it as always.
+diff -ruN a/ps2xRuntime/src/lib/er345_picture_place.h b/ps2xRuntime/src/lib/er345_picture_place.h
+--- a/ps2xRuntime/src/lib/er345_picture_place.h	2026-12-14 14:30:08.841800200 -0500
++++ b/ps2xRuntime/src/lib/er345_picture_place.h	2026-12-14 14:30:08.841800200 -0500
+@@ -9,8 +9,8 @@
+ namespace er345_picture
+ {
+     // Square is the presenter's shape of always: one pixel of the game is as wide as high.
+-    // ER-445's wide view is one more shape here: 16:9, as Tv is 4:3.
+-    enum class Shape { Square, Tv, Stretch };
++    // Wide is the 16:9 view's shape (ER-445, er434_wide): the game itself then draws more to both sides.
++    enum class Shape { Square, Tv, Stretch, Wide };
+     enum class Filter { Sharp, Smooth, Crisp };
+ 
+     struct Place
+@@ -23,7 +23,8 @@
+     {
+         if (shape == Shape::Stretch)
+             return {0.0f, 0.0f, winW, winH};
+-        const float wide = shape == Shape::Tv ? 4.0f : srcW, high = shape == Shape::Tv ? 3.0f : srcH;
++        const float wide = shape == Shape::Tv ? 4.0f : shape == Shape::Wide ? 16.0f : srcW;
++        const float high = shape == Shape::Tv ? 3.0f : shape == Shape::Wide ? 9.0f : srcH;
+         const float scale = std::min(winW / wide, winH / high);
+         Place p;
+         p.w = std::min(winW, std::max(1.0f, std::round(wide * scale)));
+diff -ruN a/ps2xRuntime/src/lib/er345_settings.cpp b/ps2xRuntime/src/lib/er345_settings.cpp
+--- a/ps2xRuntime/src/lib/er345_settings.cpp	2026-12-14 14:30:08.841800200 -0500
++++ b/ps2xRuntime/src/lib/er345_settings.cpp	2026-12-14 14:30:08.841800200 -0500
+@@ -109,6 +109,7 @@
+             {"window", "fps_title", Type::Switch, "PS2X_FPS_TITLE", "on", "", ""},
+             {"video", "renderer", Type::Choice, "PS2X_GS_RENDERER", "hardware", "", "hardware|software"},
+             {"video", "aspect", Type::Choice, "PS2X_ASPECT", "square", "", "4:3|square|stretch"},
++            {"video", "wide_view", Type::Choice, "PS2X_WIDE", "off", "", "off|16:9"},
+             {"video", "filter", Type::Choice, "PS2X_FILTER", "sharp", "", "sharp|smooth|crisp"},
+             {"video", "vsync", Type::Switch, "PS2X_VSYNC", "off", "", ""},
+             {"sound", "enabled", Type::Switch, "PS2X_AUDIO", "off", "", ""},
+diff -ruN a/ps2xRuntime/src/lib/er434_wide.cpp b/ps2xRuntime/src/lib/er434_wide.cpp
+--- a/ps2xRuntime/src/lib/er434_wide.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er434_wide.cpp	2026-12-14 14:30:08.841800200 -0500
+@@ -0,0 +1,131 @@
++// ER-445 (Ringsmith local patch): see er434_wide.h. The addresses are the decomp's (text_001000C0.c, text_001BE7A0.c);
++// what each is for is a reading (docs/widescreen_design.md section 1).
++#include "er434_wide.h"
++
++#include "er345_picture.h"
++
++#include "ps2_runtime.h"
++#include "ps2_runtime_macros.h"
++
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace er434_wide
++{
++    namespace
++    {
++        constexpr uint32_t kMakeProjection = 0x1D7B18u; // sceVu0ViewScreenMatrix(matrix, distance, x scale, y scale, ...)
++        constexpr uint32_t kEventZoom = 0x1BF260u;      // an event writes the x and y scale of the first matrix
++        constexpr uint32_t kNearCentre = 0x12C098u;     // is a point within a1 x a2 pixels of the picture's centre?
++        constexpr uint32_t kWalk = 0x119FE0u;           // runs in every step in which the player walks (tests only)
++        constexpr uint32_t kMatrices[] = {0x1FF100u, 0x1FF140u};
++
++        PS2Runtime::RecompiledFunction g_makeProjection = nullptr, g_eventZoom = nullptr, g_nearCentre = nullptr, g_walk = nullptr;
++        double g_every = 0.0; // seconds, PS2X_WIDE_TEST=<seconds>
++
++        float readFloat(const uint8_t *rdram, uint32_t address)
++        {
++            float f;
++            std::memcpy(&f, rdram + (address & PS2_RAM_MASK), sizeof(f));
++            return f;
++        }
++
++        void scaleX(uint8_t *rdram, uint32_t matrix, float by) // its first number
++        {
++            const float f = readFloat(rdram, matrix) * by;
++            std::memcpy(rdram + (matrix & PS2_RAM_MASK), &f, sizeof(f));
++        }
++
++        void logMatrix(const uint8_t *rdram, uint32_t matrix, const char *why)
++        {
++            std::fprintf(stdout, "[wide] %s: matrix 0x%x x %g y %g\n", why, matrix, readFloat(rdram, matrix), readFloat(rdram, matrix + 0x14u));
++            std::fflush(stdout);
++        }
++
++        // H1: both projections, made once at the start. The x scale is the third argument, f13.
++        void makeProjection(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            const uint32_t matrix = GPR_U32(ctx, 4);
++            if (g_shown)
++                ctx->f[13] *= kSqueeze;
++            g_makeProjection(rdram, ctx, runtime);
++            logMatrix(rdram, matrix, "projection");
++        }
++
++        // H2: the function has no calls and no loop, so it is finished when it returns.
++        void eventZoom(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            const float before = readFloat(rdram, kMatrices[0]);
++            g_eventZoom(rdram, ctx, runtime);
++            if (g_shown)
++                scaleX(rdram, kMatrices[0], kSqueeze);
++            if (readFloat(rdram, kMatrices[0]) != before)
++                logMatrix(rdram, kMatrices[0], "event zoom");
++        }
++
++        // H3: an enemy's decision. The same points of the world as in the game's own view, up to a third of a pixel at the
++        // right edge. The limit is read before the function's first call, so a pause of the EE in it does no harm.
++        void nearCentre(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            if (g_shown)
++                SET_GPR_S32(ctx, 5, GPR_S32(ctx, 5) * 3 / 4);
++            g_nearCentre(rdram, ctx, runtime);
++        }
++
++        // Tests only: changes the view between two steps of the game.
++        void walk(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            using Clock = std::chrono::steady_clock;
++            static Clock::time_point s_last = Clock::now();
++            const Clock::time_point now = Clock::now();
++            if (g_change.exchange(false) || (g_every > 0.0 && std::chrono::duration<double>(now - s_last).count() >= g_every))
++            {
++                s_last = now;
++                const bool wide = !g_shown;
++                for (const uint32_t m : kMatrices)
++                    scaleX(rdram, m, wide ? kSqueeze : 1.0f / kSqueeze);
++                g_shown = wide;
++                // beside the [fps] lines, so that their seconds can be told apart
++                std::fprintf(stderr, "[wide] now %s: matrix 0x%x x %g\n", wide ? "16:9" : "4:3", kMatrices[0], readFloat(rdram, kMatrices[0]));
++                std::fflush(stderr);
++            }
++            g_walk(rdram, ctx, runtime);
++        }
++
++        bool put(PS2Runtime &runtime, uint32_t address, PS2Runtime::RecompiledFunction ours, PS2Runtime::RecompiledFunction &original)
++        {
++            original = g_ps2RecompiledFunctionTable[(address - g_ps2RecompiledFunctionTableBase) >> 2];
++            return runtime.replaceFunction(address, ours);
++        }
++    }
++
++    void install(PS2Runtime &runtime)
++    {
++        if (!er345_picture::wide())
++            return;
++        for (const uint32_t address : {kMakeProjection, kEventZoom, kNearCentre, kWalk})
++            if (!runtime.hasFunction(address))
++            {
++                std::fprintf(stdout, "[wide] the game's function 0x%x is not in the table: no wide view\n", address);
++                std::fflush(stdout);
++                g_shown = false;
++                return;
++            }
++        put(runtime, kMakeProjection, makeProjection, g_makeProjection);
++        put(runtime, kEventZoom, eventZoom, g_eventZoom);
++        put(runtime, kNearCentre, nearCentre, g_nearCentre);
++        const char *test = std::getenv("PS2X_WIDE_TEST");
++        if (test != nullptr && test[0] != 0)
++        {
++            g_keys = std::strcmp(test, "keys") == 0;
++            g_every = g_keys ? 0.0 : std::atof(test);
++            put(runtime, kWalk, walk, g_walk);
++        }
++        std::fprintf(stdout, "[wide] the 16:9 view is on; in front of the game's functions 0x%x, 0x%x, 0x%x\n", kMakeProjection, kEventZoom,
++                     kNearCentre);
++        std::fflush(stdout);
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/er434_wide.h b/ps2xRuntime/src/lib/er434_wide.h
+--- a/ps2xRuntime/src/lib/er434_wide.h	1969-12-31 19:00:00.000000000 -0500
++++ b/ps2xRuntime/src/lib/er434_wide.h	2026-12-14 14:30:08.841800200 -0500
+@@ -0,0 +1,31 @@
++#ifndef ER434_WIDE_H
++#define ER434_WIDE_H
++
++// ER-445 (Ringsmith local patch): the wide view, a true 16:9 picture. Specification: Ringsmith docs/widescreen_design.md
++// (ER-434), hooks H1 to H3. The game's projection is made narrower by 3/4 from side to side, so its own 640-wide
++// picture holds 80 degrees instead of 64; er345_picture then shows that picture at 16:9.
++//
++// PS2X_WIDE  16:9, off
++// With nothing set (or off) no function of the game is replaced and nothing is logged.
++//
++// For tests, only with the wide view on: PS2X_WIDE_TEST=keys, F5 changes between 16:9 and the game's own 4:3 view;
++// PS2X_WIDE_TEST=<seconds>, it changes by itself that often. Both only while the player can walk.
++
++#include <atomic>
++
++class PS2Runtime;
++
++namespace er434_wide
++{
++    constexpr float kSqueeze = 0.75f; // (4 / 3) / (16 / 9), exact in a float
++
++    // Window thread, once, after er345_picture::open() and before the game thread starts.
++    void install(PS2Runtime &runtime);
++
++    // The view the game draws at this moment; the presenter's shape follows it. Changes only with PS2X_WIDE_TEST.
++    inline std::atomic<bool> g_shown{true};
++    inline std::atomic<bool> g_change{false}; // the window thread asks (F5), the game thread does it
++    inline bool g_keys = false;
++}
++
++#endif
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-14 14:30:08.841800200 -0500
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-14 14:30:08.841800200 -0500
+@@ -12,6 +12,7 @@
+ #include "runtime/ps2_host_kbm.h"
+ #include "er345_window.h" // ER-427 local (Ringsmith): window modes
+ #include "er345_picture.h" // ER-428 local (Ringsmith): shape, filter, vsync
++#include "er434_wide.h" // ER-445 local (Ringsmith): the 16:9 view
+ #ifdef PS2X_GS_HARDWARE
+ #include "runtime/gs/gs_gpu_backend.h" // ER-358 local (Ringsmith): the game's default renderer
+ #endif
+@@ -2393,6 +2394,7 @@
+ #if !defined(PLATFORM_VITA)
+     er_free_look::install(*this, GetWindowHandle()); // ER-429 local: keyboard and mouse, before the game thread starts
+ #endif
++    er434_wide::install(*this); // ER-445 local: PS2X_WIDE; unset = nothing is replaced
+ 
+     std::atomic<bool> gameThreadFinished{false};
+ 
