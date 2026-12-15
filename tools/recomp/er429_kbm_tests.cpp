@@ -620,13 +620,13 @@ static void testLimit(int hz)
 {
     const std::string at = " at " + std::to_string(hz);
     const float rad = 0.04f * 3.14159265f / 180.0f;
-    const float limit = 85.0f * 3.14159265f / 180.0f;
+    const float limit = 75.0f * 3.14159265f / 180.0f;
     float v = 0;
     check(fl::lookLimitFromText("57", v) && v == 1.0f, "57 is the game's own 1.0, to the bit");
     check(fl::lookLimitFromText("57.1", v) && v == 1.0f, "never below the game's own");
-    check(fl::lookLimitFromText("85", v) && near_(v, limit, 1e-6f), "85 degrees");
+    check(fl::lookLimitFromText("75", v) && near_(v, limit, 1e-6f), "75 degrees, the top");
     check(fl::lookLimitFromText("70", v) && near_(v, 70 * 3.14159265f / 180.0f, 1e-6f), "70 degrees");
-    for (const char *bad : {"", "56", "86", "90", "-85", "abc", "85x", "nan", "1.0"})
+    for (const char *bad : {"", "56", "75.5", "76", "85", "90", "-75", "abc", "75x", "nan", "1.0"})
     {
         v = -1;
         check(!fl::lookLimitFromText(bad, v) && v == -1, std::string("refused: ") + bad);
@@ -634,13 +634,13 @@ static void testLimit(int hz)
     check(fl::Settings{}.lookLimit == 1.0f, "nothing set: 1.0");
     check(fl::g_lookLimitBits == 0x3F800000u, "nothing set: the generated code loads 1.0");
     fl::Settings s = FL();
-    fl::lookLimitFromText("85", s.lookLimit);
+    fl::lookLimitFromText("75", s.lookLimit);
     for (int dir : {-1, 1})
     {
         fresh();
         Sim sim(hz, s, {mv(100, 0, dir * 9000), mv(300, 0, dir * -100)});
         sim.run(0.25);
-        check(f(PITCH) == -dir * s.lookLimit, "up and down to 85" + at);
+        check(f(PITCH) == -dir * s.lookLimit, "up and down to 75" + at);
         sim.run(0.25);
         check(near_(f(PITCH), -dir * (limit - 100 * rad)), "and back from there" + at);
     }

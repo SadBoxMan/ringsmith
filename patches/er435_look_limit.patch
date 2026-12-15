@@ -1,6 +1,6 @@
 diff -ruN a/ps2xRuntime/include/runtime/er_free_look.h b/ps2xRuntime/include/runtime/er_free_look.h
---- a/ps2xRuntime/include/runtime/er_free_look.h	2026-12-12 18:05:36.063621100 -0500
-+++ b/ps2xRuntime/include/runtime/er_free_look.h	2026-12-12 18:05:36.107137400 -0500
+--- a/ps2xRuntime/include/runtime/er_free_look.h	2026-12-15 17:31:20.422968600 -0500
++++ b/ps2xRuntime/include/runtime/er_free_look.h	2026-12-15 17:31:20.452227700 -0500
 @@ -23,6 +23,13 @@
      constexpr uint32_t kWalkFunction = 0x119FE0u;
      constexpr uint32_t kActFunction = 0x126338u;
@@ -27,14 +27,14 @@ diff -ruN a/ps2xRuntime/include/runtime/er_free_look.h b/ps2xRuntime/include/run
  
      // The parts below work on the game's memory alone (used by the hooks; public for the tests and the replay).
      void turnView(uint8_t *rdram, int dx, int dy, const Settings &settings);
-+    // PS2X_LOOK_LIMIT: degrees, 57 (the game's own, exactly 1.0 radians) to 85. False = not such a number.
++    // PS2X_LOOK_LIMIT: degrees, 57 (the game's own, exactly 1.0 radians) to 75 (LuciDin, 15 Dec 2026: "Let's cap it at 75"). False = not such a number.
 +    bool lookLimitFromText(const char *text, float &radians);
      void ringCommand(uint8_t *rdram, int8_t command);
      void setCross(uint8_t *rdram, bool on);
      bool playerLocked(const uint8_t *rdram);
 diff -ruN a/ps2xRuntime/src/lib/er_free_look.cpp b/ps2xRuntime/src/lib/er_free_look.cpp
---- a/ps2xRuntime/src/lib/er_free_look.cpp	2026-12-12 18:05:36.066622600 -0500
-+++ b/ps2xRuntime/src/lib/er_free_look.cpp	2026-12-12 18:05:36.152151700 -0500
+--- a/ps2xRuntime/src/lib/er_free_look.cpp	2026-12-15 17:31:20.423965400 -0500
++++ b/ps2xRuntime/src/lib/er_free_look.cpp	2026-12-15 17:31:20.482336800 -0500
 @@ -5,15 +5,19 @@
  
  #include <cmath>
@@ -96,7 +96,7 @@ diff -ruN a/ps2xRuntime/src/lib/er_free_look.cpp b/ps2xRuntime/src/lib/er_free_l
 +    {
 +        char *end = nullptr;
 +        const float degrees = std::strtof(text, &end);
-+        if (end == text || *end != 0 || !(degrees >= 57.0f && degrees <= 85.0f))
++        if (end == text || *end != 0 || !(degrees >= 57.0f && degrees <= 75.0f))
 +            return false;
 +        radians = degrees == 57.0f ? 1.0f : degrees * 3.14159265358979f / 180.0f;
 +        if (radians < 1.0f)
@@ -108,8 +108,8 @@ diff -ruN a/ps2xRuntime/src/lib/er_free_look.cpp b/ps2xRuntime/src/lib/er_free_l
      {
          if (rd<uint8_t>(m, kLocked) != 0 || rd<uint16_t>(m, kDead) != 0 || rd<uint8_t>(m, kMenuOpening) != 0)
 diff -ruN a/ps2xRuntime/src/lib/er_free_look_install.cpp b/ps2xRuntime/src/lib/er_free_look_install.cpp
---- a/ps2xRuntime/src/lib/er_free_look_install.cpp	2026-12-12 18:05:36.065623300 -0500
-+++ b/ps2xRuntime/src/lib/er_free_look_install.cpp	2026-12-12 18:05:36.162153100 -0500
+--- a/ps2xRuntime/src/lib/er_free_look_install.cpp	2026-12-15 17:31:20.423965400 -0500
++++ b/ps2xRuntime/src/lib/er_free_look_install.cpp	2026-12-15 17:31:20.489102500 -0500
 @@ -72,6 +72,23 @@
  
      void install(PS2Runtime &runtime, void *nativeWindow)
@@ -119,7 +119,7 @@ diff -ruN a/ps2xRuntime/src/lib/er_free_look_install.cpp b/ps2xRuntime/src/lib/e
 +        if (const char *text = std::getenv("PS2X_LOOK_LIMIT"); text != nullptr && text[0] != 0)
 +        {
 +            if (!lookLimitFromText(text, limit))
-+                std::fprintf(stdout, "[er435] PS2X_LOOK_LIMIT=%s is not a number from 57 to 85: 57\n", text);
++                std::fprintf(stdout, "[er435] PS2X_LOOK_LIMIT=%s is not a number from 57 to 75: 57\n", text);
 +            else if (!g_lookLimitWired)
 +            {
 +                limit = 1.0f;

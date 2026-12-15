@@ -62,7 +62,7 @@ port knows which applies. Keys are taken by their position, so W A S D stays in 
 | `PS2X_MOUSE_SENS` | 0.1 to 10, default 1 | free-look speed: 1 = 0.04 degrees per mouse count |
 | `PS2X_MOUSE_SENS_Y` | 0.1 to 10, default 1 | an extra factor for up and down |
 | `PS2X_MOUSE_INVERT_Y` | `on`, `off` (default) | mouse forward looks down |
-| `PS2X_LOOK_LIMIT` | 57 (default) to 85 | how far the view goes up and down, in degrees, for the mouse, the keys and pads alike (ER-435) |
+| `PS2X_LOOK_LIMIT` | 57 (default) to 75 | how far the view goes up and down, in degrees, for the mouse, the keys and pads alike (ER-435) |
 | `PS2X_KBM_RECORD` | a file | for tests: writes the keys and mouse movement given to the game, with their step, as text |
 
 `PS2X_NO_PAD_INPUT=1` reads nothing at all, and `PS2X_PAD=raylib` keeps the runtime's original pad and keyboard code.

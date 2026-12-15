@@ -8315,7 +8315,8 @@ As soon as one of the three window variables is set, the others count as `window
 Written by ER-435 (Opus 5.5, high, Ultracode off; in ER-429's session), Sat 12 Dec 2026, from 16:41 Eastern. Specification:
 `docs/input_design.md` 3.6 (card K5). Patch 57, `patches/er435_look_limit.patch`.
 
-**Short answer: `PS2X_LOOK_LIMIT=85` lets the view go to 85 degrees up and down, for mouse, keys and pads; unset it
+**Short answer: `PS2X_LOOK_LIMIT=75` lets the view go to 75 degrees up and down (85 at first; LuciDin set the top to 75 after
+his check, 74.5), for mouse, keys and pads; unset it
 is the game's own 57.3 degrees, to the bit.** Nothing is missing in the pictures taken at 85 degrees. LuciDin's live check is still
 to come (none on Sat 12 Dec).
 
@@ -8327,7 +8328,7 @@ to come (none on Sat 12 Dec).
   generated file back byte for byte.
 - Patch 57 (`er_free_look.h` / `.cpp`, `er_free_look_install.cpp`): the value, the setting, mouse look with the same limit.
   If an exe was built without the script, the option says so in the log and stays at 57.
-- 57 to 85, so a smaller clean angle could be chosen.
+- 57 to 75 (85 until LuciDin's check, 74.5).
 
 ### 74.2 Proof
 
@@ -8361,9 +8362,18 @@ same 57 degrees cost 19 ms. The cause was not looked for.
 GS capture of the slow view at 57 degrees (yaw -1.6, 82 ms per frame live, 1 frame, 1,188 ops):
 `E:\Claude\Project Ringsmith\captures\gs\er435_down57\gs_20261213_211001_0.er142gs` (end VRAM SHA-256 `51f661ea...`).
 
+### 74.5 LuciDin's check (Tue 15 Dec 2026, 17:25-17:27)
+
+Hardware, free-look on, the limit at 85, his Xbox pad beside keyboard and mouse: the view at the top for 155 steps and at
+the bottom for 100, the pad's look buttons used (122 reads), a conversation or object view (102 locked steps), 60 FPS
+but for the known slow view. LuciDin: **"Let's cap it at 75"**, and "there was a lag spike when looking straight down on the
+wooden bridge at the worship area" (74.3, already slow at 57). So the top is 75 (patch 57 changed, the row's hash). The
+recording replays offline with 0 differences: `E:\Claude\Project Ringsmith\captures\kbm\er435_L1_kbm.txt`.
+Not run yet: free-look off with the keys and the pad only (LuciDin: "Not yet").
+
 ### 74.4 Not verified / Unofficial
 
-- Not verified: areas other than those named; looking at an object and talking while tilted past 57 [live run]; magic against
+- Not verified: areas other than those named; the pictures at 75 (those were taken at 85, which includes it); free-look off; magic against
   enemies from steep angles; scripts that turn the view from a steep angle.
 - Every name in the patch is Unofficial.
 

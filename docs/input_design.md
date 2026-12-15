@@ -497,8 +497,8 @@ Patch 51, record in `docs/recomp_spike.md` section 68. Where it differs from the
 Answered by the runs: plus pitch is up; the masks of 1.2 are right; our function runs once per step; a text can show
 while the player can walk (the name of a gem picked up).
 
-Card K5 (3.6, ER-435) is built: patch 57, `PS2X_LOOK_LIMIT` = 57 to 85, off by default; nothing is missing in pictures at 85
-degrees (spike 74); LuciDin's live check is still to come.
+Card K5 (3.6, ER-435) is built: patch 57, `PS2X_LOOK_LIMIT` = 57 to 75, off by default; nothing is missing in pictures at 85
+degrees (spike 74); after his check LuciDin set the top to 75 (Tue 15 Dec 2026).
 
 LuciDin's wishes from the live run, for later cards: point at menu entries with the mouse (2.3: each screen's line
 positions are needed; the wheel already scrolls menus), and a mouse sensitivity slider in the launcher, later in the
