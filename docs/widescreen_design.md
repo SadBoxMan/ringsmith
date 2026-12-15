@@ -195,6 +195,8 @@ a stretched title. Enough to decide whether the wider view feels right, before t
 
 1. **Which way?** Recommended: the true wider view (more to see left and right, same height), as an option; 4:3 stays the
    default.
+   **Answered** (LuciDin, Mon 14 Dec 2026, 13:36, in ER-428's live run): "For "Fullscreen", we want to avoid stretching the
+   image and instead expand the camera to show more of the game." The wider view, built by ER-445.
 2. **Where should the HUD sit?** Recommended: first in the 4:3 middle, where the game has it. Moving compass and bars out to the
    screen's corners can follow as a second choice after you have seen it.
 3. **Title, logos and movies:** Recommended: 4:3 with black sides, since they are finished pictures. The alternative is
