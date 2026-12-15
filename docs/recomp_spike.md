@@ -8587,3 +8587,100 @@ Without vsync a Fullscreen picture tears (LuciDin, L1).
   `tools/launcher/src/core/settings.cpp` (a comment).
 - Outside git: `C:\rs\recomp\work_er428` (`scripts\deskrun.py`, `desktool.py`, `batch1.sh`, `live.ps1`, `rate.ps1`,
   `rate_guard.ps1`, `vsync_model.py`, `make_patch60.sh`; `shots`, `logs`).
+
+## 78. ER-385: sound S2, the characters speak (sound_design.md) (Mon 14 Dec 2026)
+
+Written by ER-385 (Opus 5.5, high, Ultracode off), from Mon 14 Dec 2026, 12:25 Eastern. Question (`sound_design.md` section 7, card S2; B5 in section 3): the spoken lines
+are silent because the EE and the IOP have different disc maps. One map for both, so that the game's own voice player finds and reads its file; no hitch when a line
+starts; everything else unchanged. Patch 61, `patches/er385_voice_lines.patch`.
+
+**Short answer: the characters speak, and every spoken line of the disc is the disc's, sample for sample.** All 472 lines of the game's table play
+exactly through the disc's own driver; NEWGAME's cutscene and a conversation do so in the game, with music. A line no longer stops the game thread for about 100 ms. LuciDin, after
+listening (Tue 15 Dec 2026, 11:35): **"it works now"**. Four faults stood in the way, the disc map only the first. All of it is on with the sound chip only; muted runs are as before.
+No footsteps on the PS2 either (LuciDin in PCSX2), so the port's silence while walking is right.
+
+### 78.1 What stood in the way
+
+| # | Fault | Cure |
+|---|---|---|
+| 1 | **Two disc maps (B5).** The EE's search puts `VOICEALL.ADX` at sector 0x133991; the IOP's own map ends far below. The driver (`adsSetWithLsn`) asks again until the runtime stops it after 2,000,000 instructions: **about 100 ms on the game thread per line** (five times in LuciDin's listening runs of 14 Dec) | `sceCdRead` of an IOP module looks the sector up in the EE's map first (`IopHost::findDiscFile`), as the EE's own reader does; then the disc image, then the IOP's own map |
+| 2 | **A sector too many at some line ends.** Where a line's length is a whole number of 32 KB halves (19 of the 472), the driver reads 17 sectors into a half of 16. In the second half that is 2 KB behind the buffer: here the stack of the streaming thread, which then never stopped the stream | Thread stacks come from the top of the memory, as on the console (read in the IOP memory of LuciDin's own PCSX2 save states of the game: `CreateThread` calls `AllocSysMemory` with type 1 and a size rounded to 256; type 1 itself works now too) |
+| 3 | **The same sector in the first half** falls on the first 2 KB of the other half, which is just beginning to play. A disc delivers it when that has been handed to the chip; here it came at once: 10 ms of wrong sound 0.34 s before the line's end | Such a read takes a disc's time: 11 ms, then 2,700 sectors a second. `sceCdSync` and `sceCdDiskReady` wait or answer "busy", the callback comes at the end. The file is opened and read by a worker thread meanwhile |
+| 4 | **Too little memory beside an open line.** The driver keeps the 64 KB buffer after a line has ended. The emulated heap had 832 KB: the largest music bank (0xB6310 bytes) no longer fitted, and the script command that changes the music asks again every frame for ever | The heap begins at 0xA0000 instead of 0x120000: 1.3 MB. The console has about 1.4 MB there (its last sound module ends at 0x9ECA0 in the save states) |
+
+- **Room for the modules.** The loader refuses a module that reaches the heap. The game's nine modules end at 0x67700, 226 KB below 0xA0000, and stay there: the game loads them once, in
+  its boot code; after a movie the driver is closed and started again by commands, not loaded again (nine loads in every log read, the longest 10 minutes with 13 movies). A refusal has
+  always printed `[IOP] module arena exhausted`.
+- **Only with the chip.** Without it (`PS2X_AUDIO` unset) nothing of this patch is active and a run is patch 59's, the stop at each line included. A first version was on in muted runs
+  too, and NEWGAME stood still for 12 to 16 s at lines 2 to 5: the old sound model ends a transfer about 384 times too fast (B2), so the driver has finished a line before the game
+  starts it, and its start command then tries to read a file that is not open, for ever. The clean cure for the muted stop is the chip in every run, also with the card muted (it is cheaper
+  than no chip, 76.4): LuciDin's decision, with S6.
+- Only sectors of files the EE has found are read this way. The game's other IOP modules read no sectors, and the EE's reader is untouched.
+- The shipped driver was read in the disc's module (ER-105's listing). It needs no change: "stop" sets the state that "close" waits for.
+- A line starts about 5 frames after the script asks for it: the driver does one step per frame, and the game asks once a frame.
+
+### 78.2 Proofs
+
+| Proof | Result |
+|---|---|
+| **Every line of the disc, without the game** (`voice_lines`: the disc's own LIBSD, MODMIDI, MODHSYN, SDRDRV and FSIOPSND on the emulated IOP, the game's commands, the sectors of the EE's map; the 472 entries of the game's table at 0x330940) | **472 of 472 lines: 116,622,094 stereo samples (40.5 minutes), 0 differ** from the disc's samples times the volumes. With cure 1 alone 19 lines failed |
+| The same, ten other lines broken off after 0 to 59 frames before each | 472 of 472, 0 differ; the heap returns to the same state |
+| NEWGAME's cutscene in the game (`proof_voice.py`: the run's capture replayed without the 48 voices) | six lines (area 71, lines 0 to 5, between 216 and 255 s): **1,082,880 stereo samples, 0 differ**, with music and effects in the same mix; three runs, the last (`ng3`) on the final patch |
+| An ordinary conversation | In LuciDin's listening run (V1, 11:31): four lines of a conversation (area 90, lines 0, 1, 2 and 28): **943,616 stereo samples, 0 differ**; recording = replay, 11,995,233, 0 differ; no command above 6 ms (loading) |
+| Music, effects | ER-387's five captures (`cf1`, `dv1`, `new1`, `L1`, `L2`) replay to the same hash: the chip is not touched. In `ng3` the recording equals the replay of its capture: 14,868,466 stereo samples, 0 differ; the five 2 MB pictures of the chip's memory are right |
+| Movies (`proof_movie.py`) | In the same run `TEXT0.PSS` in full: 5,470,464 stereo samples, 0 differ. The opening was skipped with Start after 8.1 s: equal up to there, then the known repeat of the ring (67.7) |
+| Offline tests (`ps2_iop_import_tests`) | three new: one disc map (two files of the EE's beside the IOP's own disc, long reads, the last partial sector, past the end, unknown sectors refused, one read and no new look-up per request, after a reset); a read takes time (busy, callback, a waiting thread, a wait outside a thread, a sector past the block's end, a reset in between); memory from the top. With `PS2X_VOICE_LINES=0` they fail, as they must. The other four programs pass |
+| Muted NEWGAME (no chip, 300 s) | as before the patch: the six stops of 96 to 98 ms, the same refused reads and memory addresses, no standstill |
+| LuciDin's ears | Listening run V1 (Tue 15 Dec 2026, 11:31 to 11:35, Hardware, sound card on, its own boot folder): **"it works now"**. Footsteps check in PCSX2 with sound, Cliff Forest (11:36 to 11:45): **"No footsteps on emulator/original"** (ER-387's open point 76.6: walking makes no sound on the PS2 either) |
+
+### 78.3 Cost
+
+Hardware renderer, sound chip on, the same build with and without `PS2X_VOICE_LINES=0`, on a quiet PC (Mon 14 Dec 2026, 13:52 to 14:10).
+
+| | Before (`PS2X_VOICE_LINES=0`) | After |
+|---|---|---|
+| **Longest stop of the game thread when a line starts** (NEWGAME, six lines) | **96.2 to 100.2 ms each** | **0.43 ms** (the longest command of the whole scene) |
+| FPS in those seconds | 53 to 54 | 60 |
+| Waiting for the drive (136 reads, SSD, the file warm in Windows' cache) | - | 0.03 ms at most; the drive itself took 0.11 ms at most |
+| Game thread per VBlank, NEWGAME's scene (135 s) | 9.217 ms | 9.217 ms |
+| Commands (RPC), NEWGAME's scene | 5.4 ms a second | 1.0 ms a second |
+| Game thread per VBlank, standing in Cliff Forest (30 s, two runs each) | 2.91, 3.03 ms | 3.09, 3.02 ms |
+| Loading: the seconds below 55 FPS | 148 to 149 s and 295 to 296 s; Cliff Forest 50 to 51 s | the same seconds |
+
+- In Cliff Forest the IOP does exactly the same work (751,972 instructions a second in both); the times differ between runs of the same kind by as much as between the two.
+- **A slow drive was not tried.** The worker opens and reads the file, so the game thread waits only if the drive needs longer than the 12 to 23 ms a read takes in IOP time.
+- **A muted run (no sound chip) keeps its stop of 96 to 98 ms per line**: see 78.1, "Only with the chip".
+
+### 78.4 Switches
+
+| Variable | Value | Effect |
+|---|---|---|
+| `PS2X_VOICE_LINES` | unset | on with the sound chip, off without it |
+| | `0` | everything as patch 59 left it: no spoken lines, about 100 ms lost per line, the small heap, stacks at the bottom |
+| | `1` | on without the chip as well: for the offline tests only, the game stands still with it |
+| `PS2X_IOP_DISC_LOG` | `1` | a line per read of an IOP module: sector, size, the drive's time, how long the game thread waited |
+| `PS2X_IOP_PROF` | `1` | now also `rpc_max_ms`, the longest single command of the second |
+
+`PS2X_AUDIO` is as before: sound is off unless asked for, and spoken lines come with it.
+
+### 78.5 Not verified / Unconfirmed / Unofficial
+
+- **No comparison with a console.** The proof is against the disc's data and the driver's own commands.
+- **Unconfirmed: the 11 ms before a read's first sector** (half a turn of the disc where the file lies; an estimate). With less than about 4.5 ms there, up to 10 ms of
+  wrong sound would be heard near the end of some lines, and perhaps a console does that now and then. A seek from another place on the disc is not modelled.
+- **The last 11 ms of 22 lines are never heard** (512 samples at most, peak 237 of 32,768): the shipped driver switches the stream off when its last block has been handed to
+  the chip. The console's driver is the same code.
+- One line of the disc says 44,100 Hz; the path sets no rate, so it plays 9 % fast, as the design expects of the console too.
+- The IOP's own `sceCdSearchFile` still gives out its own sector numbers (below 0x100000); the game's modules never call it. Were the disc folder larger than 2 GB, the two
+  ranges could meet; the EE's file is then meant.
+- LuciDin's choice (Tue 15 Dec 2026): the sound chip in every run, muted at the speaker, as a card of its own (it ends the muted stop).
+- Not run: a slow hard disk; the Software renderer with lines; a long session.
+- **Unofficial:** the switch names, "line 71/0" (area and number in the game's table), the run tags.
+
+### 78.6 Files
+
+- Recomp: `patches/er385_voice_lines.patch` and its README row (61), `tools/recomp/er385_voice_lines.cpp` / `.bat` (the offline check of all lines: reads the player's disc, holds no game data), `README.md` (sound settings), `docs/sound_design.md` (status), this section.
+- Patch 61 goes on top of patch 59; no generated file changes, no new file, no new library. Applied to tree 1's files (patches 1 to 60) it gives tree 2's 15 files byte for byte. A first version (SHA-1 47aa37d8) was on in muted runs too and was withdrawn before any commit.
+- Outside git, `C:\rs\recomp\work_er385\`: `base\` (the files before), `scripts\` (the edits `apply*.py`, `proof_voice.py`, `q.ps1` (a run when the PC is quiet), `hw.ps1`, `run.ps1`; the
+  temporary key presser `er385_keys.py`, not in the patch), `voice_tool\` (`voice_lines`), `boot\`, `boot_npc\` (boot folders with copies of saves), `cap\` and `wav\` (**disc audio**),
+  `p2s\` (the memory of LuciDin's save states), `docs\ER-385_for_S5_ER-388.md` (the hand-over for the reverb).

@@ -1,0 +1,1196 @@
+diff -ruN a/ps2xIOP/include/ps2x/iop/iop_host.h b/ps2xIOP/include/ps2x/iop/iop_host.h
+--- a/ps2xIOP/include/ps2x/iop/iop_host.h	2026-12-12 14:16:42.771031400 -0500
++++ b/ps2xIOP/include/ps2x/iop/iop_host.h	2026-12-14 14:26:59.879397300 -0500
+@@ -53,6 +53,15 @@
+         std::array<uint32_t, 5> arguments{};
+     };
+ 
++    // ER-385: a file the EE has found on the disc, and the sectors it was given there.
++    struct HostDiscFile
++    {
++        std::string path;
++        uint32_t firstSector = 0u;
++        uint32_t sectors = 0u;
++        uint64_t size = 0u;
++    };
++
+     class IopHost
+     {
+     public:
+@@ -114,6 +123,15 @@
+                                   size_t &bytesRead) = 0;
+         virtual void closeHostFile(uint64_t handle) = 0;
+ 
++        // ER-385: the EE's disc map. A game hands sector numbers from the EE's sceCdSearchFile to its own IOP modules, so both
++        // processors must mean the same file by them. False: no file the EE has found holds this sector.
++        virtual bool findDiscFile(uint32_t sector, HostDiscFile &file) const
++        {
++            (void)sector;
++            (void)file;
++            return false;
++        }
++
+         virtual int32_t memoryCard(const MemoryCardRequest &request) = 0;
+ 
+         virtual bool hasGuestFunction(uint32_t address) const = 0;
+diff -ruN a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+--- a/ps2xIOP/src/emulator/core/iop_kernel.cpp	2026-12-13 19:09:37.571756800 -0500
++++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp	2026-12-14 14:26:59.944530900 -0500
+@@ -54,7 +54,7 @@
+             thread.stackSize = std::max<uint32_t>(m_memory.read32(descriptor + 12u), 0x100u);
+             thread.priority = std::clamp<uint32_t>(m_memory.read32(descriptor + 16u), 1u, 126u);
+             thread.initialPriority = thread.priority;
+-            thread.stackBase = m_memory.allocate(thread.stackSize + kStackGuardBytes, 16u);
++            thread.stackBase = m_memory.allocateFromTop(thread.stackSize + kStackGuardBytes);
+             if (thread.stackBase == 0u)
+             {
+                 setV0(-400);
+diff -ruN a/ps2xIOP/src/emulator/core/iop_kernel.h b/ps2xIOP/src/emulator/core/iop_kernel.h
+--- a/ps2xIOP/src/emulator/core/iop_kernel.h	2026-12-13 19:09:37.570756900 -0500
++++ b/ps2xIOP/src/emulator/core/iop_kernel.h	2026-12-14 14:26:59.945531300 -0500
+@@ -60,6 +60,7 @@
+ 
+         void sleepCurrent(IopCpuState &cpu);
+         void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
++        [[nodiscard]] bool inThread() const noexcept { return m_currentThread != nullptr; } // ER-385: not in an RPC or a handler
+ 
+         // ER-386: only threads of a higher priority (a smaller number) than `belowPriority`.
+         [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle, uint32_t belowPriority = 0xFFFFFFFFu);
+diff -ruN a/ps2xIOP/src/emulator/core/iop_memory.cpp b/ps2xIOP/src/emulator/core/iop_memory.cpp
+--- a/ps2xIOP/src/emulator/core/iop_memory.cpp	2026-12-12 14:16:42.780595000 -0500
++++ b/ps2xIOP/src/emulator/core/iop_memory.cpp	2026-12-14 14:26:59.980557700 -0500
+@@ -1,5 +1,6 @@
+ #include "iop_memory.h"
+ #include "iop_spu2.h"
++#include "ps2x/iop/iop_subsystem.h"
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -60,6 +61,16 @@
+         }
+     }
+ 
++    bool voiceLinesEnabled() noexcept
++    {
++        static const bool s_on = []
++        {
++            const char *v = std::getenv("PS2X_VOICE_LINES");
++            return v == nullptr || v[0] == 0 ? spu2Enabled() : v[0] != '0';
++        }();
++        return s_on;
++    }
++
+     IopMemory::IopMemory()
+         : m_ram(RamSize), m_owned(RamSize), m_scratch(ScratchSize)
+     {
+@@ -73,7 +84,7 @@
+         std::fill(m_scratch.begin(), m_scratch.end(), uint8_t{0});
+         m_hardware.clear();
+         m_allocations.clear();
+-        m_heapCursor = HeapBase;
++        m_heapCursor = heapBase();
+         m_interruptStatus = 0;
+         m_interruptMask = 0;
+         m_interruptControl = 1;
+@@ -365,7 +376,7 @@
+         if (fixed)
+         {
+             const uint32_t address = *fixed;
+-            if (address < HeapBase || address + size > HeapLimit)
++            if (address < heapBase() || address + size > HeapLimit)
+                 return 0u;
+             for (const auto &block : m_allocations)
+                 if (address < block.address + block.size && block.address < address + size)
+@@ -376,7 +387,7 @@
+             return address;
+         }
+ 
+-        uint32_t candidate = alignUp(heapReuse() ? HeapBase : m_heapCursor, alignment);
++        uint32_t candidate = alignUp(heapReuse() ? heapBase() : m_heapCursor, alignment);
+         for (;;)
+         {
+             bool overlap = false;
+@@ -404,6 +415,30 @@
+         return candidate;
+     }
+ 
++    uint32_t IopMemory::allocateFromTop(uint32_t size)
++    {
++        if (!heapReuse() || !voiceLinesEnabled())
++            return allocate(size);
++        size = alignUp(std::max(size, 1u), 256u); // the console's unit
++        if (size > HeapLimit - heapBase())
++            return allocate(size); // reports the failure
++        uint32_t candidate = HeapLimit - size;
++        for (bool moved = true; moved;)
++        {
++            moved = false;
++            for (const auto &block : m_allocations)
++            {
++                if (candidate >= block.address + block.size || block.address >= candidate + size)
++                    continue;
++                if (block.address < heapBase() + size)
++                    return allocate(size);
++                candidate = (block.address - size) & ~255u;
++                moved = true;
++            }
++        }
++        return candidate < heapBase() ? allocate(size) : allocate(size, 16u, candidate);
++    }
++
+     bool IopMemory::freeAllocation(uint32_t address)
+     {
+         const auto block = std::find_if(m_allocations.begin(), m_allocations.end(),
+@@ -428,7 +463,7 @@
+         std::sort(blocks.begin(), blocks.end(),
+                   [](const Allocation &a, const Allocation &b) { return a.address < b.address; });
+         uint32_t largest = 0u;
+-        uint32_t cursor = HeapBase;
++        uint32_t cursor = heapBase();
+         for (const Allocation &block : blocks)
+         {
+             if (block.address > cursor)
+@@ -445,7 +480,7 @@
+         uint32_t used = 0u;
+         for (const Allocation &block : m_allocations)
+             used += block.size;
+-        return used < HeapLimit - HeapBase ? HeapLimit - HeapBase - used : 0u;
++        return used < HeapLimit - heapBase() ? HeapLimit - heapBase() - used : 0u;
+     }
+ 
+     void IopMemory::logHeap(const char *what, uint32_t address, uint32_t size) const
+diff -ruN a/ps2xIOP/src/emulator/core/iop_memory.h b/ps2xIOP/src/emulator/core/iop_memory.h
+--- a/ps2xIOP/src/emulator/core/iop_memory.h	2026-12-13 19:09:37.569756700 -0500
++++ b/ps2xIOP/src/emulator/core/iop_memory.h	2026-12-14 14:26:59.973546200 -0500
+@@ -12,6 +12,12 @@
+ {
+     class IopSpu2;
+ 
++    // ER-385: what the game's spoken lines need: the IOP reads the sectors the EE's search gave out, such a read takes a disc's
++    // time, thread stacks come from the top of the memory, and the heap is as large as the console's. Only with the sound chip: without it
++    // a stream's transfers end about 384 times too fast, and the driver would be through a line before the game has started it.
++    // PS2X_VOICE_LINES=0: as before; 1: on whatever the chip is (for tests).
++    [[nodiscard]] bool voiceLinesEnabled() noexcept;
++
+     class IopMemory
+     {
+     public:
+@@ -24,8 +30,10 @@
+         static constexpr uint32_t Spu2End = 0x1FA00000u;
+         static constexpr uint32_t SifBase = 0x1D000000u;
+         static constexpr uint32_t SifEnd = 0x1D001000u;
+-        static constexpr uint32_t HeapBase = 0x00120000u;
+         static constexpr uint32_t HeapLimit = 0x001F0000u;
++        // ER-385: 1.3 MB, about what the console has left behind the game's modules (1.4 MB): a music bank must fit beside the
++        // buffer of a spoken line. Otherwise 832 KB.
++        [[nodiscard]] static uint32_t heapBase() noexcept { return voiceLinesEnabled() ? 0x000A0000u : 0x00120000u; }
+ 
+         struct Allocation
+         {
+@@ -59,6 +67,8 @@
+         [[nodiscard]] std::string readString(uint32_t address, size_t limit = 1024u) const;
+ 
+         [[nodiscard]] uint32_t allocate(uint32_t size, uint32_t alignment = 16u, std::optional<uint32_t> fixed = std::nullopt);
++        // ER-385: the highest place it fits into, as the console's kernel does for AllocSysMemory's type 1 and for thread stacks.
++        [[nodiscard]] uint32_t allocateFromTop(uint32_t size);
+         [[nodiscard]] bool freeAllocation(uint32_t address);
+         [[nodiscard]] uint32_t maxFreeMemory() const;
+         [[nodiscard]] uint32_t totalFreeMemory() const;
+@@ -88,7 +98,7 @@
+         std::vector<uint8_t> m_scratch;
+         std::unordered_map<uint32_t, uint32_t> m_hardware;
+         std::vector<Allocation> m_allocations;
+-        uint32_t m_heapCursor = HeapBase;
++        uint32_t m_heapCursor = heapBase();
+         uint32_t m_interruptStatus = 0;
+         uint32_t m_interruptMask = 0;
+         uint32_t m_interruptControl = 1;
+diff -ruN a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp	2026-12-11 04:53:42.717940200 -0500
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp	2026-12-14 14:26:59.973546200 -0500
+@@ -9,11 +9,17 @@
+ #include <algorithm>
+ #include <array>
+ #include <cctype>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+ #include <limits>
++#include <mutex>
+ #include <string>
+ #include <system_error>
++#include <thread>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -40,6 +46,26 @@
+         constexpr uint32_t kCdvdSyncTimeout = 15000u;
+         constexpr uint32_t kCdvdmanVersion = 0x0226u;
+ 
++        // ER-385: how long a read takes: until the first sector comes by, then the sectors at the DVD's fourfold speed (2,700 a
++        // second, as the EE's reader counts). The first part is an estimate: half a turn of the disc near the middle of a DVD.
++        // It matters: Eternal Ring's driver asks for one sector too many at the end of some lines, and that one falls on sound
++        // which has been played when a disc delivers it, but not when it comes at once.
++        constexpr uint64_t kReadLatencyCycles = 11u * 36'864u;
++        constexpr uint64_t kSectorCycles = 36'864'000u / 2'700u;
++
++        constexpr uint32_t kCdvdNotReady = 6u;
++
++        // PS2X_IOP_DISC_LOG=1: one line per read of an IOP module.
++        bool discLogEnabled()
++        {
++            static const bool s_on = []
++            {
++                const char *v = std::getenv("PS2X_IOP_DISC_LOG");
++                return v != nullptr && v[0] != 0 && v[0] != '0';
++            }();
++            return s_on;
++        }
++
+         uint32_t alignSectors(uint64_t bytes)
+         {
+             return static_cast<uint32_t>((bytes + kSectorSize - 1u) / kSectorSize);
+@@ -175,18 +201,29 @@
+             std::vector<size_t> children;
+         };
+ 
+-        Impl(IopHost &hostRef, IopMemory &memoryRef, IopKernel &kernelRef)
+-            : host(hostRef), memory(memoryRef), kernel(kernelRef)
++        Impl(IopHost &hostRef, IopMemory &memoryRef, IopKernel &kernelRef, uint64_t &dueRef)
++            : host(hostRef), memory(memoryRef), kernel(kernelRef), due(dueRef)
+         {
+         }
+ 
+         ~Impl()
+         {
++            dropPendingRead();
++            if (worker.joinable())
++            {
++                {
++                    const std::lock_guard<std::mutex> lock(workerMutex);
++                    workerStops = true;
++                }
++                workerWake.notify_all();
++                worker.join();
++            }
+             closeFiles();
+         }
+ 
+         void reset()
+         {
++            dropPendingRead();
+             closeFiles();
+             callback = {};
+             initialized = false;
+@@ -202,6 +239,7 @@
+             nodes.clear();
+             metadataSectors.clear();
+             imageHandle = 0u;
++            eeFile = {};
+         }
+ 
+         bool dispatchImport(uint16_t ordinal, IopCpuState &cpu)
+@@ -228,15 +266,22 @@
+                 return true;
+ 
+             case 6: // sceCdRead
+-                if (readSectors(a0, a1, a2))
++                if (busy())
++                {
++                    cpu.gpr[2] = 0u;
++                    return true;
++                }
++                if (startEeRead(a0, a1, a2) || readSectors(a0, a1, a2))
+                 {
+-                    signalCommandComplete();
++                    if (!busy())
++                        signalCommandComplete();
+                     if (callback.address != 0u)
+                     {
+                         completionCallback = CompletionCallback{
+                             callback.address,
+                             callback.gp,
+                             kCdvdCallbackRead,
++                            busy() ? due - *clock : 0u,
+                         };
+                     }
+                     cpu.gpr[2] = 1u;
+@@ -268,16 +313,20 @@
+                 cpu.gpr[2] = searchFile(a0, a1) ? 1u : 0u;
+                 return true;
+ 
+-            case 11: // sceCdSync
+-                cpu.gpr[2] = 0u;
++            case 11: // sceCdSync: 0 waits, 1 asks
++                if (a0 == 0u)
++                    waitForRead(cpu);
++                cpu.gpr[2] = a0 != 0u && busy() ? 1u : 0u;
+                 return true;
+ 
+             case 12: // sceCdGetDiskType
+                 cpu.gpr[2] = kCdvdTypePs2Dvd;
+                 return true;
+ 
+-            case 13: // sceCdDiskReady
+-                cpu.gpr[2] = kCdvdReadyComplete;
++            case 13: // sceCdDiskReady: 0 waits, 1 asks
++                if (a0 == 0u)
++                    waitForRead(cpu);
++                cpu.gpr[2] = a0 != 0u && busy() ? kCdvdNotReady : kCdvdReadyComplete;
+                 return true;
+ 
+             case 28: // sceCdStatus
+@@ -348,6 +397,30 @@
+             }
+         }
+ 
++        void attachClock(const uint64_t *cycles) noexcept { clock = cycles; }
++
++        // ER-385: the read that is on its way is complete.
++        void finishRead()
++        {
++            if (!busy())
++                return;
++            const auto start = std::chrono::steady_clock::now();
++            {
++                std::unique_lock<std::mutex> lock(workerMutex);
++                workerDone.wait(lock, [this] { return !jobWaiting; });
++            }
++            eeHandle = job.handle;
++            due = kNothingDue;
++            const bool ok = job.ok && memory.writeRam(job.destination, job.bytes.data(), job.bytes.size());
++            lastError = ok ? kCdvdErrorNone : kCdvdErrorRead;
++            signalCommandComplete();
++            if (discLogEnabled())
++                std::fprintf(stderr, "[iop-disc] lsn=0x%X sectors=%zu to 0x%06X %s, sector %llu of the file; the drive took %.3f ms, the game thread waited %.3f ms\n",
++                             job.lsn, job.bytes.size() / kSectorSize, job.destination, ok ? "read" : "FAILED",
++                             static_cast<unsigned long long>(job.offset / kSectorSize), job.milliseconds,
++                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
++        }
++
+         std::optional<CompletionCallback> takeCompletionCallback() noexcept
+         {
+             std::optional<CompletionCallback> result = completionCallback;
+@@ -356,6 +429,74 @@
+         }
+ 
+     private:
++        [[nodiscard]] bool busy() const noexcept { return due != kNothingDue; }
++
++        // A thread sleeps until the read is complete; in a function the EE called, or a handler, nobody can wait: complete it now.
++        void waitForRead(IopCpuState &cpu)
++        {
++            if (!busy())
++                return;
++            if (kernel.inThread())
++                kernel.delayCurrentUntil(due, cpu);
++            else
++                finishRead();
++        }
++
++        void dropPendingRead()
++        {
++            std::unique_lock<std::mutex> lock(workerMutex);
++            workerDone.wait(lock, [this] { return !jobWaiting; });
++            if (busy())
++                eeHandle = job.handle;
++            due = kNothingDue;
++        }
++
++        void work()
++        {
++            std::unique_lock<std::mutex> lock(workerMutex);
++            for (;;)
++            {
++                workerWake.wait(lock, [this] { return workerStops || jobWaiting; });
++                if (workerStops)
++                    return;
++                lock.unlock();
++                const auto start = std::chrono::steady_clock::now();
++                size_t bytesRead = 0u;
++                if (job.handle == 0u)
++                    job.handle = host.openHostFile(eeFile.path);
++                job.ok = job.handle != 0u && host.readHostFile(job.handle, job.offset, job.bytes.data(), job.wanted, bytesRead) && bytesRead == job.wanted;
++                job.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++                lock.lock();
++                jobWaiting = false;
++                workerDone.notify_all();
++            }
++        }
++
++        // ER-385: starts a read of a file the EE has found. False: not such a sector (or no clock), the caller reads at once.
++        bool startEeRead(uint32_t lsn, uint32_t sectors, uint32_t destination)
++        {
++            const uint64_t byteCount = static_cast<uint64_t>(sectors) * kSectorSize;
++            const uint32_t physical = IopMemory::physicalAddress(destination);
++            if (clock == nullptr || byteCount == 0u || physical > IopMemory::RamSize || byteCount > IopMemory::RamSize - physical ||
++                !findEeFile(lsn))
++                return false;
++            job.handle = eeHandle; // 0: the worker opens the file first
++            job.lsn = lsn;
++            job.destination = destination;
++            job.offset = static_cast<uint64_t>(lsn - eeFile.firstSector) * kSectorSize;
++            job.bytes.assign(static_cast<size_t>(byteCount), 0u); // what lies past the file's end reads as zeros, as on the EE
++            job.wanted = static_cast<size_t>(std::min<uint64_t>(byteCount, eeFile.size > job.offset ? eeFile.size - job.offset : 0u));
++            {
++                const std::lock_guard<std::mutex> lock(workerMutex);
++                jobWaiting = true;
++            }
++            if (!worker.joinable())
++                worker = std::thread(&Impl::work, this);
++            workerWake.notify_one();
++            due = *clock + kReadLatencyCycles + sectors * kSectorCycles;
++            return true;
++        }
++
+         int ensureInterruptEventFlag()
+         {
+             if (interruptEventFlagId == 0)
+@@ -377,6 +518,9 @@
+             if (imageHandle != 0u)
+                 host.closeHostFile(imageHandle);
+             imageHandle = 0u;
++            if (eeHandle != 0u)
++                host.closeHostFile(eeHandle);
++            eeHandle = 0u;
+             for (IsoNode &node : nodes)
+             {
+                 if (node.handle != 0u)
+@@ -651,8 +795,53 @@
+             return host.readHostFile(node->handle, offset, destination, wanted, bytesRead) && bytesRead == wanted;
+         }
+ 
++        // ER-385: the file the EE has found at this sector, if any.
++        bool findEeFile(uint32_t lsn)
++        {
++            if (!voiceLinesEnabled())
++                return false;
++            if (lsn < eeFile.firstSector || lsn - eeFile.firstSector >= eeFile.sectors)
++            {
++                HostDiscFile file;
++                if (!host.findDiscFile(lsn, file) || lsn < file.firstSector || lsn - file.firstSector >= file.sectors)
++                    return false;
++                if (eeHandle != 0u)
++                    host.closeHostFile(eeHandle);
++                eeHandle = 0u;
++                eeFile = std::move(file);
++            }
++            return true;
++        }
++
++        // The same without a clock: at once. found stays false if the EE knows no file there.
++        bool readEeFile(uint32_t lsn, uint8_t *destination, size_t byteCount, bool &found)
++        {
++            found = findEeFile(lsn);
++            if (found && eeHandle == 0u)
++                eeHandle = host.openHostFile(eeFile.path);
++            if (!found || eeHandle == 0u)
++                return false;
++            const uint64_t offset = static_cast<uint64_t>(lsn - eeFile.firstSector) * kSectorSize;
++            const size_t wanted = static_cast<size_t>(std::min<uint64_t>(byteCount, eeFile.size > offset ? eeFile.size - offset : 0u));
++            std::memset(destination + wanted, 0, byteCount - wanted);
++            size_t bytesRead = 0u;
++            return host.readHostFile(eeHandle, offset, destination, wanted, bytesRead) && bytesRead == wanted;
++        }
++
+         bool readSectors(uint32_t lsn, uint32_t sectors, uint32_t destination)
+         {
++            if (!discLogEnabled())
++                return readDisc(lsn, sectors, destination);
++            const auto start = std::chrono::steady_clock::now();
++            const bool ok = readDisc(lsn, sectors, destination);
++            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++            if (ok || ++refusedReads <= 8u) // a driver may ask for ever
++                std::fprintf(stderr, "[iop-disc] lsn=0x%X sectors=%u to 0x%06X %s at once, %.3f ms\n", lsn, sectors, destination, ok ? "read" : "REFUSED", ms);
++            return ok;
++        }
++
++        bool readDisc(uint32_t lsn, uint32_t sectors, uint32_t destination)
++        {
+             if (sectors == 0u)
+             {
+                 lastError = kCdvdErrorNone;
+@@ -667,8 +856,10 @@
+             const size_t byteCount = static_cast<size_t>(byteCount64);
+             std::vector<uint8_t> bytes(byteCount, 0u);
+ 
+-            bool read = false;
+-            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
++            // The order of the EE's own reader: its files first, then the image. The IOP's own map comes last.
++            bool eeSectors = false;
++            bool read = readEeFile(lsn, bytes.data(), byteCount, eeSectors);
++            const std::string imagePath = read ? std::string() : host.hostPath(HostPathKind::CdImage);
+             if (!imagePath.empty())
+             {
+                 if (imageHandle == 0u)
+@@ -685,7 +876,7 @@
+                 }
+             }
+ 
+-            if (!read && buildVirtualIso())
++            if (!read && !eeSectors && buildVirtualIso())
+             {
+                 read = true;
+                 for (uint32_t sector = 0u; sector < sectors; ++sector)
+@@ -710,6 +901,25 @@
+         IopHost &host;
+         IopMemory &memory;
+         IopKernel &kernel;
++        uint64_t &due;                   // ER-385: the cycle at which the read that is on its way is complete, or kNothingDue
++        const uint64_t *clock = nullptr; // and the IOP's clock; none: every read is complete at once
++        struct Job
++        {
++            uint64_t handle = 0u;
++            uint64_t offset = 0u;
++            size_t wanted = 0u;
++            std::vector<uint8_t> bytes;
++            uint32_t lsn = 0u;
++            uint32_t destination = 0u;
++            bool ok = false;
++            double milliseconds = 0.0;
++        } job; // the worker's while jobWaiting; so is eeFile
++        std::thread worker;
++        std::mutex workerMutex;
++        std::condition_variable workerWake;
++        std::condition_variable workerDone;
++        bool jobWaiting = false;
++        bool workerStops = false;
+         Callback callback;
+         std::optional<CompletionCallback> completionCallback;
+         bool initialized = false;
+@@ -720,6 +930,9 @@
+         uint32_t lastReadTimeout = 0u;
+         int interruptEventFlagId = 0;
+         uint64_t imageHandle = 0u;
++        HostDiscFile eeFile;     // ER-385: the file the last sector of the EE's lay in, and its handle
++        uint64_t eeHandle = 0u;
++        uint32_t refusedReads = 0u;
+         bool virtualIsoBuilt = false;
+         bool virtualIsoValid = false;
+         uint32_t volumeSectors = 0u;
+@@ -728,7 +941,7 @@
+     };
+ 
+     IopCdvd::IopCdvd(IopHost &host, IopMemory &memory, IopKernel &kernel)
+-        : m_impl(std::make_unique<Impl>(host, memory, kernel))
++        : m_impl(std::make_unique<Impl>(host, memory, kernel, m_due))
+     {
+     }
+ 
+@@ -739,6 +952,16 @@
+         m_impl->reset();
+     }
+ 
++    void IopCdvd::attachClock(const uint64_t *cycles) noexcept
++    {
++        m_impl->attachClock(cycles);
++    }
++
++    void IopCdvd::complete()
++    {
++        m_impl->finishRead();
++    }
++
+     bool IopCdvd::dispatchImport(uint16_t ordinal, IopCpuState &cpu)
+     {
+         return m_impl->dispatchImport(ordinal, cpu);
+diff -ruN a/ps2xIOP/src/emulator/imports/iop_cdvd.h b/ps2xIOP/src/emulator/imports/iop_cdvd.h
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.h	2026-12-11 04:53:42.717940200 -0500
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.h	2026-12-14 14:26:59.945531300 -0500
+@@ -23,6 +23,7 @@
+             uint32_t address = 0u;
+             uint32_t gp = 0u;
+             uint32_t reason = 0u;
++            uint64_t delayCycles = 0u; // ER-385: until the read is complete
+         };
+ 
+         IopCdvd(IopHost &host, IopMemory &memory, IopKernel &kernel);
+@@ -33,11 +34,18 @@
+ 
+         void reset() noexcept;
+ 
++        // ER-385: with a clock, sectors of the EE's files arrive after the time a disc needs. A worker thread fetches them meanwhile.
++        void attachClock(const uint64_t *cycles) noexcept;
++        [[nodiscard]] uint64_t nextEventCycle() const noexcept { return m_due; } // when the read that is on its way is complete
++        void complete();                                                         // it is: its data lies in the IOP's memory now
++
+         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu);
+         [[nodiscard]] std::optional<CompletionCallback> takeCompletionCallback() noexcept;
+ 
+     private:
+         class Impl;
++        static constexpr uint64_t kNothingDue = ~uint64_t{0u};
++        uint64_t m_due = kNothingDue;
+         std::unique_ptr<Impl> m_impl;
+     };
+ }
+diff -ruN a/ps2xIOP/src/emulator/imports/iop_sysmem.cpp b/ps2xIOP/src/emulator/imports/iop_sysmem.cpp
+--- a/ps2xIOP/src/emulator/imports/iop_sysmem.cpp	2026-12-12 13:58:12.313061000 -0500
++++ b/ps2xIOP/src/emulator/imports/iop_sysmem.cpp	2026-12-14 14:26:59.945531300 -0500
+@@ -29,7 +29,8 @@
+         {
+             const uint32_t address = a0 == 2u
+                                          ? m_memory.allocate(a1, 16u, a2)
+-                                         : m_memory.allocate(a1, 16u);
++                                     : a0 == 1u ? m_memory.allocateFromTop(a1)
++                                                : m_memory.allocate(a1, 16u);
+             setV0(address);
+             return true;
+         }
+diff -ruN a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp	2026-12-13 19:25:26.942543100 -0500
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp	2026-12-14 14:26:59.960042100 -0500
+@@ -36,7 +36,6 @@
+     namespace
+     {
+         constexpr uint32_t kRamSize = IopMemory::RamSize;
+-        constexpr uint32_t kKernelHeapBase = IopMemory::HeapBase;
+         constexpr uint32_t kKernelHeapLimit = IopMemory::HeapLimit;
+         constexpr uint32_t kCallStackBase = kKernelHeapLimit;
+         constexpr uint32_t kCallStackLimit = 0x001FFF00u;
+@@ -170,6 +169,7 @@
+                 memory.attachSpu2(&spu2);
+             }
+             timrman.setHardwareInterrupts(driverOn);
++            cdvd.attachClock(&totalCycles);
+             if (profile)
+                 profileClockNanoseconds = clockCost();
+             reset();
+@@ -259,6 +259,13 @@
+                 pendingDmaInterrupts[*irq] = totalCycles;
+         }
+ 
++        // ER-385: a disc read that is complete.
++        void serviceDisc()
++        {
++            if (totalCycles >= cdvd.nextEventCycle())
++                cdvd.complete();
++        }
++
+         // ER-386 (B9): the running code has switched interrupts off (CpuSuspendIntr, CpuDisableIntr) or is an interrupt handler.
+         bool interruptsHeld() const
+         {
+@@ -346,6 +353,7 @@
+             while (totalCycles < limit)
+             {
+                 serviceSpu2();
++                serviceDisc();
+                 servicePendingDmaInterrupts();
+                 servicePendingGuestCallbacks();
+                 serviceTimers();
+@@ -364,7 +372,7 @@
+ 
+         RpcResult handleRpc(const RpcRequest &request)
+         {
+-            const ProfileScope scope(*this, profileRpcNanoseconds);
++            const ProfileScope scope(*this, profileRpcNanoseconds, true, &profileRpcLongest);
+             idleUntil = 0u;
+             finishHigherPriorityThreads(request.sid);
+             return rpc.handleRpc(request, *this);
+@@ -372,18 +380,24 @@
+ 
+         struct ProfileScope
+         {
+-            ProfileScope(Impl &implRef, uint64_t &sumRef, bool onRef = true) : on(implRef.profile && onRef), sum(sumRef)
++            ProfileScope(Impl &implRef, uint64_t &sumRef, bool onRef = true, uint64_t *longestRef = nullptr)
++                : on(implRef.profile && onRef), sum(sumRef), longest(longestRef)
+             {
+                 if (on)
+                     start = std::chrono::steady_clock::now();
+             }
+             ~ProfileScope()
+             {
+-                if (on)
+-                    sum += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
++                if (!on)
++                    return;
++                const uint64_t spent = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
++                sum += spent;
++                if (longest != nullptr)
++                    *longest = std::max(*longest, spent);
+             }
+             const bool on;
+             uint64_t &sum;
++            uint64_t *const longest;
+             std::chrono::steady_clock::time_point start;
+         };
+ 
+@@ -406,15 +420,16 @@
+         {
+             if (!profile || totalCycles < profileNextCycle)
+                 return;
+-            std::fprintf(stderr, "[iop-prof] t=%.2f run_ms=%.3f rpc_ms=%.3f instr=%llu imports=%llu ticks=%llu slices=%llu idle=%llu rpc_waits=%llu\n",
++            std::fprintf(stderr, "[iop-prof] t=%.2f run_ms=%.3f rpc_ms=%.3f instr=%llu imports=%llu ticks=%llu slices=%llu idle=%llu rpc_waits=%llu rpc_max_ms=%.3f\n",
+                          static_cast<double>(totalCycles) / static_cast<double>(kIopClockHz),
+                          (static_cast<double>(profileRunNanoseconds) - static_cast<double>(profileClockNanoseconds) * static_cast<double>(profileSlices / kProfileEvery)) *
+                              kProfileEvery / 1.0e6,
+                          static_cast<double>(profileRpcNanoseconds) / 1.0e6,
+                          static_cast<unsigned long long>(totalInstructions - profileInstructions), static_cast<unsigned long long>(profileImports),
+                          static_cast<unsigned long long>(profileTicks), static_cast<unsigned long long>(profileSlices),
+-                         static_cast<unsigned long long>(profileIdle), static_cast<unsigned long long>(profileRpcWaits));
+-            profileRunNanoseconds = profileRpcNanoseconds = profileTicks = profileSlices = profileIdle = profileRpcWaits = profileImports = 0u;
++                         static_cast<unsigned long long>(profileIdle), static_cast<unsigned long long>(profileRpcWaits),
++                         static_cast<double>(profileRpcLongest) / 1.0e6);
++            profileRunNanoseconds = profileRpcNanoseconds = profileRpcLongest = profileTicks = profileSlices = profileIdle = profileRpcWaits = profileImports = 0u;
+             profileInstructions = totalInstructions;
+             profileNextCycle = totalCycles + kIopClockHz;
+         }
+@@ -484,15 +499,20 @@
+                 cpu.gpr[2] = value;
+             };
+ 
+-            if (iequals(call.library, "sysmem") && sysmem.dispatchImport(call.ordinal, cpu))
+-                return ImportDisposition::Handled;
++            if (iequals(call.library, "sysmem"))
++            {
++                if (call.ordinal == 5u) // FreeSysMemory: a read still on its way would land in somebody else's memory
++                    cdvd.complete();
++                if (sysmem.dispatchImport(call.ordinal, cpu))
++                    return ImportDisposition::Handled;
++            }
+ 
+             if (iequals(call.library, "cdvdman") && cdvd.dispatchImport(call.ordinal, cpu))
+             {
+                 if (const auto callback = cdvd.takeCompletionCallback())
+                 {
+                     pendingGuestCallbacks.emplace(
+-                        totalCycles + kCdvdCompletionCycles,
++                        totalCycles + callback->delayCycles + kCdvdCompletionCycles,
+                         ScheduledGuestCallback{
+                             callback->address,
+                             callback->gp,
+@@ -648,6 +668,7 @@
+                 if (!step(cpu))
+                     break;
+                 serviceSpu2();
++                serviceDisc();
+                 if (!servicingDmaInterrupts && !pendingDmaInterrupts.empty())
+                     servicePendingDmaInterrupts();
+                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
+@@ -815,6 +836,7 @@
+                 while (totalCycles < target)
+                 {
+                     serviceSpu2();
++                    serviceDisc();
+                     servicePendingDmaInterrupts();
+                     servicePendingGuestCallbacks();
+                     serviceTimers();
+@@ -830,6 +852,7 @@
+                         if (!pendingGuestCallbacks.empty())
+                             nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
+                         nextWake = timrman.nextEventCycle(nextWake);
++                        nextWake = std::min(nextWake, cdvd.nextEventCycle());
+                         if (spu2On)
+                             nextWake = std::min(nextWake, spu2.nextEventCycle());
+                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
+@@ -983,6 +1006,7 @@
+         bool rpcLimitReported = false;
+         uint64_t profileRunNanoseconds = 0u;
+         uint64_t profileRpcNanoseconds = 0u;
++        uint64_t profileRpcLongest = 0u; // ER-385: the longest single call of the second
+         static constexpr uint64_t kProfileEvery = 64u;
+         uint64_t profileClockNanoseconds = 0u;
+         uint64_t profileTicks = 0u;
+diff -ruN a/ps2xIOP/src/emulator/services/iop_module_loader.cpp b/ps2xIOP/src/emulator/services/iop_module_loader.cpp
+--- a/ps2xIOP/src/emulator/services/iop_module_loader.cpp	2026-12-11 04:53:42.722940300 -0500
++++ b/ps2xIOP/src/emulator/services/iop_module_loader.cpp	2026-12-14 14:26:59.966043100 -0500
+@@ -432,7 +432,7 @@
+         if (relocate)
+         {
+             base = alignUp(moduleCursor, 0x100u);
+-            if (base + span >= IopMemory::HeapBase)
++            if (base + span >= IopMemory::heapBase())
+             {
+                 result.error = IopImageLoadError::ArenaExhausted;
+                 return result;
+diff -ruN a/ps2xIOP/tests/iop_import_tests.cpp b/ps2xIOP/tests/iop_import_tests.cpp
+--- a/ps2xIOP/tests/iop_import_tests.cpp	2026-12-11 04:53:42.725940400 -0500
++++ b/ps2xIOP/tests/iop_import_tests.cpp	2026-12-14 14:27:00.064457900 -0500
+@@ -10,12 +10,15 @@
+ 
+ #include <cstdint>
+ #include <chrono>
++#include <cstdlib>
+ #include <cstring>
+ #include <iostream>
+ #include <fstream>
+ #include <filesystem>
++#include <map>
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
+ namespace
+ {
+@@ -66,6 +69,70 @@
+         std::filesystem::path root;
+     };
+ 
++    // ER-385: files the EE has found, at sectors of its own, beside a disc folder the IOP lays out itself.
++    class TwoMapsHost final : public NullHost
++    {
++    public:
++        struct File
++        {
++            uint32_t firstSector = 0u;
++            std::vector<uint8_t> bytes;
++        };
++
++        std::string hostPath(HostPathKind kind) const override
++        {
++            return kind == HostPathKind::CdRoot ? root.string() : std::string{};
++        }
++        bool findDiscFile(uint32_t sector, HostDiscFile &out) const override
++        {
++            ++lookups;
++            for (const auto &[name, file] : eeFiles)
++            {
++                const uint32_t sectors = static_cast<uint32_t>((file.bytes.size() + 2047u) / 2048u);
++                if (sector >= file.firstSector && sector - file.firstSector < sectors)
++                {
++                    out = {name, file.firstSector, sectors, file.bytes.size()};
++                    return true;
++                }
++            }
++            return false;
++        }
++        uint64_t openHostFile(std::string_view path) override
++        {
++            std::vector<uint8_t> bytes;
++            if (const auto file = eeFiles.find(std::string(path)); file != eeFiles.end())
++                bytes = file->second.bytes;
++            else
++            {
++                std::ifstream stream(std::filesystem::path(std::string(path)), std::ios::binary);
++                if (!stream)
++                    return 0u;
++                bytes.assign(std::istreambuf_iterator<char>(stream), {});
++            }
++            open[++lastHandle] = std::move(bytes);
++            return lastHandle;
++        }
++        bool readHostFile(uint64_t handle, uint64_t offset, void *destination, size_t size, size_t &bytesRead) override
++        {
++            bytesRead = 0u;
++            ++reads;
++            const auto file = open.find(handle);
++            if (file == open.end() || offset > file->second.size())
++                return false;
++            bytesRead = std::min<size_t>(size, file->second.size() - static_cast<size_t>(offset));
++            std::memcpy(destination, file->second.data() + offset, bytesRead);
++            return true;
++        }
++        void closeHostFile(uint64_t handle) override { open.erase(handle); }
++
++        std::filesystem::path root;
++        std::map<std::string, File> eeFiles;
++        std::map<uint64_t, std::vector<uint8_t>> open;
++        uint64_t lastHandle = 0u;
++        mutable uint32_t lookups = 0u;
++        uint32_t reads = 0u;
++    };
++
+     class RecordingExecutor final : public IopGuestExecutor
+     {
+     public:
+@@ -274,6 +341,198 @@
+         return passed;
+     }
+ 
++    std::vector<uint8_t> discPattern(size_t size, uint32_t seed)
++    {
++        std::vector<uint8_t> bytes(size);
++        for (size_t i = 0u; i < size; ++i)
++            bytes[i] = static_cast<uint8_t>((i * 2654435761u + seed) >> 13u);
++        return bytes;
++    }
++
++    // ER-385: a module reads the sector numbers the EE's search gave the game (Eternal Ring's voice lines).
++    bool testOneDiscMap()
++    {
++        constexpr uint32_t buffer = 0x20000u, sector = 2048u;
++        TwoMapsHost host;
++        host.root = std::filesystem::temp_directory_path() /
++                    ("ps2x-iop-disc-map-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
++        std::error_code error;
++        std::filesystem::create_directories(host.root, error);
++        const std::vector<uint8_t> own = discPattern(3u * sector, 7u);
++        std::ofstream(host.root / "OWN.DAT", std::ios::binary).write(reinterpret_cast<const char *>(own.data()), static_cast<std::streamsize>(own.size()));
++        host.eeFiles["DATA.BIN"] = {0x100000u, discPattern(5u * sector, 1u)};
++        host.eeFiles["VOICE.ADX"] = {0x100006u, discPattern(40u * sector + 100u, 2u)}; // 41 sectors, the last with 100 bytes
++        const std::vector<uint8_t> &data = host.eeFiles["DATA.BIN"].bytes, &voice = host.eeFiles["VOICE.ADX"].bytes;
++
++        IopMemory memory;
++        IopKernel kernel(memory);
++        kernel.reset();
++        IopCdvd cdvd(host, memory, kernel);
++        cdvd.reset();
++
++        const auto call = [&](uint16_t ordinal, uint32_t a0, uint32_t a1, uint32_t a2)
++        {
++            IopCpuState cpu{};
++            cpu.gpr[4] = a0;
++            cpu.gpr[5] = a1;
++            cpu.gpr[6] = a2;
++            return cdvd.dispatchImport(ordinal, cpu) ? cpu.gpr[2] : 0xFFFFFFFFu;
++        };
++        // Reads into a buffer full of 0xEE and compares with the file; what lies past its end must be zeros, and the byte after the read untouched.
++        const auto reads = [&](uint32_t lsn, uint32_t sectors, const std::vector<uint8_t> &file, size_t offset)
++        {
++            const std::vector<uint8_t> dirt(static_cast<size_t>(sectors) * sector + 1u, 0xEEu);
++            (void)memory.writeRam(buffer, dirt.data(), dirt.size());
++            if (call(6u, lsn, sectors, buffer) != 1u || call(8u, 0u, 0u, 0u) != 0u || call(11u, 1u, 0u, 0u) != 0u)
++                return false;
++            std::vector<uint8_t> got(dirt.size());
++            (void)memory.readRam(buffer, got.data(), got.size());
++            for (size_t i = 0u; i + 1u < got.size(); ++i)
++                if (got[i] != (offset + i < file.size() ? file[offset + i] : 0u))
++                    return false;
++            return got.back() == 0xEEu;
++        };
++
++        bool passed = expect(reads(0x100006u, 1u, voice, 0u), "a sector of the EE's map was not read") &&
++                      expect(reads(0x100007u, 32u, voice, sector), "a long read of an EE file is wrong") &&
++                      expect(reads(0x100002u, 3u, data, 2u * sector), "the second EE file was not found") &&
++                      expect(reads(0x100006u + 40u, 1u, voice, 40u * sector), "the file's last, partial sector is wrong") &&
++                      expect(reads(0x100006u + 38u, 16u, voice, 38u * sector), "a read past the end of the file is wrong");
++        const uint32_t lookups = host.lookups, files = static_cast<uint32_t>(host.open.size()), readCount = host.reads;
++        for (uint32_t i = 0u; passed && i < 10u; ++i)
++            passed = expect(reads(0x100006u + i, 4u, voice, i * sector), "a stream does not go on");
++        passed = passed && expect(host.lookups == lookups && host.open.size() == files && host.reads == readCount + 10u,
++                                  "a stream asks the map, opens the file or reads more than once per request");
++
++        // The gap behind the files, and anything else nobody knows, is refused; a buffer outside the memory too.
++        passed = passed && expect(call(6u, 0x100005u, 1u, buffer) == 0u && call(8u, 0u, 0u, 0u) == 0x30u, "a sector of no file was read") &&
++                 expect(call(6u, 0x00F00000u, 1u, buffer) == 0u, "a sector outside both maps was read") &&
++                 expect(call(6u, 0x100006u, 2u, IopMemory::RamSize - sector) == 0u, "a read past the IOP's memory was accepted") &&
++                 expect(reads(0x100006u, 2u, voice, 0u), "a good read after refused ones fails");
++
++        // The IOP's own search and its sectors go on working beside the EE's.
++        const char path[] = "cdrom0:\\OWN.DAT;1";
++        (void)memory.writeRam(0x2480u, path, sizeof(path));
++        passed = passed && expect(call(10u, 0x2400u, 0x2480u, 0u) == 1u, "the IOP's own search fails");
++        const uint32_t ownSector = memory.read32(0x2400u);
++        passed = passed && expect(ownSector < 0x100000u && reads(ownSector, 3u, own, 0u), "the IOP's own sectors are wrong") &&
++                 expect(reads(0x100007u, 2u, voice, sector), "the EE's sectors are wrong after the IOP's own");
++
++        // Where both maps hold a sector the EE's file is meant, as for the EE itself.
++        host.eeFiles["SAME.BIN"] = {ownSector, discPattern(sector, 3u)};
++        passed = passed && expect(reads(ownSector, 1u, host.eeFiles["SAME.BIN"].bytes, 0u), "the EE's map does not come first") &&
++                 expect(reads(ownSector + 1u, 2u, own, sector), "the IOP's own sector behind it is lost");
++
++        cdvd.reset();
++        passed = passed && expect(host.open.empty(), "a reset leaves files open") &&
++                 expect(reads(0x100006u, 1u, voice, 0u), "no read after a reset");
++        std::filesystem::remove_all(host.root, error);
++        return passed;
++    }
++
++    // ER-385: with the IOP's clock a read of the EE's sectors takes a disc's time, and its data arrives at the end.
++    bool testReadTakesTime()
++    {
++        constexpr uint32_t buffer = 0x20000u, sector = 2048u, first = 0x100000u;
++        TwoMapsHost host;
++        host.eeFiles["VOICE.ADX"] = {first, discPattern(64u * sector, 5u)};
++        const std::vector<uint8_t> &voice = host.eeFiles["VOICE.ADX"].bytes;
++        IopMemory memory;
++        IopKernel kernel(memory);
++        kernel.reset();
++        IopCdvd cdvd(host, memory, kernel);
++        cdvd.reset();
++        uint64_t clock = 1'000'000u;
++        cdvd.attachClock(&clock);
++        IopCpuState cpu{};
++        const auto call = [&](uint16_t ordinal, uint32_t a0, uint32_t a1, uint32_t a2)
++        {
++            cpu = {};
++            cpu.gpr[4] = a0;
++            cpu.gpr[5] = a1;
++            cpu.gpr[6] = a2;
++            return cdvd.dispatchImport(ordinal, cpu) ? cpu.gpr[2] : 0xFFFFFFFFu;
++        };
++        const auto holds = [&](size_t offset, size_t bytes)
++        {
++            std::vector<uint8_t> got(bytes);
++            (void)memory.readRam(buffer, got.data(), got.size());
++            return std::equal(got.begin(), got.end(), voice.begin() + static_cast<std::ptrdiff_t>(offset));
++        };
++        (void)call(37u, 0x12340u, 0u, 0u); // sceCdCallback
++        if (!expect(cdvd.nextEventCycle() == ~uint64_t{0u}, "something is due before any read") ||
++            !expect(call(6u, first + 1u, 16u, buffer) == 1u, "the read was not accepted"))
++            return false;
++        // 16 sectors at 2,700 a second, and at least a third of a turn of the disc before them; far less than the 171 ms a stream's half lasts.
++        const uint64_t due = cdvd.nextEventCycle();
++        const auto callback = cdvd.takeCompletionCallback();
++        if (!expect(due > clock + 16u * 13'653u + 200'000u && due < clock + 36'864u * 60u, "the read takes a strange time") ||
++            !expect(callback && callback->address == 0x12340u && callback->delayCycles == due - clock, "the callback does not wait for the read") ||
++            !expect(!holds(sector, 16u), "the data is there before its time") ||
++            !expect(call(11u, 1u, 0u, 0u) == 1u && call(13u, 1u, 0u, 0u) == 6u, "the drive does not say that it is busy") ||
++            !expect(call(6u, first, 1u, buffer) == 0u, "a second read was accepted at the same time"))
++            return false;
++        clock = due;
++        cdvd.complete();
++        if (!expect(holds(sector, 16u * sector), "the data is wrong") || !expect(cdvd.nextEventCycle() == ~uint64_t{0u}, "the read is still due") ||
++            !expect(call(11u, 1u, 0u, 0u) == 0u && call(13u, 1u, 0u, 0u) == 2u && call(8u, 0u, 0u, 0u) == 0u, "the drive is not ready again"))
++            return false;
++
++        // A thread that waits sleeps until then; a function the EE called, which cannot sleep, gets its data at once.
++        constexpr uint32_t descriptor = 0x3000u;
++        memory.write32(descriptor + 8u, 0x10000u);
++        memory.write32(descriptor + 12u, 0x800u);
++        memory.write32(descriptor + 16u, 0x50u);
++        IopCpuState kernelCall{};
++        kernelCall.gpr[4] = descriptor;
++        (void)kernel.dispatchThreadImport(4u, kernelCall, clock);
++        kernelCall.gpr[4] = kernelCall.gpr[2];
++        (void)kernel.dispatchThreadImport(6u, kernelCall, clock);
++        IopThread *thread = kernel.beginNextReady(clock);
++        if (!expect(thread != nullptr, "the test's thread does not run") || !expect(call(6u, first + 20u, 2u, buffer) == 1u, "no read in a thread") ||
++            !expect(call(11u, 0u, 0u, 0u) == 0u && cpu.yielded && kernel.nextWakeCycle(0xFFFFFFFFFFu) == cdvd.nextEventCycle(), "the thread does not sleep until the read is complete") ||
++            !expect(!holds(20u * sector, 16u), "the thread's data came too early"))
++            return false;
++        kernel.endTimeslice(*thread, 0u);
++        if (!expect(call(13u, 0u, 0u, 0u) == 2u && !cpu.yielded && holds(20u * sector, 2u * sector) && cdvd.nextEventCycle() == ~uint64_t{0u},
++                    "a wait outside a thread does not complete the read"))
++            return false;
++
++        // As Eternal Ring's driver does at the end of some lines: a sector more than the buffer holds. It is written, as on the console.
++        const uint32_t block = memory.allocate(16u * sector);
++        if (!expect(call(6u, first, 17u, block) == 1u, "a read past the end of a block was refused"))
++            return false;
++        cdvd.complete();
++        std::vector<uint8_t> got(17u * sector);
++        (void)memory.readRam(block, got.data(), got.size());
++        if (!expect(std::equal(got.begin(), got.end(), voice.begin()), "a read past the end of a block is wrong"))
++            return false;
++        (void)call(6u, first, 4u, buffer);
++        cdvd.reset();
++        return expect(cdvd.nextEventCycle() == ~uint64_t{0u} && host.open.empty(), "a reset leaves a read on its way");
++    }
++
++    // ER-385: thread stacks come from the top of the memory, as the console's kernel has it, and the heap has the console's room.
++    bool testMemoryFromTheTop()
++    {
++        IopMemory memory;
++        const uint32_t all = memory.totalFreeMemory();
++        const uint32_t buffer = memory.allocate(0x10000u), stack = memory.allocateFromTop(0x840u), second = memory.allocateFromTop(0x840u);
++        const bool placed = expect(stack == IopMemory::HeapLimit - 0x900u && second == stack - 0x900u, "the top is not used first") &&
++                            expect(memory.allocate(0x100u) == buffer + 0x10000u, "the place behind a buffer is not free") &&
++                            expect(memory.freeAllocation(stack) && memory.allocateFromTop(0x900u) == stack, "a hole at the top is not used again") &&
++                            expect(memory.freeAllocation(second) && memory.allocateFromTop(0x1000u) == stack - 0x1000u, "a block too large for a hole is misplaced");
++        if (!placed)
++            return false;
++        // The boot bank and the area's small blocks, a spoken line, then the largest music bank of the game.
++        if (!expect(memory.allocate(0xCC60u) != 0u && memory.allocate(0xB6310u) != 0u, "a music bank does not fit beside a spoken line") ||
++            !expect(memory.allocateFromTop(all) == 0u, "more than there is was given"))
++            return false;
++        while (memory.allocateFromTop(0x4000u) != 0u)
++            ;
++        return expect(memory.totalFreeMemory() < 0x4000u + 0x1000u * 3u, "memory is left although a block would fit");
++    }
++
+     bool testTimrmanPeriodicCallback()
+     {
+         IopTimrman timrman;
+@@ -330,8 +589,18 @@
+ 
+ int main()
+ {
++    // ER-385: the disc map is on with the sound chip only; these tests need no chip. PS2X_VOICE_LINES=0 from outside: they fail, as they must.
++    if (std::getenv("PS2X_VOICE_LINES") == nullptr)
++    {
++#if defined(_WIN32)
++        (void)_putenv_s("PS2X_VOICE_LINES", "1");
++#else
++        (void)setenv("PS2X_VOICE_LINES", "1", 1);
++#endif
++    }
+     if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdSearchFile() ||
+-        !testTimrmanPeriodicCallback())
++        !testOneDiscMap() || !testReadTakesTime() ||
++        !testMemoryFromTheTop() || !testTimrmanPeriodicCallback())
+         return 1;
+     std::cout << "ps2xIOP import tests passed\n";
+     return 0;
+diff -ruN a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp	2026-12-11 04:53:42.747940500 -0500
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp	2026-12-14 14:26:59.880397100 -0500
+@@ -204,6 +204,20 @@
+         return snapshot;
+     }
+ 
++    bool findCdFileForSector(uint32_t lbn, CdDebugFileEntry &file)
++    {
++        CdFileEntry entry{};
++        if (!findRegisteredCdFileForLbn(lbn, entry))
++        {
++            return false;
++        }
++        file.hostPath = entry.hostPath;
++        file.sizeBytes = entry.sizeBytes;
++        file.baseLbn = entry.baseLbn;
++        file.sectors = entry.sectors;
++        return true;
++    }
++
+     void sceCdRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         const uint32_t a0 = getRegU32(ctx, 4); // usually lbn
+diff -ruN a/ps2xRuntime/src/lib/Kernel/Stubs/CD.h b/ps2xRuntime/src/lib/Kernel/Stubs/CD.h
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.h	2026-12-11 04:53:42.748940300 -0500
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.h	2026-12-14 14:26:59.880397100 -0500
+@@ -40,6 +40,8 @@
+     };
+ 
+     CdDebugSnapshot getCdDebugSnapshot();
++    // ER-385: the file sceCdSearchFile gave this sector to (the IOP asks: one disc map for both processors).
++    bool findCdFileForSector(uint32_t lbn, CdDebugFileEntry &file);
+     void sceCdRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceCdSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceCdGetError(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+diff -ruN a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp	2026-12-12 14:17:32.618695600 -0500
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp	2026-12-14 14:26:59.881397400 -0500
+@@ -2,6 +2,7 @@
+ 
+ #include "ps2_runtime.h"
+ #include "ps2_stubs.h"
++#include "Kernel/Stubs/CD.h"
+ #include "Kernel/Stubs/SIF.h"
+ #include "runtime/ps2_memory.h"
+ #include "Kernel/Stubs/MemoryCard.h"
+@@ -410,6 +411,20 @@
+     }
+ }
+ 
++bool PS2IopHostAdapter::findDiscFile(uint32_t sector, ps2x::iop::HostDiscFile &file) const
++{
++    ps2_stubs::CdDebugFileEntry entry;
++    if (!ps2_stubs::findCdFileForSector(sector, entry))
++    {
++        return false;
++    }
++    file.path = entry.hostPath.string();
++    file.firstSector = entry.baseLbn;
++    file.sectors = entry.sectors;
++    file.size = entry.sizeBytes;
++    return true;
++}
++
+ int32_t PS2IopHostAdapter::memoryCard(const ps2x::iop::MemoryCardRequest &request)
+ {
+     using Handler = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
+diff -ruN a/ps2xRuntime/src/lib/ps2_iop_host.h b/ps2xRuntime/src/lib/ps2_iop_host.h
+--- a/ps2xRuntime/src/lib/ps2_iop_host.h	2026-12-12 14:17:32.613114900 -0500
++++ b/ps2xRuntime/src/lib/ps2_iop_host.h	2026-12-14 14:26:59.881397400 -0500
+@@ -72,6 +72,7 @@
+                       size_t size,
+                       size_t &bytesRead) override;
+     void closeHostFile(uint64_t handle) override;
++    bool findDiscFile(uint32_t sector, ps2x::iop::HostDiscFile &file) const override; // ER-385
+ 
+     int32_t memoryCard(const ps2x::iop::MemoryCardRequest &request) override;
+ 

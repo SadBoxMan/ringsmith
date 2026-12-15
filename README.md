@@ -179,6 +179,8 @@ for; whether it becomes the default is not decided.
 | | `0` | the driver never ticks, as before |
 | `PS2X_SPU2_VOICES` | unset or `1` | with the sound chip, music and effects are heard (ER-387; without reverb until S5) |
 | | `0` | the driver runs silently, as before |
+| `PS2X_VOICE_LINES` | unset | with the sound chip the characters' spoken lines play (ER-385); muted runs as before |
+| | `0` | no spoken lines, as before (each line costs about 100 ms on the game thread) |
 | `PS2X_IOP_IDLE` | unset | the IOP skips slices in which nothing is due, with the sound chip on |
 | | `1` / `0` / `check` | always / never / both ways, compared |
 | `PS2X_SPU2_CAPTURE` | a file | records everything that reaches the chip (disc audio: never into git) |

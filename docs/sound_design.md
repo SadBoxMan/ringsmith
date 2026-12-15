@@ -228,6 +228,9 @@ in our own code. Cards S4 and S5 need a hardware reference for it; see Q3.
 
 ## 7. Recommendation and build cards (part e)
 
+**Status (ER-385, Tue 15 Dec 2026):** S2 is done (spike 78): the characters speak; all 472 lines of the disc play exactly, and a line no longer stops the game for 100 ms.
+B5 is gone, with three faults behind it (thread stacks, read time, heap size). Only with the sound chip: a muted run still loses about 100 ms per line (the cure: the chip in every run, muted at the speaker: LuciDin chose it as a card of its own, Tue 15 Dec 2026).
+
 **Status (ER-387, Mon 14 Dec 2026):** S4 is done (spike 76): music and effects are heard, LuciDin calls them right; B10 is gone. The title screen is silent on the PS2 too
 (LuciDin). Next: S2 (spoken lines) and S5 (reverb); their hand-over is `ER-387_for_S2_ER-385_and_S5_ER-388.md` in the dispatcher's notes folder.
 
