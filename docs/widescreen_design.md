@@ -138,7 +138,7 @@ changes happen on a black screen **[U]**.
 
 | Part | How it is drawn | In the wide view |
 |---|---|---|
-| HUD: compass, bars, rings | `func_00178C60` and helpers, through H4's functions | narrowed to its shape. In the 4:3 middle, or moved out to the sides (question 2) |
+| HUD: compass, bars, rings | `func_00178C60` and helpers, through H4's functions | narrowed to its shape; by default moved out to the corners, with a setting for the 4:3 middle (question 2) |
 | Text, dialogue boxes, pick-up lines | `func_00177858`, `func_00175DD8`, `func_00176410` -> `func_00178700` | narrowed, middle |
 | In-game menu | background = a copy of the last game picture over the whole width (`func_0010F768`, `func_00101C00`); panels through H4 | the background stays wide, the menu sits 4:3 in the middle. Nothing to do at the sides |
 | Fades, flashes, screen colours | `func_0010E350`, `func_0010E3C0`, `func_00108E00`: the full width, 0x6C00-0x9400 | already cover everything **[R]** |
@@ -184,7 +184,7 @@ is slow already, and that is GPU-bound (ER-444): measure that view too.
 | Card | Work and files | Proof | Size |
 |---|---|---|---|
 | **ER-445 (WS1). The wide view** (first prototype) | new `er434_wide.h` / `.cpp` (setting, H1-H3), the install line, the presenter's shape; one patch | unset: the same slots, start-up log and matrix as before; on: the matrix float = 384.0; H3 checked offline against the original for a grid of points; a capture in wide: no bare pixels (`holes.py` with K = 1). Live: LuciDin walks save room, corridor, Worshipping Area, beach; game CPU and GPU ms wide against 4:3 on one spot | about 150 lines; 1 session; Opus, medium. After ER-427; best after ER-428 |
-| **ER-446 (WS2). The 2D** | H4 and H5 in the same files | offline: every corner through H4 against the formula, the caller's memory unchanged; pictures of HUD, text, menu, shop, ring screen, title, movie, card screen in both shapes. Live: one tour | about 250 lines; 1-2 sessions; Opus, medium |
+| **ER-446 (WS2). The 2D** | H4 and H5 in the same files; the HUD at the corners by default, the 4:3 middle as a setting (question 2) | offline: every corner through H4 against the formula, the caller's memory unchanged; pictures of HUD, text, menu, shop, ring screen, title, movie, card screen in both shapes. Live: one tour | about 250 lines; 1-2 sessions; Opus, medium |
 | **ER-447 (WS3). Tour and corrections** | LuciDin plays wide through several maps and the opening; a list of what looks wrong at the sides (arm, sky, cutscene extras, vanishing near walls); fixes for what is cheap, the rest listed | each item fixed or its cause written down | 1-2 sessions, depends on the list; Opus, medium (high if a near wall must be cut properly) |
 | **ER-448 (WS4). Launcher** | the choice in the launcher's Picture page | its offline tests; LuciDin picks, launches, sees it | a few hours; may go into ER-428's launcher step; Sonnet or Opus, medium |
 
@@ -197,15 +197,18 @@ a stretched title. Enough to decide whether the wider view feels right, before t
    default.
    **Answered** (LuciDin, Mon 14 Dec 2026, 13:36, in ER-428's live run): "For "Fullscreen", we want to avoid stretching the
    image and instead expand the camera to show more of the game." The wider view, built by ER-445.
-2. **Where should the HUD sit?** Recommended: first in the 4:3 middle, where the game has it. Moving compass and bars out to the
-   screen's corners can follow as a second choice after you have seen it.
-3. **Title, logos and movies:** Recommended: 4:3 with black sides, since they are finished pictures. The alternative is
-   stretching.
-4. **Cutscenes drawn by the game:** Recommended: wide, and list what looks wrong on the tour. The alternative is 4:3 during
-   cutscenes, which changes the picture's shape each time one starts.
-5. **Which shapes?** Recommended: 16:9 first. 21:9 and 16:10 need only another number, but more testing.
-6. **When?** Recommended: WS1 right after the picture options (ER-428) and before higher resolutions (ER-218); WS2 can be
-   built then too, but its text only looks good from 2x on.
+2. **Where should the HUD sit?** Recommended: the 4:3 middle first.
+   **Answered:** "Give players a choice of where the HUD should be (Default is edges/corners when in widescreen, it'll be an
+   opt-out)". So in the wide view the HUD goes out to the corners by default, and a setting puts it back in the 4:3 middle
+   (ER-446; the corner positions are ours, Unofficial).
+3. **Title, logos and movies:** **Answered:** 4:3 with black sides, as recommended.
+4. **Cutscenes drawn by the game:** **Answered:** wide, with what looks wrong listed on the tour (ER-447), as recommended.
+5. **Which shapes?** **Answered:** 16:9 first, as recommended; 21:9 and 16:10 later.
+   5b. **A wide window too, or only the full modes?** **Answered:** every mode (Windowed, Borderless, Fullscreen) follows the
+   window's shape, with one switch for the wide view, as recommended.
+6. **When?** **Answered:** ER-445 right after ER-428 and before ER-218, as recommended.
+
+All answers: LuciDin, Tue 15 Dec 2026, about 11:50-12:05 Eastern, in ER-434's session (question 1: 14 Dec, see above).
 
 ## 10. Not verified
 
