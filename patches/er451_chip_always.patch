@@ -1,0 +1,70 @@
+diff -ruN a/ps2xIOP/include/ps2x/iop/iop_subsystem.h b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+--- a/ps2xIOP/include/ps2x/iop/iop_subsystem.h	2026-12-12 14:16:42.763972600 -0500
++++ b/ps2xIOP/include/ps2x/iop/iop_subsystem.h	2026-12-15 12:22:48.062095500 -0500
+@@ -10,8 +10,9 @@
+ 
+ namespace ps2x::iop
+ {
+-    // ER-384: whether the sound chip is modelled in this run. PS2X_SPU2=1 / 0 decides; unset, it follows PS2X_AUDIO=1 or
+-    // a recording (PS2X_AUDIO_WAV). Off: the original register table, sound DMA and HLE sceSdRemote.
++    // ER-384: whether the sound chip is modelled in this run. PS2X_SPU2=1 / 0 decides. ER-451: unset, it is on in every run, muted
++    // ones too (PS2X_AUDIO only opens the speaker); PS2X_SPU2_MUTED=0 brings back patch 61's rule: on with PS2X_AUDIO=1 or a
++    // recording (PS2X_AUDIO_WAV) only. Off: the original register table, sound DMA and HLE sceSdRemote.
+     [[nodiscard]] bool spu2Enabled() noexcept;
+ 
+     class IopSubsystem
+diff -ruN a/ps2xIOP/src/emulator/core/iop_memory.h b/ps2xIOP/src/emulator/core/iop_memory.h
+--- a/ps2xIOP/src/emulator/core/iop_memory.h	2026-12-14 14:26:59.973546200 -0500
++++ b/ps2xIOP/src/emulator/core/iop_memory.h	2026-12-15 12:22:48.063092300 -0500
+@@ -15,7 +15,7 @@
+     // ER-385: what the game's spoken lines need: the IOP reads the sectors the EE's search gave out, such a read takes a disc's
+     // time, thread stacks come from the top of the memory, and the heap is as large as the console's. Only with the sound chip: without it
+     // a stream's transfers end about 384 times too fast, and the driver would be through a line before the game has started it.
+-    // PS2X_VOICE_LINES=0: as before; 1: on whatever the chip is (for tests).
++    // PS2X_VOICE_LINES=0: as before; 1: on whatever the chip is (for tests). Since ER-451 the chip is on in muted runs too.
+     [[nodiscard]] bool voiceLinesEnabled() noexcept;
+ 
+     class IopMemory
+diff -ruN a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp	2026-12-13 23:37:23.050163600 -0500
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp	2026-12-15 12:22:48.063092300 -0500
+@@ -28,6 +28,11 @@
+         {
+             if (const int spu2 = switchValue("PS2X_SPU2"); spu2 >= 0)
+                 return spu2 == 1;
++            // ER-451 (LuciDin, Tue 15 Dec 2026): the chip runs in every run; muted means silent at the speaker only, so a muted
++            // run plays the game exactly as one with sound (without the chip each spoken line stopped the game about 100 ms).
++            // PS2X_SPU2_MUTED=0: patch 61's rule, the chip only with sound or a recording.
++            if (switchValue("PS2X_SPU2_MUTED") != 0)
++                return true;
+             const char *wav = std::getenv("PS2X_AUDIO_WAV");
+             return switchValue("PS2X_AUDIO") == 1 || (wav != nullptr && wav[0] != 0);
+         }();
+diff -ruN a/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp	2026-12-12 14:17:32.607522900 -0500
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp	2026-12-15 12:22:48.063092300 -0500
+@@ -4,8 +4,8 @@
+ #include "ps2x/iop/iop_subsystem.h"
+ 
+ // ER-384: Eternal Ring's "remote libsd" (0x001E2788, 0x001E2850, 0x001E28D0) is recompiled from the shipped code, which
+-// calls the disc's own SDRDRV and LIBSD on the IOP. That needs the sound chip: without it (PS2X_SPU2=0, or muted runs by
+-// default) the three addresses get the HLE versions below again, exactly as the generated wrappers called them.
++// calls the disc's own SDRDRV and LIBSD on the IOP. That needs the sound chip: without it (PS2X_SPU2=0, or muted runs with
++// PS2X_SPU2_MUTED=0, ER-451) the three addresses get the HLE versions below again, exactly as the generated wrappers called them.
+ namespace
+ {
+     template <void (*Stub)(uint8_t *, R5900Context *, PS2Runtime *)>
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-13 19:05:50.888202900 -0500
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-15 12:22:48.063092300 -0500
+@@ -759,6 +759,10 @@
+         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+         if (ps2x::iop::spu2Enabled())
+             m_audioBackend.startChipStream(); // ER-384: only with the audio device open
++        // ER-451: muted, the chip still runs (every sample made, the game's timing as with sound); with no audio device open its
++        // samples stop at pushChipSamples, which drops them while no stream runs. No audio thread, no device, nothing heard.
++        std::cerr << "[er451] sound chip " << (ps2x::iop::spu2Enabled() ? "on" : "off") << ", speaker "
++                  << (IsAudioDeviceReady() ? "open" : "muted (no audio device)") << std::endl;
+ #endif
+         SetTargetFPS(60);
+         if (m_debugUiInitCallback)

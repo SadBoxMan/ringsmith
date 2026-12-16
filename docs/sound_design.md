@@ -228,6 +228,9 @@ in our own code. Cards S4 and S5 need a hardware reference for it; see Q3.
 
 ## 7. Recommendation and build cards (part e)
 
+**Status (ER-451, Tue 15 Dec 2026):** the sound chip runs in every run; muted means silent at the speaker only (no audio device). A muted run no longer stops about 100 ms at
+each spoken line and is 0.26 ms a frame cheaper (spike 80). `PS2X_SPU2_MUTED=0` brings back the old muted runs.
+
 **Status (ER-385, Tue 15 Dec 2026):** S2 is done (spike 78): the characters speak; all 472 lines of the disc play exactly, and a line no longer stops the game for 100 ms.
 B5 is gone, with three faults behind it (thread stacks, read time, heap size). Only with the sound chip: a muted run still loses about 100 ms per line (the cure: the chip in every run, muted at the speaker: LuciDin chose it as a card of its own, Tue 15 Dec 2026).
 

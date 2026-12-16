@@ -167,22 +167,24 @@ With none of them set the picture is the one of always. The launcher has them as
 
 ## Sound settings (ER-384, Sat 12 Dec 2026)
 
-Movies have sound (`docs/sound_design.md`, S1); voice lines, music and effects are still to come. Sound is off unless asked
-for; whether it becomes the default is not decided.
+Movies, music, effects and spoken lines are heard with `PS2X_AUDIO=1` (`docs/sound_design.md`). Since ER-451 (spike 80) the sound chip runs in
+every run; muted means no audio device, nothing else.
 
 | Environment variable | Value | Effect |
 |---|---|---|
-| `PS2X_AUDIO` | unset or `0` | muted, with the original sound model |
-| | `1` | the sound chip and the sound card (`run_live.ps1 -Sound`) |
-| `PS2X_SPU2` | `1` / `0` | the sound chip without a sound card / off whatever else is set |
-| `PS2X_AUDIO_WAV` | a file | records the chip's exact output; turns the chip on (disc audio: never into git) |
+| `PS2X_AUDIO` | unset or `0` | muted: no audio device; the sound chip still runs (ER-451) |
+| | `1` | the sound card (`run_live.ps1 -Sound`) |
+| `PS2X_SPU2` | `1` / `0` | the sound chip on / off whatever else is set |
+| `PS2X_SPU2_MUTED` | unset or `1` | the sound chip in muted runs too (ER-451) |
+| | `0` | muted runs without the chip, as before (patch 61's rule; each spoken line costs about 100 ms) |
+| `PS2X_AUDIO_WAV` | a file | records the chip's exact output (disc audio: never into git) |
 | `PS2X_SPU2_DRIVER` | unset or `1` | with the sound chip the game's own music and effects driver runs (ER-386) |
 | | `0` | the driver never ticks, as before |
 | `PS2X_SPU2_VOICES` | unset or `1` | with the sound chip, music and effects are heard (ER-387; without reverb until S5) |
 | | `0` | the driver runs silently, as before |
-| `PS2X_VOICE_LINES` | unset | with the sound chip the characters' spoken lines play (ER-385); muted runs as before |
+| `PS2X_VOICE_LINES` | unset | with the sound chip (every run since ER-451) the characters' spoken lines play (ER-385) |
 | | `0` | no spoken lines, as before (each line costs about 100 ms on the game thread) |
-| `PS2X_IOP_IDLE` | unset | the IOP skips slices in which nothing is due, with the sound chip on |
+| `PS2X_IOP_IDLE` | unset | the IOP skips slices in which nothing is due, with the sound chip on (every run since ER-451) |
 | | `1` / `0` / `check` | always / never / both ways, compared |
 | `PS2X_SPU2_CAPTURE` | a file | records everything that reaches the chip (disc audio: never into git) |
 | `PS2X_AUDIO_VOLUME`, `PS2X_AUDIO_BUFFER_MS` | 0 to 100; 10 to 500 (60) | volume of what is heard; output buffer |

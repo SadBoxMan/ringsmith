@@ -8795,3 +8795,93 @@ with behaviour 31 or 41; near walls at the far sides; cutscenes with people wait
   `docs/widescreen_design.md` (the state line), `tools/recomp/er434_wide_tests.cpp`, `build_er434_wide_tests.bat`,
   `er345_tests.cpp`, `er345_picture_tests.cpp`, `run_live.ps1` (clears the picture variables).
 - Outside git: `C:\rs\recomp\work_er445` (`scripts\deskrun.py`, `batch1.sh`, `batch2.sh`, `rep.py`, `ab.py`, `mkhold.py`, `holes_wide.py`, `live.ps1`; `logs`, `shots`).
+
+## 80. ER-451: the sound chip in every run, muted at the speaker (sound_design.md) (Tue 15 Dec 2026)
+
+Written by ER-451 (Opus 5.5, medium, Ultracode off), Tue 15 Dec 2026, from 12:20 Eastern. Question (LuciDin's choice on ER-385's card, Tue 15 Dec 2026; spike 78.1,
+"Only with the chip"): the sound chip and the game's own sound driver run in every run, muted ones too; muted means silent at the speaker only. Patch 63,
+`patches/er451_chip_always.patch`.
+
+**Short answer: a muted run now plays the game exactly as one with sound, and the stop at each spoken line is gone.** In a muted NEWGAME the longest IOP command
+fell from 99 to 101 ms at each of the six lines to at most 0.46 ms in the whole scene; the IOP reads the lines' sectors (136 reads, 0 refused, against 8 refusals before).
+Cliff Forest, muted, is 0.26 ms a frame cheaper than before and stays at 60 FPS. With sound on nothing changes: the code with sound is the same code as before. `PS2X_SPU2_MUTED=0` brings back patch 61's muted
+runs, the stop included.
+
+### 80.1 What changed
+
+| File (tree 2) | Change |
+|---|---|
+| `ps2xIOP/src/emulator/core/iop_spu2.cpp` | `spu2Enabled()`: unset, the chip is on in every run. `PS2X_SPU2=1` / `0` still decides above everything; `PS2X_SPU2_MUTED=0` gives patch 61's rule (the chip only with `PS2X_AUDIO=1` or `PS2X_AUDIO_WAV`) |
+| `ps2xRuntime/src/lib/ps2_runtime.cpp` | one log line at start: `[er451] sound chip on / off, speaker open / muted (no audio device)` |
+| `iop_subsystem.h`, `iop_memory.h`, `Kernel/Stubs/Audio.cpp` | comments only |
+
+Every switch that follows the chip follows it now in muted runs too: the shipped `sceSdRemote` (`Audio.cpp`), the driver's ticks and the IOP's early-out
+(`iop_emulator.cpp`), the spoken lines (`voiceLinesEnabled`, patch 61), the movie callback's answer (`MPEG.cpp`) and the 50 ms catch-up (`EeScheduler.cpp`,
+patch 56). `PS2X_AUDIO` itself now only opens the audio device (patch 8, unchanged); the launcher's "Sound" switch sets it, so its meaning is unchanged for players.
+
+**Silent at the speaker: no audio device, not discarded samples.** A muted run opens no audio device, as before. The chip makes every sample; the host takes
+them in `PS2AudioBackend::pushChipSamples`, which keeps nothing while no output stream runs (ER-384's code, unchanged). Chosen because it is the cheaper of the
+two (no audio thread, no ring, no device) and because the game's timing cannot depend on it: the chip is clocked by the IOP's cycles, not by the sound card,
+and the output ring only ever drops samples, it never waits. Opening the device and setting the volume to 0 would add an audio thread and the device's own
+clock to every muted run, for nothing heard.
+
+### 80.2 Proofs
+
+All automatic: Hardware renderer, hidden, `PS2X_NO_PAD_INPUT=1`, no audio device in any run (Tue 15 Dec 2026, 12:24 to 12:40 and 23:31 to 23:58), in a boot folder of
+the card's own (hard links to tree 2's game files, a copy of ER-385's card copy). "Before" is ER-385's exe (patch 61 and its temporary key presser), "after" this card's
+(patch 63 and the same key presser). NEWGAME: 300 s, Start, Up, Cross; the six lines are area 71, lines 0 to 5, between 216 and 260 s.
+
+| Proof | Result |
+|---|---|
+| **Muted NEWGAME, before** (`ng_before`) | chip off; **six stops of 99.4 to 101.5 ms** (the longest IOP command of the second, at 219, 226, 230, 237, 245 and 255 s); 8 reads refused, none made |
+| **Muted NEWGAME, after** (`ng_after`) | `[er451] sound chip on, speaker muted (no audio device)`; **no command above 0.46 ms between 200 and 270 s** (8.79 ms once, at 9 s, while booting); 136 reads, 0 refused; the lines start at 216, 222, 226, 233, 242 and 251 s (IOP time) |
+| **The switch back** (`ng_back`: after, with `PS2X_SPU2_MUTED=0`) | chip off, the HLE `sceSdRemote`; six stops of 100.2 to 104.2 ms; 8 refused: as before |
+| Frames in the scene (200 to 270 s, 4,196 VBlanks) | before 4,129, after 4,139, back 4,141. The seconds below 57 frames left in all three runs fall where the GS's time jumps (130 to 400 ms a second at the scene's cuts) while no IOP command is long; not looked into |
+| IOP tests (the chip on by default now) | 5 of 5 programs; `ps2_iop_spu2_tests` 20 of 20 |
+| **Every voice line of the disc** (`tools/recomp/er385_voice_lines`, built against this tree) | **472 of 472 equal, 116,622,094 stereo samples, 0 differ**; with ten other lines broken off before each: the same |
+| A run with sound, recorded (`ng_snd`: `PS2X_AUDIO_WAV`, `PS2X_SPU2_CAPTURE`, `PS2X_SPU2_LOG`) | the recording equals the replay of its capture: 14,530,530 stereo samples, 0 differ; the five 2 MB pictures of the chip's memory are right |
+| NEWGAME's lines in it (ER-385's `proof_voice.py`) | **six lines, 1,082,880 stereo samples, 0 differ**, the same count as ER-385's `ng3` |
+| Movie sound (`proof_movie.py`) | `TEXT0.PSS` in full: **5,470,464 stereo samples, 0 differ**; the opening skipped with Start after 8.1 s: equal up to there, then the known repeat of the ring (67.7) |
+| The clean exe (no key presser), 40 s hidden | `[er451] sound chip on, speaker muted (no audio device)`, the shipped `sceSdRemote`; title screen at 60 FPS; no error line (Tue 15 Dec 2026, 23:59 to 00:00) |
+
+- **Music, effects and voices with sound on are unchanged by construction**: with `PS2X_AUDIO=1` the chip was on before too, and every line that runs with it is
+  unchanged (`spu2Enabled()` gives the same answer; only the log line is new). The recorded run above is that path without an audio device.
+- `ng_snd`'s frame rate is not a measure: the capture and the register log cost the game thread time (its longest command, 33.5 ms, is writing them).
+
+### 80.3 Cost
+
+Muted, standing in Cliff Forest after loading slot 1 (60 to 95 s of each run), two rounds, `cost2.py`. Beside Discord, Stream Deck and a web view (0.5 of a core in all,
+the same in all four runs); Tue 15 Dec 2026, 23:50 to 23:58.
+
+| Muted, Hardware renderer | before (no chip) | after (chip) |
+|---|---|---|
+| **Game thread per VBlank** | 3.489, 3.489 ms | **3.233, 3.217 ms** |
+| IOP per frame | 0.782, 0.789 ms | 0.493, 0.537 ms |
+| IOP instructions a second | 13,800 (the driver never ticks) | 795,062, 795,068 (the game's own driver) |
+| Slices skipped by the early-out | 0 % | 97.3 % |
+| FPS, 60 to 100 s | 60 in every second (lowest 59.8, 59.9) | 60 in every second (lowest 59.8, 59.9) |
+
+- **The chip makes a muted run 0.26 ms a frame cheaper**, as ER-387 measured with sound (76.4): the IOP's early-out comes with the chip and saves more than the chip and
+  the driver cost. 60 FPS places stay at 60.
+
+### 80.4 Switches
+
+| Variable | Value | Effect |
+|---|---|---|
+| `PS2X_SPU2_MUTED` | unset or `1` | the sound chip in every run (new) |
+| | `0` | patch 61's rule: muted runs without the chip (the original sound model, the stop of about 100 ms at each spoken line) |
+| `PS2X_SPU2` | `1` / `0` | as before: the chip on / off whatever else is set |
+| `PS2X_AUDIO` | `1` | the sound card (the speaker); unset or `0`: muted, with the chip |
+
+### 80.5 Not verified / Unconfirmed / Unofficial
+
+- Not run: the Software renderer muted with the chip; a long session; tree 1 and tree 3 (the patch is not in them yet).
+- No listening run: the sound path is the same code as patch 61's, and the recording of a run proves the chip's output, not the speaker's.
+- **Unofficial:** the switch name `PS2X_SPU2_MUTED`, the run tags.
+
+### 80.6 Files
+
+- Recomp: `patches/er451_chip_always.patch` and its README row (63), `README.md` (sound settings), `docs/sound_design.md` (status), this section.
+- Patch 63 goes on top of patch 61: its `iop_memory.h` hunk is in a comment of patch 61, so trees 1 and 3 need patch 61 first (the other four files apply there; `ps2_runtime.cpp` 4 lines lower with fuzz 1 in tree 1). No generated file changes, no new file, no new library. Clean exe of tree 2: SHA-1 3324c6b1.
+- Outside git, `C:\rs\recomp\work_er451\`: `base\` (the files before), `scripts\` (`apply.py` (the edit), `runs.ps1`, `stops.py`, the run scripts after ER-385's;
+  the temporary key presser `er385_keys.py`, not in the patch), `exe_before\` (ER-385's exe with the key presser), `cap\` and `wav\` (**disc audio**), `logs\`.
