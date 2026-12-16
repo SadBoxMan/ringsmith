@@ -170,7 +170,8 @@ With none of them set the picture is the one of always. The launcher has them as
 ## Sound settings (ER-384, Sat 12 Dec 2026)
 
 Movies, music, effects and spoken lines are heard with `PS2X_AUDIO=1` (`docs/sound_design.md`). Since ER-451 (spike 80) the sound chip runs in
-every run; muted means no audio device, nothing else.
+every run; muted means no audio device, nothing else. Since ER-388 (spike 81) music and effects go through the chip's reverb, as the game
+sets it; spoken lines and movies stay dry.
 
 | Environment variable | Value | Effect |
 |---|---|---|
@@ -182,8 +183,12 @@ every run; muted means no audio device, nothing else.
 | `PS2X_AUDIO_WAV` | a file | records the chip's exact output (disc audio: never into git) |
 | `PS2X_SPU2_DRIVER` | unset or `1` | with the sound chip the game's own music and effects driver runs (ER-386) |
 | | `0` | the driver never ticks, as before |
-| `PS2X_SPU2_VOICES` | unset or `1` | with the sound chip, music and effects are heard (ER-387; without reverb until S5) |
-| | `0` | the driver runs silently, as before |
+| `PS2X_SPU2_VOICES` | unset or `1` | with the sound chip, music and effects are heard (ER-387; with the reverb since ER-388) |
+| | `0` | the driver runs silently, as before (no reverb either) |
+| `PS2X_SPU2_REVERB` | unset or `1` | with the sound chip, the reverb of both cores (ER-388) |
+| | `0` | everything dry, as before |
+| `PS2X_SPU2_SWEEPS` | unset or `1` | main volume sweeps (ER-388; the game's one cannot be heard) |
+| | `0` | a sweep keeps the volume, as before |
 | `PS2X_VOICE_LINES` | unset | with the sound chip (every run since ER-451) the characters' spoken lines play (ER-385) |
 | | `0` | no spoken lines, as before (each line costs about 100 ms on the game thread) |
 | `PS2X_IOP_IDLE` | unset | the IOP skips slices in which nothing is due, with the sound chip on (every run since ER-451) |

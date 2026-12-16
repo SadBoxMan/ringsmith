@@ -4,6 +4,7 @@
 //   er385_voice_lines <boot folder> [first] [count] [skip]
 // "skip": before each line ten others are broken off after 0 to 59 frames. Reads the player's own disc files (SLUS_200.15, IOP,
 // VOICE) and writes nothing. Exit code 1 if a line differs. Build: er385_voice_lines.bat (after the IOP tests' build).
+// ER-388: the driver starts with the game's reverb (spike 81); the lines must still come out dry, sample for sample.
 #include "ps2x/iop/iop_subsystem.h"
 #include <algorithm>
 #include <array>
@@ -97,7 +98,24 @@ int main(int argc, char **argv)
     };
     auto frame = [&] { for (int i = 0; i < 4096; ++i) iop.runEeCycles(kFrame / 4096u); }; // many small slices, as in the game
     // The start of the driver as func_00163FC8 does it.
-    rpc(0x10); rpc(0x30, 0x3FFF, 0x3FFF); rpc(0xA0); rpc(0x100, 0xA, 0x800); rpc(0x40);
+    rpc(0x10); rpc(0x30, 0x3FFF, 0x3FFF); rpc(0xA0); rpc(0x100, 0xA, 0x800);
+    // ER-388: with the game's reverb, as func_00163FC8 sets it through func_001CDEA0 and func_001CDFD0: command 0x40070 sends the 24-byte
+    // record itself (mode 4 with 0x100, depth 0x2700 on both sides, 0x28 and 0x28, 0x2700 and 0x2700). ER385_NO_EFFECT=1: as ER-385's tool.
+    if (const char *e = std::getenv("ER385_NO_EFFECT"); e == nullptr || e[0] != '1')
+    {
+        std::array<uint8_t, 64> record{};
+        const uint32_t words[2]{1u, 0x104u}, delay = 0x28u, feedback = 0x28u;
+        const uint16_t depth = 0x2700u;
+        std::memcpy(record.data(), words, 8u);
+        for (const size_t at : {size_t{8}, size_t{0xA}, size_t{0x14}, size_t{0x16}})
+            std::memcpy(record.data() + at, &depth, 2u);
+        std::memcpy(record.data() + 0xC, &delay, 4u);
+        std::memcpy(record.data() + 0x10, &feedback, 4u);
+        host.writeGuest(0x100u, record.data(), record.size());
+        RpcRequest r{}; r.sid = 0x1010u; r.function = 0x40070u; r.send = {0x100u, 64u}; r.receive = {0x200u, 16u};
+        if (!iop.handleRpc(r).handled) { std::printf("no answer to the effect command\n"); return 5; }
+    }
+    rpc(0x40);
     for (int i = 0; i < 30; ++i) frame();
     uint64_t compared = 0, differ = 0, bad = 0, lines_ok = 0, cutLines = 0, cutSamples = 0; int cutPeak = 0; size_t cutLongest = 0, leadMin = 9999, leadMax = 0; bool open = false; int maxPolls = 0;
     const auto start = std::chrono::steady_clock::now();

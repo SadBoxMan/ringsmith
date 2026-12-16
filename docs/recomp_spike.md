@@ -8886,6 +8886,132 @@ the same in all four runs); Tue 15 Dec 2026, 23:50 to 23:58.
 - Outside git, `C:\rs\recomp\work_er451\`: `base\` (the files before), `scripts\` (`apply.py` (the edit), `runs.ps1`, `stops.py`, the run scripts after ER-385's;
   the temporary key presser `er385_keys.py`, not in the patch), `exe_before\` (ER-385's exe with the key presser), `cap\` and `wav\` (**disc audio**), `logs\`.
 
+## 81. ER-388: sound S5, the reverb (sound_design.md) (Wed 16 Dec 2026)
+
+Written by ER-388 (Opus 5.5, high, Ultracode off), Wed 16 Dec 2026, from 02:05 Eastern, while LuciDin slept (automatic runs only). Question (`sound_design.md`
+section 7, card S5): the chip's reverb on both cores, volume sweeps, the SPU2 interrupt if the game relies on it, noise and pitch modulation only if the game
+uses them; speech stays dry; a switch back. Patch 64, `patches/er388_sound_s5.patch`.
+
+**Short answer: music and effects now go through the chip's reverb, as the game sets it; speech stays dry, sample for sample.** The game uses one reverb in
+every place: mode 4, which is the public notes' "Studio Large" preset, on core 1, returned at 0x2700 (about 30 %). It uses no other part of S5 except one
+volume sweep that cannot be heard. All 472 spoken lines of the disc, NEWGAME's six lines and the story movie are still the disc's, sample for sample, with the reverb running;
+three new captures (Cliff Forest, NEWGAME, the save room by Waterfall Cavern) replay identically twice and equal their runs' recordings. The reverb sits about 6 dB below the
+dry sound and costs about 0.05 ms a frame; 60 FPS places stay at 60. **Nobody has listened yet**: LuciDin's A / B against PCSX2 in Waterfall Cavern is prepared for the
+morning. `PS2X_SPU2_REVERB=0` brings back patch 63's dry sound exactly (11 old captures: the same hashes).
+
+### 81.1 What the game asks of the chip (read in the game first)
+
+| What | Where it was read | Finding |
+|---|---|---|
+| The reverb's setting | `func_00163FC8` (the driver's start), Decomp `src/text_00150878.c` | `func_001CDEA0(4, 0x2700, 0x2700, 0x28, 0x28, 0x2700, 0x2700)`, then `func_001CDFD0`: command 0x40070 sends that 24-byte record (mode 4 with 0x100, depth 0x2700 both sides, delay and feedback 0x28). It is the only caller of either; nothing else in the game changes the reverb |
+| What the driver writes | 11 captures (`cf1`, `dv1`, `L1`, `L2`, `new1`, `ng1` to `ng3`, `npc1`, `V1`, `ng_snd`: about 45 minutes, Cliff Forest, Disposal Valley, the areas around them, NEWGAME, a conversation) | at every start of the driver: core 1's 22 addresses and 10 volumes, the work area 0xFC810 to 0xFFFFF (0x37F0 words), effect volume 0x2700 both sides, attribute 0xC081 (reverb writes on); **one value per register in all 11** |
+| Which preset | psx-spx's "Reverb Examples" | the 32 values are "Studio Large" exactly, the addresses times four (16-bit words instead of 8-byte units): the register order of the SPU2 is the PS1's, read here from the game |
+| Core 0 | the same captures | its reverb never writes (attribute 0xC000), effect volume 0, work area 8 words at 0xEFFF8: silent |
+| The wet gates | the same | core 0's mixer 0x0FF0, core 1's 0x0FCF: voices dry and wet on both cores, core 0's output wet into core 1's reverb, **the PCM input of core 1 (spoken lines) dry only** (bits 5 / 4 clear); the voices' wet gates 0x18C / 0x194 follow their dry gates |
+| Volume sweeps | the same | **one**: both main volumes get 0xFFFF (exponential decrease at the slowest rate, one step in 2^20 samples) for about 1 ms before each close of the driver, then 0. No voice sweep, no effect-volume sweep |
+| The SPU2 interrupt | the same | never: the interrupt address (0x19C / 0x19E) is never written, attribute bit 6 never set |
+| Noise, pitch modulation | the same | only ever written as 0 (as spike 70.4 said) |
+
+So S5 here is the reverb, plus the main volume sweep for exactness. Not modelled, because the game never asks for them: voice sweeps, noise, pitch modulation,
+the interrupt; each still says so once in the log if it is ever asked for.
+
+### 81.2 The reverb (new `ps2xIOP/src/emulator/core/iop_spu2_reverb.h` / `.cpp`)
+
+| Part | What |
+|---|---|
+| Formula | psx-spx's "SPU Reverb Formula", side by side: input times vLIN / vRIN; same-side and different-side reflections (vIIR, vWALL) written into the work area; four combs; two all-pass filters, each written back; the result times the core's effect volume |
+| Addresses | 16-bit words, relative to the current address, wrapped round in the work area (start 0x2E0 / 0x2E2, end 0x33C with 0xFFFF below it). A write to the start sets the current address to it |
+| Rate | half the sample rate: the left side at even samples, the right at odd ones (psx-spx: one cycle each); the current address moves on after the right one; each side's result is held until its next step |
+| Writes | only with the core's attribute bit 7; without it nothing is written and the reads go on (psx-spx's "Reverb Disable") |
+| Volumes | the ten reverb volumes and the effect volume are plain signed fractions of 0x8000 (psx-spx: "All volume registers are signed 16bit"); products round down; what is written is limited to 16 bits |
+| The wet mix | voices through 0x18C / 0x194 and mixer bits 9 / 8; the PCM input through bits 5 / 4; core 0's output into core 1 through bits 1 / 0 |
+| The core's sum | dry voices + PCM + core 0 (core 1 only) + reverb times effect volume, one 16-bit limit, then the main volume (as before) |
+| Main volume sweep (`Spu2Sweep`) | psx-spx's sweep: linear or exponential, up or down, shift and step as the envelope's; it starts at the current level. The pieces the chip renders end where a sweep steps, so every piece keeps fixed volumes |
+
+- **Our own code from the public notes only**: Martin Korth's psx-spx and ps2tek, the copies ER-387 saved on 13 Dec 2026 (`work_er387\refs`; nocash's site has no robots file and
+  no terms against it). The SPU2's register places were not taken from a document: the game's own driver writes them (81.1). No emulator's source was read.
+- **The mix runs sample by sample when the reverb is on**; with it off (`PS2X_SPU2_REVERB=0`) the old loop runs, unchanged. The reverb runs on when nothing is heard: its tail,
+  and its address must move on.
+- **Speech stays dry by the game's own mixer**: core 1's PCM input (bits 5 / 4) is never wet in this game, and the voices' wet sum never includes it.
+- The replay (`ps2_iop_spu2_replay`) now also counts the words of a memory picture that differ outside both reverb work areas.
+- `tools/recomp/er385_voice_lines.cpp` now starts the driver with the game's reverb (command 0x40070 and the record of `func_001CDFD0`), so its 472 lines are checked
+  with the reverb running; `ER385_NO_EFFECT=1` gives ER-385's start.
+
+### 81.3 Proofs
+
+| Proof | Result |
+|---|---|
+| Known-answer tests (`ps2_iop_spu2_tests`) | **26 of 26**. New, six: **one impulse into the game's preset worked out by hand** (the first writes -14256 = -0x4000 * vIIR, the next -1852; nothing heard for 948 steps (39.5 ms), the shortest way through the different-side write and the third comb; then -3362 on the left, the right still silent); **against a second model** written from the notes as they stand (byte addresses, the sides by name, the wrap by hand): 120,000 samples each with writes on and off, and two small areas with random addresses and volumes (the wrap, the limits, vIIR = -0x8000): every sample and the whole memory equal; **the chip against the unit** with the game's registers written as the driver writes them (a voice wet only): 30,000 stereo samples and the work area equal; **spoken lines stay dry** (the game's mixer: output equal to the chip without reverb, the work area never touched; with bit 5 set it is); **writes off** (nothing written, with vAPF2 = 0 the output is the delayed sample, as psx-spx says); **volume sweeps** (the game's 0xFFFF: no change for 2^20 samples, then -5; linear and exponential, both ways, negative phase; in the chip sample by sample; the game's 48 samples sound as no sweep). "Slices do not matter" now runs again with both reverbs on. With `PS2X_SPU2_REVERB=0` the chip test fails, with `PS2X_SPU2_SWEEPS=0` the sweep test, as they must |
+| **Every voice line of the disc, with the game's reverb running** (`er385_voice_lines`, now with command 0x40070) | **472 of 472 equal, 116,622,094 stereo samples, 0 differ**, nothing after any line's end; with ten other lines broken off before each: the same. The driver sets the reverb as in the game (effect volume 0x2700, attribute 0xC081) |
+| The 11 captures of ER-387, ER-385 and ER-451, with both switches off | **11 of 11 the hashes of patch 63's replay** |
+| The same, main volume sweeps on | 11 of 11 the same hashes: the game's sweep cannot be heard |
+| The same with the reverb | each replays to the same hash twice; their memory pictures now differ **inside the work area only** (0 words outside), as expected of captures made without the reverb |
+| New capture, Cliff Forest (`cf_cap`, 120 s, menu beep, sword, magic) | replays to the same hash twice (9abc38ec); **the replay equals the run's own recording: 5,773,016 stereo samples, 0 differ**; its 4 memory pictures equal |
+| How loud the reverb is (`cf_cap` against its replay without reverb) | 6.2 dB below the dry sound over 120 s (5.7 to 7.5 dB per 10 s of play); the movie before the title gets none; samples at the final limit 559 instead of 284 (of 11.5 million) |
+| New capture, NEWGAME (`ng_cap`, 300 s: the movies, the story, the boat scene, six spoken lines) | replays to the same hash twice (659c6e22); **the replay equals the recording: 14,384,904 stereo samples, 0 differ**; its 5 memory pictures equal |
+| **NEWGAME's spoken lines, with music, effects and the reverb in the same mix** (ER-385's `proof_voice.py`) | **six lines (area 71, lines 0 to 5), 1,082,880 stereo samples, 0 differ**: the same count as ER-385's `ng3` and ER-451's `ng_snd` |
+| **Movie sound** (`proof_movie.py`, the same run) | `TEXT0.PSS` in full: **5,470,464 stereo samples, 0 differ**; the Agetec logo silent as before; the opening skipped with Start after 8.1 s: equal up to there, then the known repeat of the ring (67.7), as in ER-451's run |
+| New capture by Waterfall Cavern (`wc_cap`, 132 s, Software renderer, `p.ps2` save 2: Lv 59). **The automatic run reached the save room next to the cavern, not the cavern itself** (it walked into the room's wall; screenshots); the game's reverb is the same in every place (81.1), and this capture shows the same registers again | replays to the same hash twice (6d40eddd); **the replay equals the recording: 6,352,825 stereo samples, 0 differ**; 4 memory pictures equal; the reverb 6.3 dB below the dry sound; at the final limit 19 values instead of 16 |
+
+### 81.4 Cost
+
+Muted, Hardware renderer, standing after loading (Cliff Forest from the card copy's slot 1, 60 to 95 s; Disposal Valley from `p.ps2`, 70 to 110 s), two rounds, `cost2.py`;
+Wed 16 Dec 2026, 02:46 to 03:15, alternating with ER-446's Software runs (never at the same time: the slot file). "Before" is this card's exe with `PS2X_SPU2_REVERB=0` and
+`PS2X_SPU2_SWEEPS=0` (patch 63's sound).
+
+| Muted, Hardware renderer | before | after (reverb) |
+|---|---|---|
+| **Cliff Forest, game thread per VBlank** | 2.905, 2.922 ms | **2.955, 2.955 ms** |
+| Cliff Forest, IOP per frame | 0.401, 0.418 ms | 0.542, 0.558 ms |
+| **Disposal Valley, game thread per VBlank** | 7.312, 7.295 ms | **7.356, 7.383 ms** |
+| Disposal Valley, IOP per frame | 0.453, 0.473 ms | 0.557, 0.498 ms |
+| The chip's own work, per second of sound | 5.5 (CF), 4.9 to 5.0 ms (DV) | 8.5 to 8.6 (CF), 8.0 ms (DV) |
+| FPS, every second of the window | 60 (lowest 59.7 to 59.9) | 60 (lowest 59.7 to 59.9) |
+
+- **The reverb costs about 3 ms per second of sound, 0.05 ms a frame; the game thread 0.03 to 0.09 ms per VBlank.** 60 FPS places stay at 60. The IOP's instructions are the
+  same to the unit (795,176 and 623,249 a second): the driver does exactly the same work.
+- The replays agree: 3.5 to 3.6 ms of work per second of sound without the reverb, 6.3 to 6.5 ms with it (`cf_cap`, `ng_cap`).
+
+### 81.5 Switches
+
+| Variable | Value | Effect |
+|---|---|---|
+| `PS2X_SPU2_REVERB` | unset or `1` | the reverb on both cores (new) |
+| | `0` | everything dry, as patch 63 left it |
+| `PS2X_SPU2_SWEEPS` | unset or `1` | main volume sweeps (new; the game's own is silent) |
+| | `0` | a sweep keeps the volume, as patch 63 left it |
+| `PS2X_SPU2_VOICES` | `0` | as before (the chip as S3 left it): no voices, and now no reverb and no sweeps either, so ER-385's `proof_voice.py` replay is unchanged |
+
+### 81.6 Not verified / Unconfirmed / Unofficial
+
+- **No comparison with a console or PCSX2 yet, and nobody has listened.** LuciDin's A / B against PCSX2 in Waterfall Cavern is prepared for the morning
+  (`work_er388\docs\ab_for_lucidin.md`); the proofs are our own arithmetic against the public notes.
+- **Unconfirmed: the resampling.** psx-spx describes the reverb at half rate, one side per sample, and nothing between: here the input is taken as it
+  is at that sample and the result held for two. The real chip may filter both ways; the notes we may use do not say how. If the A / B finds the tails
+  grainy, that is the first place to look (a question for LuciDin in the completion message).
+- **Unconfirmed (the notes leave it open):** that the sums before vIIR are kept whole and only what is written is limited; that an all-pass filter goes on with
+  the limited value; rounding down of every product; that the reverb's result joins the core's sum before the main volume, under one limit; that a write
+  to the start of the work area restarts the current address on the SPU2 (psx-spx says so of the PS1's); that an end below the start silences it;
+  which sample is left and which right (the left at even samples since the IOP's reset); that the core's mute (attribute bit 14) closes the wet gates too;
+  that the effect volume is a plain fraction (psx-spx: all reverb volumes are; the main and voice volumes are 15 bits, doubled).
+- **Sweeps:** the phase bit of a negative sweep, and the sign kept by an exponential decrease, are psx-spx's guesses as well; the game's only sweep does not
+  depend on them.
+- Not modelled because the game never asks for them (spike 81.1): voice volume sweeps, noise, pitch modulation, the SPU2 interrupt. Each says so once in the log.
+- Not run: the Software renderer for cost, a long session, tree 1 and tree 3 (the patch is not in them yet).
+- **Unofficial:** the switch names, "wet", "dry", the run tags, "Studio Large" as the name of mode 4 (it is psx-spx's name for the preset the values match).
+
+### 81.7 Files
+
+- Recomp: `patches/er388_sound_s5.patch` and its README row (64), `tools/recomp/er385_voice_lines.cpp` (the game's reverb at the driver's start),
+  `README.md` (sound settings), `docs/sound_design.md` (status), this section.
+- Patch 64 goes on top of patch 63 (made on tree 2: patches 1-53, 56, 59, 61, 63; it applies to trees 1 and 3 in a dry run). `ps2xIOP` only: new
+  `iop_spu2_reverb.h` / `.cpp`; `iop_spu2.h` / `.cpp`, `CMakeLists.txt` (CMake runs again for the new file), `tests/iop_spu2_tests.cpp`,
+  `tests/iop_spu2_replay.cpp`. No generated file changes, no new library. Clean exe of tree 2: SHA-1 b6a98da9 (45 s hidden: both log lines, title screen at 60 FPS, no error line).
+- Outside git, `C:\rs\recomp\work_er388\`: `base\` (the files before), `scripts\` (`regs.py`, `timeline.py`, `survey.py` (what the driver writes),
+  `replays.ps1`, `wetdry.py`, `run.ps1` / `runs.ps1` (the automatic runs), `make_patch64.sh`; copies of ER-451's `proof_voice.py`, `proof_movie.py`,
+  `cost2.py`, `watchdog.ps1`, `gpu_busy.ps1`; the temporary key presser `keys.py`, not in the patch), `cap\` and `wav\` (**disc audio**), `shots\`,
+  `logs\`, `docs\` (`ab_for_lucidin.md`: the morning's A / B).
+
 ## 82. ER-446: the 2D in the wide view (Wed 16 Dec 2026)
 
 Written by ER-446 (Opus 5.5, medium, Ultracode off), Wed 16 Dec 2026, from 02:05 Eastern (a night card: automatic runs only).
