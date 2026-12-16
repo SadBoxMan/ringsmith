@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,9 @@ static int g_pauses = 0;
 bool PS2Runtime::eeCheckpointDue(uint32_t) noexcept { g_pauses += g_pause; return g_pause; }
 static bool g_wide = false;
 namespace er345_picture { bool wide() { return g_wide; } }
+// ER-446: what the 2D's part of install() needs; none of its functions is in this test's table, so it stays out
+uint32_t PS2Runtime::guestMalloc(uint32_t, uint32_t) { return 0; }
+namespace er345_settings { std::optional<std::string> fromVariable(const char *, const char *) { return std::nullopt; } }
 
 // ---- the tests ----
 static int g_checks = 0, g_failed = 0;

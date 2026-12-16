@@ -8885,3 +8885,75 @@ the same in all four runs); Tue 15 Dec 2026, 23:50 to 23:58.
 - Patch 63 goes on top of patch 61: its `iop_memory.h` hunk is in a comment of patch 61, so trees 1 and 3 need patch 61 first (the other four files apply there; `ps2_runtime.cpp` 4 lines lower with fuzz 1 in tree 1). No generated file changes, no new file, no new library. Clean exe of tree 2: SHA-1 3324c6b1.
 - Outside git, `C:\rs\recomp\work_er451\`: `base\` (the files before), `scripts\` (`apply.py` (the edit), `runs.ps1`, `stops.py`, the run scripts after ER-385's;
   the temporary key presser `er385_keys.py`, not in the patch), `exe_before\` (ER-385's exe with the key presser), `cap\` and `wav\` (**disc audio**), `logs\`.
+
+## 82. ER-446: the 2D in the wide view (Wed 16 Dec 2026)
+
+Written by ER-446 (Opus 5.5, medium, Ultracode off), Wed 16 Dec 2026, from 02:05 Eastern (a night card: automatic runs only).
+Specification: `docs/widescreen_design.md` (ER-434), its card WS2, hooks H4 and H5, with LuciDin's answers of Tue 15 Dec 2026
+(section 9: the HUD at the edges and corners by default, the 4:3 middle as an opt-out; title, logos and movies 4:3 with black sides).
+Patch 65, `patches/er446_wide_2d.patch`.
+
+**Short answer: with `PS2X_WIDE=16:9` the HUD, text and menus are drawn at their own shape again; the HUD sits at the picture's
+edges (or, with `PS2X_WIDE_HUD=middle`, in the 4:3 middle with everything else); the title, the logos, the loading screens, the
+menus from the title and the movies are shown at 4:3 with black sides.** With nothing set the game is as before. LuciDin has not seen it yet (a night card: his tour is ER-447).
+
+### 82.1 How it is built
+
+All in `er434_wide.h` / `.cpp` (patch 62's files), one line in `er345_picture.cpp` (the presenter), one in `er345_settings.cpp` (the list).
+
+| Hook | The game's function | What ours does |
+|---|---|---|
+| H4 | `func_00178700` (a sprite: 2 corners), `func_0017B000` (a quad: 4), `func_0017B380` (a quad with four colours: 4), `func_0017ADC0` (a box in whole pixels) | x' = a + (x - a) x 3/4 for every corner, a = the picture's left edge, centre or right edge; then the game's function. Corners in memory are handed over as a narrowed copy, the caller's own are never written; the box's edges are narrowed in its registers |
+| H5 | `func_00101F20` (the title, with its two movies), `func_00101A58` with 2 (the menu from the title), `func_00103160` and `func_001032D8` (loading), `func_001C4FF0` (a movie) | from here on the picture is 4:3 and H4 does nothing |
+| | `func_00117630` (the world is drawn, every frame) | from here on 16:9 again |
+
+Which anchor: what the call comes back to (the generated function table holds every return address, 263 of them for these
+functions, all checked). The HUD (`func_00178C60`) is the left edge (compass, bars, numbers at the top left); the rings it draws
+(`func_0017A300`) the right edge; everything else the middle. The HUD's text goes through `func_00177858`, which the two text
+functions reach by a jump (their caller's return address stays): there the caller is read from that function's frame
+(sp + 0xF0, the only place it keeps it). A draw over the whole picture (a fill, a dimmer: from x <= 0 to x >= 639) is left as it is.
+
+Why no state after the call: the EE scheduler can stop the game's function at any call or loop and go on with it later without
+ours (the runtime unwinds and enters the function in the middle). So H4 never puts anything back after the call; the copies
+sit in a ring of 256 x 64 bytes from the runtime's own guest heap (taken at the first narrowed draw), and H5 only sets a flag
+where a screen begins.
+
+| Variable | Values | File key |
+|---|---|---|
+| `PS2X_WIDE_HUD` | `edges` (default), `middle`; only with `PS2X_WIDE=16:9` | `[video] wide_hud` |
+
+The corner places of the HUD are ours (Unofficial): each part keeps the distance from its edge that it has on a 4:3 TV.
+
+### 82.2 What to know
+
+- `[wide]` log lines (stdout): the 2D's start line, the copies' address, and each change between 4:3 and 16:9 with the number of
+  draws narrowed so far (left, middle, right, over the whole width, not narrowed).
+- The presenter shows a frame a field or two after the game drew it, so a change of shape may show one frame in the old shape;
+  the changes come on black screens. Seen in the automatic runs: none of the pictures caught a frame in the wrong shape.
+- Not changed: fades, flashes, cutscene bars, the under-water wobble (their own functions over the whole width); the screen-space
+  sparkles (still the whole width, design 5); the in-game menu's background (the last game picture, wide).
+- The mouse in menus (ER-439, not built) must undo H4's narrowing for the pointer's x.
+
+### 82.3 Proof
+
+| Check | Result |
+|---|---|
+| Offline, against the game's own generated 2D functions (`tools/recomp/er446_wide_2d_tests.cpp`) | 41,205 checks, 0 failed: 11,437 draws (sprites, quads, quads of four colours, boxes; a grid of corners at every 1/16 pixel round the edges and the centre, and past both sides) through the hooks give the same packet bytes at `func_00104478` as the game's own function given corners narrowed by the design's formula, computed apart in doubles; the caller's memory unchanged after each; the same with the scheduler stopping the functions midway (thousands of pauses, the rest run without the hook); text through `func_00177730`, `func_001777F0`, `func_00177858` anchored as their caller; the six H5 places; nothing set and a 4:3 screen: the game's own packets, no memory taken |
+| ER-445's test with the new code (`er434_wide_tests.cpp`, two stand-ins added) | 601,168 checks, 0 failed |
+| Settings, picture (`er345_tests.cpp`, `er345_picture_tests.cpp`) | 6,949 (two new: `wide_hud`) and 174,979 checks, 0 failed |
+| Nothing set | GS captures of frame 240 (Software, hidden): the exe before (c79cdce1) twice, the new one (80ee5a7d) with nothing set and with `PS2X_WIDE=off`: the same 8,399,198 bytes but for the capture's own `time=` line (2 to 4 bytes). (Frame 780 is not the same frame from run to run: the old exe against itself differed there by 154,031 bytes; the new exe unset against off: 3, the time.) Nothing set: no `[wide]` line |
+| Pictures (automatic runs, Software, hidden desktop, window 1280 x 720) | `C:\rs\recomp\work_er446\shots`, 51 pictures from 8 runs, a test exe with two test-only additions (`diag446.py`: ER-451's pad key presser, several pictures per run). Title: 4:3 with black sides in the wide view. Menus from the title (Load Data, Load?): 4:3. The intro text movie (TEXT0): 4:3 (its text 830 pixels wide against 892 in the shipped square view: 960 against 1,028, the two boxes). HUD in the Cliff Forest save room: at the top left edge, its round parts round again (`edges`); with `middle` the same size and place as in the 4:3 picture. In-game menu, Save Data and the "Overwrite?" box: in the 4:3 middle at their own shape, the game picture wide behind them. The opening scene (in-engine, wide): its bars over the whole width; none of the four pictures caught a line of text |
+
+### 82.4 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: LuciDin's look at it (ER-447's tour); the rings at the top right (none showed in the save used; anchored right offline only); a dialogue line in a conversation with a person (the opening scene's pictures caught none; the save room's boxes go the same way); the shop, the ring screen, the memory card screens in the game beyond Save Data; the ending's movies; Hardware renderer (the runs were Software; the hooks only change numbers the game hands to its own functions); trees 2 and 3; shapes other than 16:9; cost (the hooks run a few hundred times a frame; not measured)
+- **Unconfirmed**: what each hooked function is for (readings of the decomp); that no other 2D path is drawn by its own packets
+  (14 functions of the two main files are still assembly).
+- **Unofficial**: the HUD's edge places, `PS2X_WIDE_HUD`, `wide_hud`, every name in the new code.
+
+### 82.5 Files
+
+- Recomp: this section, `patches/er446_wide_2d.patch` and its row, `README.md` (`PS2X_WIDE`, `PS2X_WIDE_HUD`),
+  `docs/widescreen_design.md` (the state line), `tools/recomp/er446_wide_2d_tests.cpp`, `build_er446_wide_2d_tests.bat`,
+  `er434_wide_tests.cpp`, `er345_tests.cpp`.
+- Outside git: `C:\rs\recomp\work_er446` (`scripts\runs.sh`, `builds.sh`, `diag446.py` (test only), `deskrun.py`; `logs`, `shots`).

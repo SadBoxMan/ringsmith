@@ -162,7 +162,8 @@ variable wins over the file. The game looks for `ringsmith.ini` beside itself on
 | `PS2X_ASPECT` | unset or `square` / `4:3` / `stretch` | the picture's shape: square pixels, a TV's, the whole window |
 | `PS2X_FILTER` | unset or `sharp` / `smooth` / `crisp` | how it is enlarged: nearest pixel, bilinear, sharp pixels of even width |
 | `PS2X_VSYNC` | unset or `0` / `1` | one drawn picture per refresh of the monitor; the game's speed stays the same |
-| `PS2X_WIDE` | unset or `off` / `16:9` | the wide view (ER-445): the game draws more to both sides, shown at 16:9; it decides the shape whatever `PS2X_ASPECT` says. HUD, menus, title and movies are still stretched (ER-446). File key `[video] wide_view` |
+| `PS2X_WIDE` | unset or `off` / `16:9` | the wide view (ER-445): the game draws more to both sides, shown at 16:9; it decides the shape whatever `PS2X_ASPECT` says. The HUD, text and menus keep their shape; the title, logos, loading screens, the menus from the title and the movies are shown 4:3 with black sides (ER-446). File key `[video] wide_view` |
+| `PS2X_WIDE_HUD` | `edges` (default) / `middle` | with the wide view: the HUD at the picture's edges (top left and top right; the places are ours, Unofficial) or in the 4:3 middle with the menus and text (ER-446). File key `[video] wide_hud` |
 
 With none of them set the picture is the one of always. The launcher has them as Picture shape, Scaling and Vsync.
 

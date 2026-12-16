@@ -95,6 +95,10 @@ static void planTests()
     same(sets(p), "PS2X_WIDE=16:9 ", "the wide view");
     p = er345_settings::plan("[video]\nwide_view = 21:9\n", fakeEnv);
     check(p.set.empty() && p.lines.size() == 1, "and a shape it does not have yet");
+    p = er345_settings::plan("[video]\nwide_view = 16:9\nwide_hud = Middle\n", fakeEnv); // ER-446
+    same(sets(p), "PS2X_WIDE=16:9 PS2X_WIDE_HUD=middle ", "the HUD's place in the wide view");
+    p = er345_settings::plan("[video]\nwide_hud = corners\n", fakeEnv);
+    check(p.set.empty() && p.lines.size() == 1, "and a place it does not have");
     for (const std::string &bad : {std::string("[window]\nmode = borderless\n\0", 29), std::string("[window]\nmode = borderless\n\xFF"),
                                    "[window]\nmode = borderless\n" + std::string(ringsmith::kMaxSettingsBytes, ';')})
     {

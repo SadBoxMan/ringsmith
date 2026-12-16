@@ -1,0 +1,367 @@
+diff -ruN a/ps2xRuntime/src/lib/er345_picture.cpp b/ps2xRuntime/src/lib/er345_picture.cpp
+--- a/ps2xRuntime/src/lib/er345_picture.cpp	2026-12-16 02:11:26.224579700 -0500
++++ b/ps2xRuntime/src/lib/er345_picture.cpp	2026-12-16 02:13:48.057592600 -0500
+@@ -239,7 +239,8 @@
+                 prepareFilter(picture);
+             return false;
+         }
+-        const Shape shape = g_shape == Shape::Wide && !er434_wide::g_shown ? Shape::Tv : g_shape;
++        // ER-446: a 4:3 screen of the game (title, loading, the menu from the title, movies) is shown 4:3 in the wide view too
++        const Shape shape = g_shape == Shape::Wide && (!er434_wide::g_shown || er434_wide::g_flat) ? Shape::Tv : g_shape;
+         const Place p = place(shape, src.width, src.height, static_cast<float>(GetScreenWidth()), static_cast<float>(GetScreenHeight()));
+         const Rectangle dst{p.x, p.y, p.w, p.h};
+         prepareFilter(picture);
+diff -ruN a/ps2xRuntime/src/lib/er345_settings.cpp b/ps2xRuntime/src/lib/er345_settings.cpp
+--- a/ps2xRuntime/src/lib/er345_settings.cpp	2026-12-16 02:11:26.237030600 -0500
++++ b/ps2xRuntime/src/lib/er345_settings.cpp	2026-12-16 02:13:48.057592600 -0500
+@@ -110,6 +110,7 @@
+             {"video", "renderer", Type::Choice, "PS2X_GS_RENDERER", "hardware", "", "hardware|software"},
+             {"video", "aspect", Type::Choice, "PS2X_ASPECT", "square", "", "4:3|square|stretch"},
+             {"video", "wide_view", Type::Choice, "PS2X_WIDE", "off", "", "off|16:9"},
++            {"video", "wide_hud", Type::Choice, "PS2X_WIDE_HUD", "edges", "", "edges|middle"}, // ER-446: only with the wide view
+             {"video", "filter", Type::Choice, "PS2X_FILTER", "sharp", "", "sharp|smooth|crisp"},
+             {"video", "vsync", Type::Switch, "PS2X_VSYNC", "off", "", ""},
+             {"sound", "enabled", Type::Switch, "PS2X_AUDIO", "off", "", ""},
+diff -ruN a/ps2xRuntime/src/lib/er434_wide.cpp b/ps2xRuntime/src/lib/er434_wide.cpp
+--- a/ps2xRuntime/src/lib/er434_wide.cpp	2026-12-16 02:11:26.214194400 -0500
++++ b/ps2xRuntime/src/lib/er434_wide.cpp	2026-12-16 02:17:29.611922900 -0500
+@@ -1,13 +1,16 @@
+-// ER-445 (Ringsmith local patch): see er434_wide.h. The addresses are the decomp's (text_001000C0.c, text_001BE7A0.c);
+-// what each is for is a reading (docs/widescreen_design.md section 1).
++// ER-445 (Ringsmith local patch): see er434_wide.h. The addresses are the decomp's (text_001000C0.c, text_001BE7A0.c,
++// text_00150878.c); what each is for is a reading (docs/widescreen_design.md sections 1, 4 and 5; ER-446: spike 82).
+ #include "er434_wide.h"
+ 
+ #include "er345_picture.h"
++#include "er345_settings.h"
+ 
+ #include "ps2_runtime.h"
+ #include "ps2_runtime_macros.h"
+ 
++#include <algorithm>
+ #include <chrono>
++#include <climits>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -102,6 +105,252 @@
+         }
+     }
+ 
++    // ---- ER-446: H4 (the 2D drawn at its own shape) and H5 (the 4:3 screens) ----
++    //
++    // The EE scheduler may stop a function of the game at any call or loop and go on with it later without ours (the
++    // runtime unwinds and enters the function in the middle), so nothing here runs after the game's function: H4 hands
++    // it a narrowed copy of the corners (the caller's own memory is never written) or narrowed register arguments, and
++    // the HUD's anchors and H5's state are set when a function begins.
++    namespace
++    {
++        // The four functions that build the game's 2D (ui.c; widescreen_design.md 4 and 5). Corners are 16 bytes each, x first,
++        // in the GS's 1/16 pixel.
++        constexpr uint32_t kSprite = 0x178700u; // func_00178700(colour, corners, tag, uv, prim, setup): 2 corners, at a1
++        constexpr uint32_t kQuad = 0x17B000u;   // func_0017B000(colour, corners, tag, uv, prim): 4 corners, at a1
++        constexpr uint32_t kQuad4 = 0x17B380u;  // func_0017B380(4 colours, corners, tag, uv, prim): 4 corners, at t0
++        constexpr uint32_t kBox = 0x17ADC0u;    // func_0017ADC0(x, y, w, h, colour, alpha): whole pixels from the left edge
++        // The HUD (func_00178C60, from the game loop once a frame) and the rings it draws (func_0017A300), each known by the
++        // function a call comes back to (the table holds every return address). Their text goes through func_00177858 (a
++        // string at x, y), reached by a jump from the two that format one first, so that its return address is the HUD's;
++        // it keeps it at sp + 0xF0 (frame 0x110, the only change of sp in it), where the sprite function's caller is read.
++        constexpr uint32_t kHud = 0x178C60u;   // the compass, the bars and numbers: top left
++        constexpr uint32_t kRings = 0x17A300u; // the rings and the ring's name: top right
++        constexpr uint32_t kText = 0x177858u, kTextRa = 0xF0u;
++        // H5: where a 4:3 screen begins (title and its movies, the menu from the title, the two loading screens, a movie),
++        // and the world's drawing (func_00117630), which ends it.
++        constexpr uint32_t kTitle = 0x101F20u, kMenu = 0x101A58u, kLoading = 0x103160u, kLoading2 = 0x1032D8u, kMovie = 0x1C4FF0u,
++                           kWorld = 0x117630u;
++
++        constexpr uint32_t kSlots = 256u, kSlotBytes = 64u; // the copies: a ring in guest memory, from the runtime's heap
++        constexpr int32_t kFullLeft = static_cast<int32_t>(Anchor::Left), kFullRight = static_cast<int32_t>(Anchor::Right) - 16;
++
++        using Fn = PS2Runtime::RecompiledFunction;
++        Fn g_sprite = nullptr, g_quad = nullptr, g_quad4 = nullptr, g_box = nullptr, g_hud = nullptr, g_rings = nullptr, g_text = nullptr;
++        Fn g_title = nullptr, g_menu = nullptr, g_loading = nullptr, g_loading2 = nullptr, g_movie = nullptr, g_world = nullptr;
++        bool g_edges = true;
++        bool g_ringTried = false;
++        uint32_t g_ring = 0, g_next = 0;
++        Counts g_counts{};
++
++        bool active() { return g_shown.load(std::memory_order_relaxed) && !g_flat.load(std::memory_order_relaxed); }
++
++        Fn owner(uint32_t pc) // the game's function that holds this address, as the table knows it
++        {
++            if (pc < g_ps2RecompiledFunctionTableBase || pc >= g_ps2RecompiledFunctionTableEnd || (pc & 3u) != 0u)
++                return nullptr;
++            return g_ps2RecompiledFunctionTable[(pc - g_ps2RecompiledFunctionTableBase) >> 2];
++        }
++
++        Anchor part(Fn f) // the HUD's left part, its right part, or anything else
++        {
++            return f != nullptr && f == g_hud ? Anchor::Left : f != nullptr && f == g_rings ? Anchor::Right : Anchor::Middle;
++        }
++
++        Anchor anchorOf(const uint8_t *rdram, R5900Context *ctx) // of a draw, by who called it
++        {
++            if (!g_edges)
++                return Anchor::Middle;
++            const Fn f = owner(GPR_U32(ctx, 31));
++            if (f != nullptr && f == g_text)
++            {
++                const uint32_t at = GPR_U32(ctx, 29) + kTextRa;
++                if (at > PS2_RAM_SIZE - 4u)
++                    return Anchor::Middle;
++                uint32_t ra;
++                std::memcpy(&ra, rdram + at, 4);
++                return part(owner(ra));
++            }
++            return part(f);
++        }
++
++        int which(Anchor a) { return a == Anchor::Left ? 0 : a == Anchor::Middle ? 1 : 2; }
++
++        // The narrowed copy of n corners at `from`; 0 = the game's own are used (over the whole picture, or not in main memory).
++        uint32_t copyCorners(uint8_t *rdram, PS2Runtime *runtime, uint32_t from, uint32_t n, Anchor a)
++        {
++            if ((from & 3u) != 0u || from > PS2_RAM_SIZE - n * 16u)
++            {
++                ++g_counts.elsewhere;
++                return 0;
++            }
++            int32_t x[4], lo = INT32_MAX, hi = INT32_MIN;
++            for (uint32_t i = 0; i < n; ++i)
++            {
++                std::memcpy(&x[i], rdram + from + i * 16u, 4);
++                lo = std::min(lo, x[i]);
++                hi = std::max(hi, x[i]);
++            }
++            if (lo <= kFullLeft && hi >= kFullRight)
++            {
++                ++g_counts.fullWidth;
++                return 0;
++            }
++            if (!g_ringTried)
++            {
++                g_ringTried = true;
++                g_ring = runtime->guestMalloc(kSlots * kSlotBytes, 64u);
++                std::fprintf(stdout, "[wide] the 2D's corners are copied to 0x%x (%u bytes)\n", g_ring, kSlots * kSlotBytes);
++                std::fflush(stdout);
++            }
++            if (g_ring == 0)
++            {
++                ++g_counts.elsewhere;
++                return 0;
++            }
++            const uint32_t to = g_ring + (g_next++ % kSlots) * kSlotBytes;
++            std::memmove(rdram + to, rdram + from, n * 16u);
++            for (uint32_t i = 0; i < n; ++i)
++            {
++                const int32_t nx = narrow(x[i], a);
++                std::memcpy(rdram + to + i * 16u, &nx, 4);
++            }
++            ++g_counts.narrowed[which(a)];
++            return to;
++        }
++
++        void corners(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, int reg, uint32_t n)
++        {
++            if (!active())
++                return;
++            const uint32_t to = copyCorners(rdram, runtime, GPR_U32(ctx, reg), n, anchorOf(rdram, ctx));
++            if (to != 0)
++                SET_GPR_U32(ctx, reg, to);
++        }
++
++        void sprite(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            corners(rdram, ctx, runtime, 5, 2);
++            g_sprite(rdram, ctx, runtime);
++        }
++
++        void quad(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            corners(rdram, ctx, runtime, 5, 4);
++            g_quad(rdram, ctx, runtime);
++        }
++
++        void quad4(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            corners(rdram, ctx, runtime, 8, 4);
++            g_quad4(rdram, ctx, runtime);
++        }
++
++        // Whole pixels in registers: the left and right edge narrowed, so that the box keeps its place and closes up.
++        void box(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            if (active())
++            {
++                const int32_t x = GPR_S32(ctx, 4), w = GPR_S32(ctx, 6);
++                if (x <= 0 && x + w >= 639)
++                    ++g_counts.fullWidth;
++                else
++                {
++                    const Anchor a = anchorOf(rdram, ctx);
++                    const int32_t x0 = narrowPixel(x, a), x1 = narrowPixel(x + w, a);
++                    SET_GPR_S32(ctx, 4, x0);
++                    SET_GPR_S32(ctx, 6, x1 - x0);
++                    ++g_counts.narrowed[which(a)];
++                }
++            }
++            g_box(rdram, ctx, runtime);
++        }
++
++        void setFlat(bool flat, const char *why)
++        {
++            if (g_flat.exchange(flat) == flat)
++                return;
++            std::fprintf(stdout, "[wide] from now %s; 2D so far: %llu left, %llu middle, %llu right, %llu over the whole width, %llu not narrowed\n",
++                         flat ? why : "16:9 (the world)", static_cast<unsigned long long>(g_counts.narrowed[0]),
++                         static_cast<unsigned long long>(g_counts.narrowed[1]), static_cast<unsigned long long>(g_counts.narrowed[2]),
++                         static_cast<unsigned long long>(g_counts.fullWidth), static_cast<unsigned long long>(g_counts.elsewhere));
++            std::fflush(stdout);
++        }
++
++        void title(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            setFlat(true, "4:3 (the title)");
++            g_title(rdram, ctx, runtime);
++        }
++
++        void menu(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            if (GPR_S32(ctx, 4) == 2) // 2 = from the title; 0 and 1 = in the game, over its last picture
++                setFlat(true, "4:3 (the menu from the title)");
++            g_menu(rdram, ctx, runtime);
++        }
++
++        void loading(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            setFlat(true, "4:3 (loading)");
++            g_loading(rdram, ctx, runtime);
++        }
++
++        void loading2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            setFlat(true, "4:3 (loading)");
++            g_loading2(rdram, ctx, runtime);
++        }
++
++        void movie(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            setFlat(true, "4:3 (a movie)");
++            g_movie(rdram, ctx, runtime);
++        }
++
++        void world(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            setFlat(false, nullptr);
++            g_world(rdram, ctx, runtime);
++        }
++
++        void install2D(PS2Runtime &runtime)
++        {
++            for (const uint32_t address : {kSprite, kQuad, kQuad4, kBox, kHud, kRings, kText, kTitle, kMenu, kLoading,
++                                           kLoading2, kMovie, kWorld})
++                if (!runtime.hasFunction(address))
++                {
++                    std::fprintf(stdout, "[wide] the game's function 0x%x is not in the table: the 2D stays as it is\n", address);
++                    std::fflush(stdout);
++                    g_flat = false;
++                    return;
++                }
++            g_flat = true; // the start: the memory card check, then the title
++            const auto hud = er345_settings::fromVariable("video", "wide_hud");
++            g_edges = !(hud && *hud == "middle");
++            put(runtime, kSprite, sprite, g_sprite);
++            put(runtime, kQuad, quad, g_quad);
++            put(runtime, kQuad4, quad4, g_quad4);
++            put(runtime, kBox, box, g_box);
++            g_hud = owner(kHud);
++            g_rings = owner(kRings);
++            g_text = owner(kText);
++            put(runtime, kTitle, title, g_title);
++            put(runtime, kMenu, menu, g_menu);
++            put(runtime, kLoading, loading, g_loading);
++            put(runtime, kLoading2, loading2, g_loading2);
++            put(runtime, kMovie, movie, g_movie);
++            put(runtime, kWorld, world, g_world);
++            std::fprintf(stdout, "[wide] the 2D at its shape, the HUD %s; 4:3 for the title, loading, the menu from the title, movies\n",
++                         g_edges ? "at the edges" : "in the 4:3 middle");
++            std::fflush(stdout);
++        }
++    }
++
++    Counts counts()
++    {
++        return g_counts;
++    }
++
+     void install(PS2Runtime &runtime)
+     {
+         if (!er345_picture::wide())
+@@ -127,5 +376,6 @@
+         std::fprintf(stdout, "[wide] the 16:9 view is on; in front of the game's functions 0x%x, 0x%x, 0x%x\n", kMakeProjection, kEventZoom,
+                      kNearCentre);
+         std::fflush(stdout);
++        install2D(runtime); // ER-446
+     }
+ }
+diff -ruN a/ps2xRuntime/src/lib/er434_wide.h b/ps2xRuntime/src/lib/er434_wide.h
+--- a/ps2xRuntime/src/lib/er434_wide.h	2026-12-16 02:11:26.202629800 -0500
++++ b/ps2xRuntime/src/lib/er434_wide.h	2026-12-16 02:12:30.772177300 -0500
+@@ -4,14 +4,19 @@
+ // ER-445 (Ringsmith local patch): the wide view, a true 16:9 picture. Specification: Ringsmith docs/widescreen_design.md
+ // (ER-434), hooks H1 to H3. The game's projection is made narrower by 3/4 from side to side, so its own 640-wide
+ // picture holds 80 degrees instead of 64; er345_picture then shows that picture at 16:9.
++// ER-446: the 2D in it (hooks H4 and H5). The HUD, text and menus are narrowed by 3/4 to their own shape: the HUD out to
++// the picture's edges, or in the 4:3 middle as the rest; the title, logos, loading screens, the menus from the title and
++// the movies are shown at 4:3 with black sides.
+ //
+-// PS2X_WIDE  16:9, off
++// PS2X_WIDE      16:9, off
++// PS2X_WIDE_HUD  edges (the default), middle; only with the wide view
+ // With nothing set (or off) no function of the game is replaced and nothing is logged.
+ //
+ // For tests, only with the wide view on: PS2X_WIDE_TEST=keys, F5 changes between 16:9 and the game's own 4:3 view;
+ // PS2X_WIDE_TEST=<seconds>, it changes by itself that often. Both only while the player can walk.
+ 
+ #include <atomic>
++#include <cstdint>
+ 
+ class PS2Runtime;
+ 
+@@ -26,6 +31,36 @@
+     inline std::atomic<bool> g_shown{true};
+     inline std::atomic<bool> g_change{false}; // the window thread asks (F5), the game thread does it
+     inline bool g_keys = false;
++
++    // ER-446, H5: one of the game's 4:3 screens is up (from the start: the memory card check, then the title). The game
++    // thread sets it when such a screen begins and clears it when the game draws its world; the presenter reads it.
++    inline std::atomic<bool> g_flat{true};
++
++    // ER-446, H4. The GS's x of the picture's left edge, centre and right edge, in 1/16 pixel (picture 1728 to 2368).
++    enum class Anchor : int { Left = 0x6C00, Middle = 0x8000, Right = 0x9400 };
++    // x' = a + (x - a) * 3/4, rounded half up: what keeps the shape in the wide picture. Middle puts the 4:3 picture's
++    // 640 columns into the wide picture's middle 480; Left and Right keep a thing's distance from that edge as on a TV.
++    constexpr int64_t floorQuarter(int64_t q) { return q >= 0 ? q / 4 : -((-q + 3) / 4); }
++    constexpr int32_t narrow(int32_t x, Anchor a)
++    {
++        const int64_t at = static_cast<int32_t>(a);
++        return static_cast<int32_t>(at + floorQuarter(3 * (x - at) + 2));
++    }
++    // The same in whole pixels of the 640-wide picture (0 = its left edge): func_0017ADC0's boxes.
++    constexpr int32_t narrowPixel(int32_t x, Anchor a)
++    {
++        const int64_t at = static_cast<int32_t>(a) / 16 - 1728; // 0, 320, 640
++        return static_cast<int32_t>(at + floorQuarter(3 * (x - at) + 2));
++    }
++
++    // For the tests and the log: how many of the game's 2D draws went through H4 since the start.
++    struct Counts
++    {
++        uint64_t narrowed[3]; // by Left, Middle, Right
++        uint64_t fullWidth;   // over the whole picture: left as they are (fills, dimmers)
++        uint64_t elsewhere;   // corners outside main memory: left as they are
++    };
++    Counts counts();
+ }
+ 
+ #endif
