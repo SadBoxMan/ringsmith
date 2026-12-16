@@ -85,6 +85,7 @@ against `game_build` (`docs/recomp_spike.md` sections 64 and 68.4).
 | Build | `tools\recomp\build_game.bat`, and the target scripts (`build_gs_replay.bat`, ...) | `tools\recomp\build_game2.bat [targets]` (default `ps2EntryRunner`; e.g. `er142_gs_replay er276_gs_fuzz`) | `tools\recomp\build_game3.bat [targets]` |
 | Boot files and memory cards | `C:\rs\recomp\boot`; its card 1 (`boot\mc0`) is LuciDin's port save | `C:\rs\recomp\boot2`, a copy made on 11 Dec; its card 1 is a copy of that save | `C:\rs\recomp\boot3`, a copy made on 12 Dec, the same |
 | Runs | `tools\recomp\run_live.ps1` as before | `run_live.ps1 -Exe C:\rs\recomp\game_build2\out\game\ps2xRuntime\ps2EntryRunner.exe -Boot C:\rs\recomp\boot2` | the same with `game_build3` and `boot3` |
+| Patches (ER-452, Wed 16 Dec 2026) | 1-53, 55-57, 59-63 (57 as revised, 25424b1e) | 1-53, 56, 59, 61, 63 (the dispatcher's record; not checked by ER-452, which leaves tree 2 to ER-388) | 1-53, 55-57, 59-63, sources equal to tree 1's |
 
 The dispatcher names in each card the tree it may build in; a card builds only in that tree. Rules across the trees:
 
