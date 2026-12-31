@@ -8896,8 +8896,7 @@ uses them; speech stays dry; a switch back. Patch 64, `patches/er388_sound_s5.pa
 every place: mode 4, which is the public notes' "Studio Large" preset, on core 1, returned at 0x2700 (about 30 %). It uses no other part of S5 except one
 volume sweep that cannot be heard. All 472 spoken lines of the disc, NEWGAME's six lines and the story movie are still the disc's, sample for sample, with the reverb running;
 three new captures (Cliff Forest, NEWGAME, the save room by Waterfall Cavern) replay identically twice and equal their runs' recordings. The reverb sits about 6 dB below the
-dry sound and costs about 0.05 ms a frame; 60 FPS places stay at 60. **Nobody has listened yet**: LuciDin's A / B against PCSX2 in Waterfall Cavern is prepared for the
-morning. `PS2X_SPU2_REVERB=0` brings back patch 63's dry sound exactly (11 old captures: the same hashes).
+dry sound and costs about 0.05 ms a frame; 60 FPS places stay at 60. LuciDin's A / B against PCSX2 (Thu 31 Dec 2026): **"R sounds like PCSX2"**. `PS2X_SPU2_REVERB=0` brings back patch 63's dry sound exactly (11 old captures: the same hashes).
 
 ### 81.1 What the game asks of the chip (read in the game first)
 
@@ -8952,6 +8951,7 @@ the interrupt; each still says so once in the log if it is ever asked for.
 | **NEWGAME's spoken lines, with music, effects and the reverb in the same mix** (ER-385's `proof_voice.py`) | **six lines (area 71, lines 0 to 5), 1,082,880 stereo samples, 0 differ**: the same count as ER-385's `ng3` and ER-451's `ng_snd` |
 | **Movie sound** (`proof_movie.py`, the same run) | `TEXT0.PSS` in full: **5,470,464 stereo samples, 0 differ**; the Agetec logo silent as before; the opening skipped with Start after 8.1 s: equal up to there, then the known repeat of the ring (67.7), as in ER-451's run |
 | New capture by Waterfall Cavern (`wc_cap`, 132 s, Software renderer, `p.ps2` save 2: Lv 59). **The automatic run reached the save room next to the cavern, not the cavern itself** (it walked into the room's wall; screenshots); the game's reverb is the same in every place (81.1), and this capture shows the same registers again | replays to the same hash twice (6d40eddd); **the replay equals the recording: 6,352,825 stereo samples, 0 differ**; 4 memory pictures equal; the reverb 6.3 dB below the dry sound; at the final limit 19 values instead of 16 |
+| **LuciDin's ears: A / B against PCSX2** (Thu 31 Dec 2026, 12:35 to 13:18, sound on, LuciDin drove) | three runs: P = PCSX2 (from the opening to a cave: PCSX2's memory cards did not load), R = the port with the reverb (tree 2, exe b6a98da9; `p.ps2` save 2, Waterfall Cavern), D = the same exe with `PS2X_SPU2_REVERB=0`. His verdict: **"R sounds like PCSX2"**; the tails are not grainy. In R the driver set the reverb as in the game (effect volume 0x2700, attribute 0xC081). A slowdown of about 5 s in the save menu fell during another card's runs |
 
 ### 81.4 Cost
 
@@ -8984,11 +8984,10 @@ Wed 16 Dec 2026, 02:46 to 03:15, alternating with ER-446's Software runs (never 
 
 ### 81.6 Not verified / Unconfirmed / Unofficial
 
-- **No comparison with a console or PCSX2 yet, and nobody has listened.** LuciDin's A / B against PCSX2 in Waterfall Cavern is prepared for the morning
-  (`work_er388\docs\ab_for_lucidin.md`); the proofs are our own arithmetic against the public notes.
+- **LuciDin's A / B against PCSX2 (Thu 31 Dec 2026): "R sounds like PCSX2".** No comparison with a console; besides his ears the proofs are our own
+  arithmetic against the public notes.
 - **Unconfirmed: the resampling.** psx-spx describes the reverb at half rate, one side per sample, and nothing between: here the input is taken as it
-  is at that sample and the result held for two. The real chip may filter both ways; the notes we may use do not say how. If the A / B finds the tails
-  grainy, that is the first place to look (a question for LuciDin in the completion message).
+  is at that sample and the result held for two. The real chip may filter both ways; LuciDin heard no grain in the A / B, so it stays as the notes say.
 - **Unconfirmed (the notes leave it open):** that the sums before vIIR are kept whole and only what is written is limited; that an all-pass filter goes on with
   the limited value; rounding down of every product; that the reverb's result joins the core's sum before the main volume, under one limit; that a write
   to the start of the work area restarts the current address on the SPU2 (psx-spx says so of the PS1's); that an end below the start silences it;
@@ -8996,6 +8995,8 @@ Wed 16 Dec 2026, 02:46 to 03:15, alternating with ER-446's Software runs (never 
   that the effect volume is a plain fraction (psx-spx: all reverb volumes are; the main and voice volumes are 15 bits, doubled).
 - **Sweeps:** the phase bit of a negative sweep, and the sign kept by an exponential decrease, are psx-spx's guesses as well; the game's only sweep does not
   depend on them.
+- LuciDin noticed in PCSX2 that the attacks have the cave's reverb outdoors too (beach, village): the game sets one reverb everywhere (81.1), and the port
+  does the same. A reverb per area (ER-454, new behaviour, his ruling per area) and an in-game debug menu (ER-455) are future cards.
 - Not modelled because the game never asks for them (spike 81.1): voice volume sweeps, noise, pitch modulation, the SPU2 interrupt. Each says so once in the log.
 - Not run: the Software renderer for cost, a long session, tree 1 and tree 3 (the patch is not in them yet).
 - **Unofficial:** the switch names, "wet", "dry", the run tags, "Studio Large" as the name of mode 4 (it is psx-spx's name for the preset the values match).

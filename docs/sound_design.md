@@ -230,8 +230,8 @@ in our own code. Cards S4 and S5 need a hardware reference for it; see Q3.
 
 **Status (ER-388, Wed 16 Dec 2026):** S5 is done as far as the game needs it (spike 81): music and effects go through the chip's reverb; the game sets one reverb
 everywhere (mode 4, core 1, depth 0x2700), and spoken lines and movies stay dry, sample for sample. Of the rest it uses only one main volume sweep, which cannot be heard;
-voice sweeps, noise, pitch modulation and the SPU2 interrupt are never asked for. `PS2X_SPU2_REVERB=0` gives the dry sound back. LuciDin's A / B against PCSX2 in Waterfall
-Cavern is prepared (`work_er388\docs\ab_for_lucidin.md`), not yet run. Also: section 9's "whether the game uses noise, pitch modulation, volume sweeps or the SPU2
+voice sweeps, noise, pitch modulation and the SPU2 interrupt are never asked for. `PS2X_SPU2_REVERB=0` gives the dry sound back. LuciDin's A / B against PCSX2 (Thu 31 Dec
+2026): "R sounds like PCSX2". Also: section 9's "whether the game uses noise, pitch modulation, volume sweeps or the SPU2
 interrupt" is settled by spike 81.1.
 
 **Status (ER-451, Tue 15 Dec 2026):** the sound chip runs in every run; muted means silent at the speaker only (no audio device). A muted run no longer stops about 100 ms at
