@@ -8377,6 +8377,98 @@ Not run, and not wanted (LuciDin, 31 Dec 2026: "Yes, close it"): free-look off w
   enemies from steep angles; scripts that turn the view from a steep angle.
 - Every name in the patch is Unofficial.
 
+## 75. ER-254: link-time code generation (PS2X_RUNTIME_LTCG) for today's runtime (Sat 12 Dec and Thu 31 Dec 2026)
+
+Written by ER-254 (12 Dec: Opus 5.5, high; 31 Dec: Opus 5.6, high; Ultracode off), 12 Dec 17:50-21:25 and 31 Dec 13:32-15:51 Eastern.
+Question (handoff ER-254; spikes 27.5, 50, 63): what does LTCG save on the game thread today, are the results still the same, and why
+did it make the FromSoftware logo draw 12 % slower in November? Turning it on by default is LuciDin's ruling.
+
+**Short answer:** it links again (patch 58) and gives the same results, but it saves nothing worth having: 7.03 ms per
+frame without and 7.04 with it in the heaviest stretch of an unattended Hardware run, 3.82 against 3.77 in a lighter one. Three
+quarters of the game thread's work is code it does not cover: the translated VU1 programs (42 %) must stay out of it, and the game's own
+recompiled code (33 %) was never in it. The logo's 12 % is 2.3 % today. **Recommendation: leave it OFF everywhere; keep patch 58, so that
+nobody falls into the endless link again.**
+
+### 75.1 The option as it stood no longer linked; the cure (patch 58)
+
+- 12 Dec, `PS2X_RUNTIME_LTCG=ON`, sources of patches 1-52 + 56: `er142_gs_replay` and `er139_vu1_tests` linked, but `ps2EntryRunner`
+  and `er139_vu1_replay` did not end in 3 h 23 min (about 48,000 s of CPU and 6.9 GB each) and were stopped. Only these two contain
+  the generated VU1 programs, which since ER-379 hold `runHomes` (over 30,000 instructions in one function); the last LTCG builds
+  (26-28 Nov) are older than that.
+- Patch 58 (`er254_ltcg_vu1.patch`, `CMakeLists.txt` only): `ps2_runner_vu1` stays out of `/GL`. The option stays OFF by default;
+  without it the build is the same as before. All of `ps2_runtime` is still compiled with `/GL`.
+- Slip: the two endless links ran beside other cards' work from 18:00 to 21:24 on 12 Dec. Since then every build here has a time limit.
+
+### 75.2 Build cost (both builds from one copy of tree 1's sources of 31 Dec: patches 1-53, 55-57, 59-63, 65, plus the event player for unattended runs)
+
+| Link, seconds (ninja's log; both builds ran at the same time) | without LTCG | with LTCG |
+|---|---|---|
+| `ps2EntryRunner` | 10.9 | 51.6 |
+| `er142_gs_replay` / `er139_vu1_replay` / `er139_vu1_tests` | 0.9 / 0.9 / 1.3 | 25.7 / 18.1 / 26.1 |
+| exe size of the game | 41,103,360 | 41,031,680 |
+
+With LTCG every link generates the runtime's code again, so a change of one file costs the whole link too.
+
+### 75.3 The same results
+
+| Check | Result |
+|---|---|
+| GS replays in Software, 53 captures x GS thread 0 / 1, both builds | 106 of 106 equal (end VRAM and presented frames) |
+| 13 VU1 captures x translated / interpreter / interpreter without the fast paths / check mode, both builds | 104 replays, 0 differences; check mode 0 mismatches, 0 bookkeeping-only |
+| VU1 helper tests, plain and `ER260_EXHAUSTIVE=1` (8 min) | the same output in both builds: 57 of 58, the known failure (`MSCAL can start a VU1 XGKICK program ...`, GS thread on); 58 of 58 with `PS2X_GS_THREAD=0` |
+
+### 75.4 Speed
+
+31 Dec, 15:30-15:50, both builds by turns, the machine's load 2 % (median) and 8 % at most, own runs included.
+
+| Unattended game run, Hardware, hidden desktop, two runs of 60 s per build: game thread CPU per frame | without LTCG | with LTCG |
+|---|---|---|
+| the heaviest stretch, 39-42 s (60 FPS) | 6.99, 7.07 ms | 7.04, 7.04 ms |
+| the lighter stretch, 42-60 s (60 FPS) | 3.81, 3.83 | 3.77, 3.77 |
+| GS thread, the same stretches | 4.23, 4.29 / 1.97, 1.96 | 4.32, 4.32 / 1.98, 1.97 |
+
+| VU1 replays (six captures, one pinned core, two rounds of five passes) | without LTCG | with LTCG | |
+|---|---|---|---|
+| translated programs (what the game runs) | 3.752 ms per frame | 3.831 | +2.1 % (slower on all six) |
+| interpreter | 95.72 | 87.24 | -8.9 % (faster on all six) |
+
+- The route is ER-435's tour of save 6 on `p.ps2`. Its heaviest stretch is half as heavy as Worshipping Area (about 14 ms); a gain of the
+  size seen here (at most 1.3 %) would be under 0.2 ms there (an estimate, Unconfirmed).
+- **What the work consists of** (400 samples per second, one Software run without LTCG, 38-41 s, waiting left out): VU1 programs 42 %, the
+  game's recompiled code with its memory access 33 %, the GS front end 16 %, IOP 5 %, VIF1 and DMA 4 %. LTCG covers the last three.
+- **A first round in Software was not usable for the heavy stretch** (12.20 and 12.34 ms): the game thread spins there on the slow GS
+  thread, and `[fps]`'s `game_ms` counts that as CPU (5.0 ms per frame in the profile, spinning or asleep). Game-thread costs should
+  be compared with the Hardware renderer.
+
+### 75.5 The FromSoftware logo
+
+GS replays in Software, one pinned core, GS thread off, medians: the logo 409.97 -> 419.38 ms (+2.3 %), Worshipping Area 36.83 -> 36.31
+(-1.4 %), the corridor 39.18 -> 39.43 (+0.6 %), a cutscene 62.55 -> 62.51 (-0.1 %). So November's 12 % is mostly gone. Why it was there was
+not looked for: the option brings nothing to weigh it against, and players run the Hardware renderer.
+
+### 75.6 Decision table
+
+| Who builds with LTCG | Gain on the game thread | Cost | |
+|---|---|---|---|
+| nobody (as today, the default) | - | - | **recommended** |
+| only the exe for players and live tests | -0.05 to +0.01 ms per frame | 41 s more per link; the players' exe is then not the one the cards test | |
+| every card's build | the same | 41 s more per game link, 17 to 25 s more per tool link, at every change | |
+
+DISP-16's line for "worth it" was 0.3 ms per frame. Turning it on would be LuciDin's ruling; nothing is changed here.
+
+### 75.7 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: NEWGAME and a fight (the key script for NEWGAME stopped in a menu: 0.4 ms per frame, no 3D); Worshipping Area itself; the
+  GS replays through the Hardware renderer with the LTCG exe (the renderer's self-test passed in both of its runs); a live run.
+- **Unconfirmed**: that `runHomes`' size alone makes the link endless (the build without `/GL` for those files links; no smaller cut was
+  tried).
+
+### 75.8 Files
+
+- Recomp: `patches/er254_ltcg_vu1.patch` (58), `patches/README.md` row 58, this section.
+- Outside git, `C:\rs\recomp\work_er254`: `src64\` (the source copy), `off64\`, `ltcg64\` (the builds), `run\`, `run_ng\` (boot folders with
+  their own cards), `scripts\`, `results\`, `logs\`. Tree 1 was only read.
+
 ## 76. ER-387: sound S4, music and effects are heard (sound_design.md) (Sun 13 - Mon 14 Dec 2026)
 
 Written by ER-387 (Opus 5.5, high, Ultracode off), from Sun 13 Dec 2026, 23:09 Eastern. Question (`sound_design.md` section 7, card S4): give the sound

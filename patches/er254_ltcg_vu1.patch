@@ -1,0 +1,15 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-12-31 12:00:00.000000000 +0000
++++ b/ps2xRuntime/CMakeLists.txt	2026-12-31 12:00:00.000000000 +0000
+@@ -780,9 +780,8 @@
+     target_link_options(er142_gs_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>)
+     target_link_options(er139_vu1_replay PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>) # ER-257 local
+     target_link_options(er139_vu1_tests PRIVATE $<$<CONFIG:RelWithDebInfo>:/LTCG>) # ER-258 local
+-    if(TARGET ps2_runner_vu1)
+-        target_compile_options(ps2_runner_vu1 PRIVATE $<$<CONFIG:RelWithDebInfo>:/GL>) # ER-259 local
+-    endif()
++    # ER-254 local: the generated VU1 programs (ps2_runner_vu1) stay out of /GL: with it the links that contain them did not end
++    # in 3 h 23 min (since ER-379's runHomes); without it the game links in under a minute, the results the same (spike 75)
+ endif()
+ if(MSVC AND PS2X_RUNTIME_AVX2)
+     target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:RelWithDebInfo>:/arch:AVX2>)
