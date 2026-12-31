@@ -8340,7 +8340,7 @@ to come (none on Sat 12 Dec).
 | Pictures at 85 up and down, four directions (Hardware) | save rooms Cliff Forest, Tower of Storms, Waterfall Cavern, Magic Laboratory, Disposal Valley; Worshipping Area at the bridge, on it and beyond: floor, ceiling, walls and sky complete; sword and magic work at 85 up and down |
 | HP falling by 2 a second in Disposal Valley in those runs | the place's own: the same steps (1,428 and 1,488) with the option unset |
 | Black between the planks of the bridge | the chasm, black at a normal angle too |
-| Live run with LuciDin | not yet: cave, outdoors, a fight, a conversation while tilted; free-look off; pad and keyboard together |
+| Live run with LuciDin | 74.5 |
 
 ### 74.3 Slow when looking down in the Worshipping Area (not this option's doing)
 
@@ -8369,7 +8369,7 @@ the bottom for 100, the pad's look buttons used (122 reads), a conversation or o
 but for the known slow view. LuciDin: **"Let's cap it at 75"**, and "there was a lag spike when looking straight down on the
 wooden bridge at the worship area" (74.3, already slow at 57). So the top is 75 (patch 57 changed, the row's hash). The
 recording replays offline with 0 differences: `E:\Claude\Project Ringsmith\captures\kbm\er435_L1_kbm.txt`.
-Not run yet: free-look off with the keys and the pad only (LuciDin: "Not yet").
+Not run, and not wanted (LuciDin, 31 Dec 2026: "Yes, close it"): free-look off with the keys and the pad only.
 
 ### 74.4 Not verified / Unofficial
 
@@ -9084,3 +9084,110 @@ The corner places of the HUD are ours (Unofficial): each part keeps the distance
   `docs/widescreen_design.md` (the state line), `tools/recomp/er446_wide_2d_tests.cpp`, `build_er446_wide_2d_tests.bat`,
   `er434_wide_tests.cpp`, `er345_tests.cpp`.
 - Outside git: `C:\rs\recomp\work_er446` (`scripts\runs.sh`, `builds.sh`, `diag446.py` (test only), `deskrun.py`; `logs`, `shots`).
+
+## 83. ER-444: looking down in the Worshipping Area (Thu 31 Dec 2026)
+
+Written by ER-444 (Opus 5.6, high, Ultracode off), Thu 31 Dec 2026, from 11:10 Eastern. The slowness is spike 74.3's and 79.4's.
+Patch 66, `patches/er444_own_texture_page.patch`.
+
+**Short answer: every second frame about 19 triangles of a flat black mesh went through the renderer's one-thread path, because
+their texture lies in the page they draw into. They now run in parallel, bit for bit the same: 57 degrees down costs
+2.6 ms of GPU time a frame instead of 68.6, and the game holds 60 FPS there (12 before) and at every angle down to 75.**
+
+### 83.1 The cause
+
+| Question | Answer (CPU dry runs of the captures, `PS2X_GS_HW_PASSLOG=1`) |
+|---|---|
+| Which primitives | triangles of one strip mesh, vertex colour 0, 0, 0, 88 a frame; it lies where the chasm under the bridge is (Unconfirmed that it is the chasm) |
+| Which test refuses them | "a texture page is among the pages the primitive writes" (feedback), all 106 of 106 refusals in four captures |
+| Why | texturing is on and `TEX0` is 0: a 1 x 1 texture at address 0, which is the first pixel of frame buffer 0. A triangle that reaches the top left 64 x 32 pixels of that buffer shares its 8 KiB page |
+| Why not in every frame | the game draws into page 0 and page 70 in turn; only the first holds address 0 |
+| Why it depends on the direction | the mesh must reach that corner of the picture (spike 74.3: 0.3 radians further left cost 19 ms) |
+
+| Capture | Triangles refused | Box pixels | `gs_draw` dispatches of 256 pixels |
+|---|---|---|---|
+| `down43` (1 frame) | 19 | 13,259 | 64 |
+| `er435_down57` (1) | 19 | 13,138 | 65 |
+| `down43x4` (4) | 38 | 26,518 | 128 |
+| `down169x4` (4) | 30 | 29,934 | 136 |
+| `down169`, `level43` (1 each) | 0 | | 0 |
+
+One dispatch is one GPU thread in soft float: 2.1 to 2.2 ms. 64 of them are 134 ms in every second frame.
+
+### 83.2 The change (patch 66)
+
+Software reads textures through a copy of one 8 KiB page (`TexturePageCache`): a read of another page copies that page first, a read of
+the same page returns the copy, whatever was written since. If a primitive's **whole texture set is one page**, it misses at most once, at
+its first read; each pixel reads its texels before it writes. So every read of the primitive returns one copy that is older than
+anything it writes: the one already held (stale or not), or the page as the primitive found it. Its pixels cannot influence each
+other.
+
+- `recordDraw`: such a primitive, if the other rules of the parallel path hold, no longer goes to `gs_draw`. Two pages or more: as before.
+- `gs_draw_aux.comp` mode 2 puts that copy behind local memory (the buffer is 8 KiB larger), `gs_draw_par.comp` reads it there, mode 3
+  leaves it in the record if a pixel read a texel.
+- `PS2X_GS_HW_OWNPAGE=ordered` (Unofficial): the old path. Log lines `[er444]`.
+- **A trap:** the first version chose between memory and copy with an `if` in the texel load. The driver copies it into every texture
+  format's path: the first start took 14 minutes (857 s, a build beside it). Now only the index is changed: 293 s for the module against 295 s for the
+  old one, timed side by side as modules the driver had not seen. No other module's SPIR-V changed.
+
+### 83.3 Proof
+
+| Check | Result |
+|---|---|
+| Replays of all 53 captures, Hardware against Software (end memory, presented frames, latches) | **212 of 212 equal**: GS thread 0 / 1 / check, and the old path; check mode 0 mismatches. With the patch no primitive of any capture takes the one-thread path |
+| Software rows against ER-420's | 138 of 138 the same |
+| Fuzzer, new `--ownpage` (half of the textures inside a page the primitive may write; seeds 4441-4445) | 30,000 steps, **0 differences; 2,419 primitives on the new path**: 605 found the copy an earlier primitive had taken, 286 of those stale; 984 paletted; 158 with the page in the Z buffer. 40 % of its CLUT loads read from such a page |
+| The same with `PS2X_GS_HW_OWNPAGE=ordered` (seed 4446) | 3,000 steps, 0 differences |
+| Fuzzer, ER-420's campaign with new seeds (4451-4454, 4456-4460) | 9 of 9 jobs, 79,000 steps, **0 differences** (38 primitives on the new path: these states rarely make one) |
+| Start-up self-test | eight more primitives (record elsewhere, held and stale, a triangle that covers no pixel, two pages); equal |
+
+| Planted error | Self-test | Fuzzer |
+|---|---|---|
+| P1 the copy is always taken from memory (a stale one is lost) | refuses | caught, step 146 |
+| P2 the record is not set afterwards | refuses | caught, step 7 |
+| P3 the record is filled from memory after the draw | refuses | caught, step 7 |
+| P4 the pixels read live memory (real feedback) | refuses | caught, steps 156 and 105 |
+| P5 the record is set although no pixel read | refuses | caught, step 1,348 |
+
+An earlier `--ownpage` (1,149 primitives, 0 differences) did **not** catch P4: its random tests, masks and colours hid nearly every
+texel. It was made to show them (70 % of its cases: every pixel passes, the drawn area covers the texture); the numbers above are the
+final version's.
+
+### 83.4 Speed
+
+GPU ms of a whole capture (the command profile's sum, three interleaved rounds, minima, the same end memory):
+
+| Capture | Before | After |
+|---|---|---|
+| `down43x4`, 57 degrees down, 4 frames | 274.2 (68.6 a frame) | 10.5 (2.6) |
+| `down169x4`, the same in the wide view | 310.3 (77.6) | 10.3 (2.6) |
+| `down43` / `er435_down57`, one slow frame | 135.3 / 134.1 | 4.0 / 4.0 |
+| `down169`, `level43`, `level169` (no such triangle) | 2.26 / 2.39 / 2.38 | 2.28 / 2.39 / 2.40 |
+| ER-348's Worshipping Area, ER-141 corridor, ER-280 | 7.98 / 3.68 / 6.76 | 7.97 / 3.68 / 6.79 |
+
+In the game (automatic, hidden, Hardware, the same test exe twice; ER-435's sweep from the start of the bridge with `PS2X_LOOK_LIMIT=75`; ms a
+frame by angle below level):
+
+| Path | Direction | level | 30 | 45 | **57 (as shipped)** | 61 | 65 | 69 | 73 | 75 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `ordered` (before), 12:07 | yaw -1.6 | 17 | 17 | 49 | **89** | 86 | 143 | 98 | 191 | 167 |
+| | yaw 0.0 | 17 | 17 | 17 | **78** | 204 | 158 | 104 | 225 | 193 |
+| patch 66, 12:26 | yaw -1.6, 0.0 and every other the sweep reached | 17 | 17 | 17 | **17** | 17 | 17 | 17 | 17 | 17 |
+
+60.0 FPS (median of 110 seconds, the `[fps]` lines); the only two seconds below 58 are the save loading, the same in both runs. LuciDin's
+saves in `boot`, `boot2`, `boot3` are unchanged by hash.
+
+### 83.5 Not verified / Unconfirmed / Unofficial
+
+- **Not verified**: LuciDin's own look at the bridge; other places that draw with `TEX0` = 0 or into their own texture page (none in the 53
+  captures); other graphics cards; trees 1 and 2.
+- **Unconfirmed**: that the black mesh is the chasm; why the game leaves `TEX0` at 0 for it.
+- **Unofficial**: `PS2X_GS_HW_OWNPAGE`, "own page", `--ownpage`, the plants' names.
+
+### 83.6 Files
+
+- Recomp: this section, `patches/er444_own_texture_page.patch` and its row, `README.md` (the switch).
+- Patch 66's files (in `ps2xRuntime`): `src/lib/gs/gpu/gs_gpu_backend.cpp`, `er277_vk.h`, `er277_vk.cpp`, `shaders/gs/gs_common.glsl`,
+  `gs_draw_par.comp`, `gs_draw_aux.comp`, `tools/er276_gs_fuzz.cpp`.
+- Tree 3 has it (exe 58cec9ad); its base files equal tree 1's, so it applies there as it is.
+- Outside git: `C:\rs\recomp\work_er444` (`a`, `scripts` (`gpu.py`, `mkjobs.sh`, `mkfuzz.py`, `mkplants.py`, `live.sh`), `results`, `logs`).

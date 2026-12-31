@@ -1,0 +1,493 @@
+diff -ruN a/ps2xRuntime/shaders/gs/gs_common.glsl b/ps2xRuntime/shaders/gs/gs_common.glsl
+--- a/ps2xRuntime/shaders/gs/gs_common.glsl	2026-12-12 15:21:47.133565500 -0500
++++ b/ps2xRuntime/shaders/gs/gs_common.glsl	2026-12-31 11:31:25.746855100 -0500
+@@ -85,13 +85,20 @@
+ // cache record cannot be stale for it (gs_draw_aux.comp's check), so every read returns local memory as it was when
+ // the primitive started: exactly what the reference's cache returns then (design 4.5). The page of the invocation's
+ // last read is kept for the record the primitive leaves behind.
++// ER-444 local: a primitive that may write its own texture page, when that page is its whole texture set: every read
++// comes from the one copy the reference's cache holds for the primitive's length, which gs_draw_aux.comp's mode 2 put
++// behind local memory (word 0x100000 on; the buffer is 8 KiB larger than the GS's memory). Only the index changes, by
++// g_texAnd and g_texOr: a branch here is copied into every format's path, and the driver then took 14 minutes to compile
++// gs_draw_par.comp.
+ bool g_texRead = false;
+ uint g_texPage = 0u;
++uint g_texAnd = 0xFFFFFFFFu;
++uint g_texOr = 0u;
+ uint gsk_texLoad(uint a, uint n)
+ {
+     g_texRead = true;
+     g_texPage = a >> 13;
+-    uint w = vram[a >> 2]; // no invocation of this dispatch writes these words
++    uint w = vram[((a >> 2) & g_texAnd) | g_texOr]; // no invocation of this dispatch writes these words
+     uint sh = (a & 3u) * 8u;
+     if (n >= 4u)
+         return w;
+diff -ruN a/ps2xRuntime/shaders/gs/gs_draw_aux.comp b/ps2xRuntime/shaders/gs/gs_draw_aux.comp
+--- a/ps2xRuntime/shaders/gs/gs_draw_aux.comp	2026-12-12 15:21:46.885260700 -0500
++++ b/ps2xRuntime/shaders/gs/gs_draw_aux.comp	2026-12-31 11:31:25.746855100 -0500
+@@ -9,6 +9,13 @@
+ //   (in the reference's read order) with a copy of local memory, which is what the reference's cache holds after
+ //   such a primitive: reads hit or miss in order, nothing the primitive writes is read, so the copy taken at the
+ //   last miss equals local memory (and with no miss the page is the old one, whose copy equals local memory too).
++// ER-444 local: a primitive whose whole texture set is one page (texPage) that it may write itself. The reference's
++//   cache then misses at most once, at the primitive's first read, and a pixel reads its texels before it writes, so
++//   every read of the primitive returns one copy: the record's if the record is on that page (stale or not), else the
++//   page as local memory holds it when the primitive starts.
++// mode 2, before it: that copy to word texWord, behind local memory (gs_draw_par.comp reads it there); clears the last-read key and
++//   counts at statWord: [0] the record was on the page, [1] and its copy differed from local memory.
++// mode 3, after it: if some pixel read a texel, the record is that page with that copy; else it stays as it was.
+ layout(local_size_x = 256) in;
+ layout(std430, set = 0, binding = 0) buffer GsVram { uint vram[]; };
+ layout(std430, set = 0, binding = 2) readonly buffer GsStaging { uint staging[]; };
+@@ -16,7 +23,7 @@
+ layout(std430, set = 0, binding = 5) buffer GsScratch { uint scratch[]; };
+ layout(push_constant) uniform Pc
+ {
+-    uint mode, inWord, flagWord, keyWord;
++    uint mode, inWord, flagWord, keyWord, texWord, texPage, statWord;
+ } pc;
+ 
+ shared uint s_diff;
+@@ -51,6 +58,43 @@
+         }
+         return;
+     }
++    if (pc.mode == 2u)
++    {
++        bool held = cacheRec[0] == (pc.texPage << 13);
++        if (t == 0u)
++            s_diff = 0u;
++        barrier();
++        for (uint i = t; i < 2048u; i += 256u)
++        {
++            uint m = vram[pc.texPage * 2048u + i];
++            uint c = cacheRec[1u + i];
++            vram[pc.texWord + i] = held ? c : m;
++            if (held && c != m)
++                atomicOr(s_diff, 1u);
++        }
++        barrier();
++        if (t == 0u)
++        {
++            scratch[pc.keyWord] = 0u;
++            scratch[pc.statWord] += held ? 1u : 0u;
++            scratch[pc.statWord + 1u] += s_diff;
++        }
++        return;
++    }
++    if (pc.mode == 3u)
++    {
++        uint read = scratch[pc.keyWord];
++        barrier();
++        if (t == 0u)
++            scratch[pc.keyWord] = 0u;
++        if (read == 0u)
++            return;
++        for (uint i = t; i < 2048u; i += 256u)
++            cacheRec[1u + i] = vram[pc.texWord + i];
++        if (t == 0u)
++            cacheRec[0] = pc.texPage << 13;
++        return;
++    }
+     // (flagWord 0xFFFFFFFF: the host proved the record fresh and skipped mode 0; the key is cleared here after use)
+     if (pc.flagWord != 0xFFFFFFFFu && scratch[pc.flagWord] != 0u)
+         return;
+diff -ruN a/ps2xRuntime/shaders/gs/gs_draw_par.comp b/ps2xRuntime/shaders/gs/gs_draw_par.comp
+--- a/ps2xRuntime/shaders/gs/gs_draw_par.comp	2026-12-12 15:21:46.892771400 -0500
++++ b/ps2xRuntime/shaders/gs/gs_draw_par.comp	2026-12-31 11:31:25.746855100 -0500
+@@ -12,6 +12,8 @@
+ // last pixel that read a texel, as ((pixel index + 1) << 9) | page, with one atomicMax (the box has at most
+ // 2048 x 2048 pixels, so the key fits 32 bits); gs_draw_aux.comp then sets the record from it. With flagWord set,
+ // a stale record (gs_draw_aux.comp's check) makes every invocation return: the ordered path draws it instead.
++// ER-444 local: texWord (0: none) = the word behind local memory of the copy of the one page that is the primitive's whole
++// texture set, for a primitive that may write that page (gs_common.glsl's gsk_texLoad; gs_draw_aux.comp modes 2 and 3).
+ #define ER277_ATOMIC
+ #define ER278_PARALLEL
+ #include "gs_common.glsl"
+@@ -19,7 +21,7 @@
+ layout(local_size_x = 64) in;
+ layout(push_constant) uniform Pc
+ {
+-    uint inWord, clutSlot, stride, flagWord, keyWord;
++    uint inWord, clutSlot, stride, flagWord, keyWord, texWord;
+ } pc;
+ 
+ void main()
+@@ -27,6 +29,8 @@
+     if (pc.flagWord != 0xFFFFFFFFu && scratch[pc.flagWord] != 0u)
+         return;
+     g_clutSlot = pc.clutSlot;
++    g_texAnd = pc.texWord != 0u ? 2047u : 0xFFFFFFFFu;
++    g_texOr = pc.texWord;
+     uint w = pc.inWord;
+     GskState S = er278_state(w);
+     GskVtx v0 = er278_vtx(w + 54u);
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-12 16:24:20.976464200 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.cpp	2026-12-31 11:31:25.748924200 -0500
+@@ -611,7 +611,7 @@
+             }
+         }
+ 
+-        if (!createBuffer(vram, kVramBytes, 0, false, why) || !createBuffer(tables, kTableWords * 4u, 0, false, why) ||
++        if (!createBuffer(vram, kVramBytes + kVramExtra, 0, false, why) || !createBuffer(tables, kTableWords * 4u, 0, false, why) ||
+             !createBuffer(staging, kStagingBytes, 0, true, why) || !createBuffer(cache, kCacheBytes, 0, false, why) ||
+             !createBuffer(clut, static_cast<VkDeviceSize>(kClutSlots) * 512u * 4u, 0, false, why) ||
+             !createBuffer(scratch, kScratchBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false, why) /* ER-281: indirect */ || !createBuffer(readback, kReadbackBytes, 0, true, why) ||
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h
+--- a/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-12 16:24:20.982977900 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/er277_vk.h	2026-12-31 11:31:25.747919500 -0500
+@@ -59,6 +59,7 @@
+     {
+     public:
+         static constexpr VkDeviceSize kVramBytes = 4u << 20;
++        static constexpr VkDeviceSize kVramExtra = 8192u; // ER-444: one page's copy behind local memory (gs_draw_aux.comp)
+         static constexpr VkDeviceSize kTableWords = 1441792u / 2u; // eight GSMem page tables, two u16 per word
+         static constexpr VkDeviceSize kStagingBytes = 64u << 20;
+         static constexpr VkDeviceSize kCacheBytes = 4u + 8192u;
+diff -ruN a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-12 16:24:20.988981500 -0500
++++ b/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-31 11:31:25.750860900 -0500
+@@ -32,6 +32,11 @@
+ // of the parallel path return local memory; the texture page cache record (design 4.5) is checked before such a
+ // textured primitive (gs_draw_aux.comp: a stale record whose page the primitive may read sends it to the ordered path
+ // on the GPU, decided there) and set after it from the page of its last read.
++//
++// ER-444 local: a triangle or sprite that may write its own texture page is not feedback when that page is its whole
++// texture set: the cache copies the page at the primitive's first read at the latest, and keeps the copy, so no read
++// sees what the primitive writes. It runs one pixel per invocation on that copy (PS2X_GS_HW_OWNPAGE, Unofficial:
++// `ordered` = the one-invocation path, as before).
+ #include "runtime/gs/gs_gpu_backend.h"
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/er347_fps.h" // ER-358 local: the title bar names the renderer after a fallback
+@@ -147,6 +152,14 @@
+         static_assert(kClutStatWord >= kHfStatWord + 4u && kClutStatWord + 4u <= kFlagWord && kClutStatWord >= kLeadWord,
+                       "ER-313 CLUT counters");
+         static_assert(kDeferListWord + 2u * 4096u * 1024u <= kHfDeferWord, "ER-281 deferred list inside scratch");
++        // ER-444: the 8 KiB copy a primitive that writes its own texture page reads (gs_draw_aux.comp modes 2 and 3): right
++        // behind local memory in its buffer (gs_common.glsl's gsk_texLoad ORs this word into the index)
++        constexpr uint32_t kOwnPageWord = static_cast<uint32_t>(VkHost::kVramBytes / 4u);
++        // its counters: primitives that found the record on their page [0], of those with a stale copy [1]; inside the range
++        // the kLeadWord fill zeroes, between kStatWord's two and kHfStatWord
++        constexpr uint32_t kOwnStatWord = kFlagWord - 10u;
++        static_assert(kOwnStatWord >= kStatWord + 2u && kOwnStatWord + 2u <= kHfStatWord, "ER-444 counters");
++        static_assert(kOwnPageWord == 0x100000u && VkHost::kVramExtra >= 8192u, "ER-444 page copy behind local memory");
+         // The Windows GPU timeout (spike 37.7): estimates for the submission budget and the bounds of one pass.
+         // kPixMs: one invocation's time for one primitive at one pixel (the full soft-float pixel), an upper estimate
+         // from ER-278's 0.2 ms on one GPU thread alone; kLaneMs: the same per lane when the GPU is full (throughput).
+@@ -771,6 +784,7 @@
+         // ER-278: one primitive record (Er278Record's 96 words) into GPU commands; returns the pages it may write
+         std::array<uint64_t, 8> recordDraw(const uint32_t *rec96, bool forceOrdered);
+         void orderedRange(uint32_t inWord, uint64_t pixels, uint32_t condWord);
++        bool m_ownPage = true; // ER-444: PS2X_GS_HW_OWNPAGE=ordered: false
+ 
+         // ER-279: passes, 32 x 32 tile binning and the page tracker (design 5.1-5.3), the pass-level page cache record
+         // and its stale lead (4.5)
+@@ -906,7 +920,8 @@
+         };
+         DrawMode m_drawMode = DrawMode::Gpu;
+         uint32_t m_lastPath = 0u; // the last recordDraw: 0 empty, 1 parallel, 2 parallel with the stale check, 3 ordered,
+-                                  // 4 stale (the check's answer read back): ordered
++                                  // 4 stale (the check's answer read back): ordered, 5 parallel on its own page's
++                                  // copy (ER-444)
+ 
+         mutable std::mutex m_mutex;
+         VkHost m_vk;
+@@ -1007,6 +1022,7 @@
+             uint64_t drawsPar = 0, drawsOrd = 0, drawsCpu = 0, drawsEmpty = 0, ordType = 0, ordFormat = 0, ordAlias = 0,
+                      ordFeedback = 0, ordForced = 0, cacheChecks = 0, drawDispatches = 0, checkWaits = 0,
+                      staleOrdered = 0; // ER-278
++            uint64_t ownPage = 0, ownPixels = 0, ownClut = 0, ownZ = 0; // ER-444
+             uint64_t passes = 0, tilePrims = 0, bins = 0, tiles = 0, tileDispatches = 0, leadPasses = 0, leadPrims = 0,
+                      passCluts = 0, passFlushes = 0, passXfers = 0, sprNarrowed = 0, sprWhole = 0, maxPassPrims = 0,
+                      maxBlock = 0; // ER-279
+@@ -1142,6 +1158,20 @@
+                       << " in " << m_st.pulls << " pulls, engine syncs " << m_st.engineSyncs << ", cache pushes "
+                       << m_st.cachePushes << ", snapshots " << m_st.snapshots << " full / " << m_st.pageSnapshots
+                       << " presenter, GPU submits " << m_vk.submits() << std::endl;
++        if (m_st.ownPage != 0u) // ER-444
++        {
++            uint32_t g[2] = {0u, 0u};
++            if (!VkHost::dryRun())
++            {
++                m_vk.copy(m_vk.scratch, static_cast<VkDeviceSize>(kOwnStatWord) * 4u, m_vk.readback, kRbFlag + 112u, 8u);
++                m_vk.submitAndWait();
++                std::memcpy(g, m_vk.readback.map + kRbFlag + 112u, 8u);
++            }
++            std::cerr << "[er444] primitives that may write their own (single) texture page, drawn in parallel on its copy: "
++                      << m_st.ownPage << " (" << m_st.ownPixels << " box pixels; paletted " << m_st.ownClut
++                      << ", the page in the Z buffer " << m_st.ownZ << "; copy already in the record " << g[0]
++                      << ", of those stale " << g[1] << ")" << std::endl;
++        }
+         if (m_st.uploads) // ER-323
+             std::cerr << "[er323] uploads " << m_st.uploads << ": the rectangle rule proved " << (m_st.uploads - m_st.uploadsOrdered - m_st.uploadsWalked)
+                       << ", walked " << m_st.uploadsWalked << " (" << m_st.walkPixels << " pixels; with overwritten pixels "
+@@ -1738,6 +1768,11 @@
+             m_recSet = false;
+         log += std::string("[er305] page cache record tracking: ") +
+                (m_recSet ? "stale set (a CLUT load narrows it)" : "old (ER-278's)") + "\n";
++        // ER-444: a primitive that may write the one page its texture lies in (Unofficial switch name PS2X_GS_HW_OWNPAGE)
++        if (const char *op = std::getenv("PS2X_GS_HW_OWNPAGE"); op && std::strcmp(op, "ordered") == 0)
++            m_ownPage = false;
++        log += std::string("[er444] a primitive on its own texture page: ") +
++               (m_ownPage ? "parallel, on the page's copy" : "ordered (ER-278's rule)") + "\n";
+         // ER-280: when recorded work goes to the GPU (Unofficial switch name PS2X_GS_HW_SUBMIT)
+         m_submitEarly = submitEarlyFromEnv();
+         log += std::string("[er280] submission: ") +
+@@ -2001,6 +2036,8 @@
+         for (size_t i = 0; i < 8u; ++i)
+             written[i] = fp[i] | zp[i];
+         bool parallel = false;
++        bool own = false;      // ER-444
++        uint32_t ownPage = 0u; // ER-444
+         if (forceOrdered)
+             ++m_st.ordForced;
+         else if (!sprite && !tri)
+@@ -2010,7 +2047,19 @@
+         else if (!boxOk || !frameDisjoint || !zDisjoint || anyBit(fp, zp))
+             ++m_st.ordAlias;
+         else if (texReads && anyBit(tp, written))
+-            ++m_st.ordFeedback;
++        {
++            // ER-444: one page in the texture set (then it is a written one)
++            uint32_t n = 0u;
++            for (uint32_t i = 0; i < 8u; ++i)
++                if (tp[i] != 0u)
++                {
++                    n += static_cast<uint32_t>(std::popcount(tp[i]));
++                    ownPage = i * 64u + static_cast<uint32_t>(std::countr_zero(tp[i]));
++                }
++            own = m_ownPage && n == 1u;
++            if (!own)
++                ++m_st.ordFeedback;
++        }
+         else
+             parallel = true;
+ 
+@@ -2023,7 +2072,31 @@
+         const uint64_t pixels = (sprite || tri) ? (static_cast<uint64_t>(static_cast<int64_t>(x1) - x0) + 1u) *
+                                                       (static_cast<uint64_t>(static_cast<int64_t>(y1) - y0) + 1u)
+                                                 : 0u;
+-        if (parallel)
++        if (own)
++        {
++            // ER-444: every read of the primitive returns one copy of the page (gs_draw_aux.comp): mode 2 fetches it,
++            // the pixels read it, mode 3 leaves it in the record (only if a pixel read), which the primitive's own
++            // writes may have made stale, as after the ordered path below
++            const uint32_t groups = VkHost::groupsFor(pixels);
++            uint32_t aux[7] = {2u, inWord, 0xFFFFFFFFu, kKeyWord, kOwnPageWord, ownPage, kOwnStatWord};
++            m_vk.dispatch(kPipeDrawAux, aux, sizeof(aux), 1u);
++            const uint32_t pc[6] = {inWord, m_clutSlot, 64u * groups, 0xFFFFFFFFu, kKeyWord, kOwnPageWord};
++            m_vk.dispatch(kPipeDrawPar, pc, sizeof(pc), groups);
++            aux[0] = 3u;
++            m_vk.dispatch(kPipeDrawAux, aux, sizeof(aux), 1u);
++            ++m_st.drawDispatches;
++            ++m_st.drawsPar;
++            ++m_st.ownPage;
++            m_st.ownPixels += pixels;
++            m_st.ownClut += bitsPerPixel(S.tpsm) <= 8u || S.tpsm == GS_PSM_T8H || S.tpsm == GS_PSM_T4HL || S.tpsm == GS_PSM_T4HH ? 1u : 0u;
++            m_st.ownZ += anyBit(tp, zp) ? 1u : 0u;
++            m_lastPath = 5u;
++            recAddPages(tp);
++            m_recFresh = false;
++            for (size_t i = 0; i < 8u; ++i)
++                m_recStale[i] |= tp[i] & written[i];
++        }
++        else if (parallel)
+         {
+             const uint32_t groups = VkHost::groupsFor(pixels);
+             // the stale check only when the host cannot prove the record fresh (or its page outside the texture set)
+@@ -2032,7 +2105,7 @@
+             bool stale = false;
+             if (check)
+             {
+-                const uint32_t pre[4] = {0u, inWord, kFlagWord, kKeyWord};
++                const uint32_t pre[7] = {0u, inWord, kFlagWord, kKeyWord, 0xFFFFFFFFu, 0u, 0u};
+                 m_vk.dispatch(kPipeDrawAux, pre, sizeof(pre), 1u);
+                 ++m_st.cacheChecks;
+                 if (pixels > kCheckWaitPixels) // ... unless the primitive is large: then the host reads the answer
+@@ -2057,14 +2130,14 @@
+             }
+             else
+             {
+-                const uint32_t pc[5] = {inWord, m_clutSlot, 64u * groups, gpuDecides ? kFlagWord : 0xFFFFFFFFu, kKeyWord};
++                const uint32_t pc[6] = {inWord, m_clutSlot, 64u * groups, gpuDecides ? kFlagWord : 0xFFFFFFFFu, kKeyWord, 0u};
+                 m_vk.dispatch(kPipeDrawPar, pc, sizeof(pc), groups);
+                 ++m_st.drawDispatches;
+                 if (gpuDecides)
+                     orderedRange(inWord, pixels, kFlagWord); // draws only if the record was stale
+                 if (texReads)
+                 {
+-                    const uint32_t post[4] = {1u, inWord, gpuDecides ? kFlagWord : 0xFFFFFFFFu, kKeyWord};
++                    const uint32_t post[7] = {1u, inWord, gpuDecides ? kFlagWord : 0xFFFFFFFFu, kKeyWord, 0xFFFFFFFFu, 0u, 0u};
+                     m_vk.dispatch(kPipeDrawAux, post, sizeof(post), 1u);
+                     recAddPages(tp); // the record is on a page it read (fresh), or where it was
+                 }
+@@ -4320,11 +4393,32 @@
+             spr(1u, 128u * 32u, 200u * 32u, 0.0f, 0.0f, 20.0f, 18.0f, 0x80808080u);  // reads page 128
+             spr(0u, 0u, 128u * 32u, 2.0f, 1.0f, 12.0f, 9.0f, 0x11223344u);           // writes page 128: the record is stale
+             spr(1u, 128u * 32u, 201u * 32u, 0.0f, 0.0f, 20.0f, 18.0f, 0x80808080u);  // reads the stale copy (ordered)
+-            spr(1u, 202u * 32u, 202u * 32u, 0.0f, 0.0f, 30.0f, 20.0f, 0x80808080u);  // feedback (ordered)
++            spr(1u, 202u * 32u, 202u * 32u, 0.0f, 0.0f, 30.0f, 20.0f, 0x80808080u);  // its own page (ER-444: parallel on the copy)
+             spr(1u, 128u * 32u, 203u * 32u, 0.0f, 0.0f, 20.0f, 18.0f, 0x80808080u);  // the record is on page 202: parallel
+             spr(0u, 0u, 128u * 32u, 30.0f, 3.0f, 40.0f, 12.0f, 0x55667788u);         // writes page 128 again: stale
+             spr(1u, 128u * 32u, 205u * 32u, 0.0f, 0.0f, 62.0f, 31.0f, 0x80808080u);  // large: the host waits for the check (stale)
+             spr(1u, 128u * 32u, 206u * 32u, 0.0f, 0.0f, 62.0f, 31.0f, 0x80808080u);  // large again (the record may still be stale)
++            // ER-444: primitives on their own texture page (207, 208): the record elsewhere, on the page and stale, and
++            // a triangle between the pixel centres, which reads nothing and must leave the record alone
++            auto asTri = [&](float x2, float y2) { // the last sprite as a triangle: its two corners and a third
++                uint32_t *w = b2prims.data() + b2prims.size() - 96u;
++                w[1] = GS_PRIM_TRIANGLE;
++                std::memcpy(w + 82u, w + 68u, 14u * 4u);
++                std::memcpy(w + 82u, &x2, 4);
++                std::memcpy(w + 83u, &y2, 4);
++                w[82u + 12u] = 3u * 16u;
++                w[82u + 13u] = 29u * 16u;
++            };
++            spr(1u, 207u * 32u, 207u * 32u, 0.0f, 0.0f, 30.0f, 20.0f, 0x80808080u);  // the record is on page 128
++            spr(1u, 207u * 32u, 207u * 32u, 3.0f, 2.0f, 40.0f, 25.0f, 0x80808080u);  // on the page, stale: the old copy
++            spr(0u, 0u, 207u * 32u, 5.0f, 5.0f, 25.0f, 15.0f, 0x99AABBCCu);          // more writes to it
++            spr(1u, 207u * 32u, 207u * 32u, 1.0f, 1.0f, 60.0f, 3.0f, 0x80808080u);
++            asTri(8.0f, 30.0f);                                                      // a triangle, the old copy still
++            spr(1u, 208u * 32u, 208u * 32u, 0.1f, 0.1f, 0.3f, 0.1f, 0x80808080u);
++            asTri(0.1f, 0.3f);                                                       // covers no pixel: the record stays on 207
++            spr(1u, 207u * 32u, 209u * 32u, 0.0f, 0.0f, 20.0f, 18.0f, 0x80808080u);  // reads it (stale: ordered)
++            spr(1u, 208u * 32u, 208u * 32u, 0.0f, 0.0f, 30.0f, 20.0f, 0x80808080u);  // page 208, the record elsewhere
++            spr(1u, 210u * 32u + 8u, 210u * 32u, 0.0f, 0.0f, 30.0f, 20.0f, 0x80808080u); // two pages: feedback (ordered)
+             const uint32_t n = static_cast<uint32_t>(b2prims.size() / 96u);
+             std::vector<uint8_t> mem;
+             std::vector<uint32_t> clut, rec;
+@@ -4415,7 +4509,8 @@
+             L << "[er278] self-test: the GPU draw path, " << n << " primitives (parallel " << (m_st.drawsPar - before.drawsPar)
+               << ", ordered " << (m_st.drawsOrd - before.drawsOrd) << ", empty " << (m_st.drawsEmpty - before.drawsEmpty)
+               << ", cache checks " << (m_st.cacheChecks - before.cacheChecks) << ", waited " << (m_st.checkWaits - before.checkWaits)
+-              << ", stale ordered " << (m_st.staleOrdered - before.staleOrdered) << "): local memory "
++              << ", stale ordered " << (m_st.staleOrdered - before.staleOrdered) << ", own page " << (m_st.ownPage - before.ownPage)
++              << "): local memory "
+               << (vdiff == 0u ? "equal" : "DIFFERS") << " to the CPU kernel";
+             if (vdiff)
+                 L << " (" << vdiff << " bytes, first at 0x" << std::hex << first << std::dec << ")";
+diff -ruN a/ps2xRuntime/tools/er276_gs_fuzz.cpp b/ps2xRuntime/tools/er276_gs_fuzz.cpp
+--- a/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-12-12 15:21:47.479196400 -0500
++++ b/ps2xRuntime/tools/er276_gs_fuzz.cpp	2026-12-31 12:00:35.239508900 -0500
+@@ -19,6 +19,7 @@
+ //        values still after every step), so state builds up between comparisons; default 1.
+ //   --akernel (ER-278 local): A is the shared kernel on the CPU (PS2X_GS_KERNEL's path) instead of Software, so with
+ //        --hw the run compares the GPU with the same kernel on the CPU directly (design 6.1 step 3).
++//   --ownpage (ER-444 local): half of the textures small and inside one page of the frame or Z buffer
+ //   --spread (ER-278 local): frame, Z and texture buffers in separate areas of local memory most of the time, so most
+ //        triangles and sprites take the Hardware renderer's parallel path (without it most of them overlap a texture).
+ //   --stack N (ER-305 local): runs of 1..N triangles and sprites on one held target with a tiny scissor (8-24
+@@ -102,6 +103,9 @@
+         bool allModes = true;
+         bool big = false;
+         bool spread = false; // ER-278 local
++        bool ownPage = false; // ER-444 local
++        bool haveOwn = false; // ER-444 local: the last --ownpage target and texture page, met again
++        GSContext own{};
+         uint32_t runs = 0u;   // ER-279 local
+         uint32_t stack = 0u;  // ER-305 local
+         uint32_t heldMx = 0x1F80u; // ER-305 local
+@@ -240,9 +244,55 @@
+                 c.tex0.tw = static_cast<uint8_t>(std::min<uint32_t>(c.tex0.tw, 6u));
+                 c.tex0.th = static_cast<uint8_t>(std::min<uint32_t>(c.tex0.th, 6u));
+             }
++            bool ownShown = false; // ER-444 local
++            if (ownPage && r.chance(50)) // ER-444 local: a small texture inside one page the primitive may write
++            {
++                if (r.chance(85)) // formats and places the parallel paths take (else refused before the texture is looked at)
++                {
++                    static const uint8_t kF[] = {GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_CT16S};
++                    static const uint8_t kZ[] = {GS_PSM_Z32, GS_PSM_Z24, GS_PSM_Z16, GS_PSM_Z16S};
++                    c.frame.psm = kF[r.below(4)];
++                    c.zbuf.psm = kZ[r.below(4)];
++                    c.frame.fbw = 4u + r.below(7);
++                    c.frame.fbp = 200u * r.below(2) + r.below(20);
++                    c.zbuf.zbp = 100u + r.below(20);
++                }
++                const uint32_t bw = std::max<uint32_t>(1u, c.frame.fbw);
++                const uint32_t base = (c.zbuf.zmask == 0u && r.chance(20)) ? c.zbuf.zbp : c.frame.fbp;
++                c.tex0.tbp0 = ((base + r.below(3) * bw + r.below(3)) & 511u) * 32u;
++                c.tex0.tbw = static_cast<uint8_t>(r.below(3));
++                c.tex0.tw = static_cast<uint8_t>(r.below(6));
++                c.tex0.th = static_cast<uint8_t>(r.below(6));
++                if (r.chance(80))
++                    c.clamp &= ~0xFull;
++                if (haveOwn && r.chance(55)) // the same page and target again: the copy an earlier primitive took
++                {
++                    c.frame = own.frame;
++                    c.zbuf = own.zbuf;
++                    c.scissor = own.scissor;
++                    c.xyoffset = own.xyoffset;
++                    c.tex0.tbp0 = own.tex0.tbp0;
++                }
++                if (r.chance(70)) // and the writes cover the texels and show them: a texel read too late is a difference
++                {
++                    ownShown = true;
++                    c.test = r.chance(70) ? 0u : 0x30000u; // every pixel passes; Z off, or ALWAYS (written unless ZMSK)
++                    c.frame.fbmsk = 0u;
++                    c.scissor.x0 = static_cast<uint16_t>(r.below(8));
++                    c.scissor.y0 = static_cast<uint16_t>(r.below(8));
++                    c.scissor.x1 = static_cast<uint16_t>(100u + r.below(92));
++                    c.scissor.y1 = static_cast<uint16_t>(100u + r.below(92));
++                    c.tex0.tfx = static_cast<uint8_t>(r.chance(70) ? 1u : 0u); // DECAL or MODULATE
++                    c.tex0.tcc = 1u;
++                    c.tex0.tw = static_cast<uint8_t>(3u + r.below(3));
++                    c.tex0.th = static_cast<uint8_t>(3u + r.below(3));
++                }
++                own = c;
++                haveOwn = true;
++            }
+             c.fba = r.below(2);
+             s.prim.iip = r.chance(70);
+-            s.prim.tme = r.chance(75);
++            s.prim.tme = r.chance(75) || ownShown;
+             s.prim.fge = r.chance(50);
+             s.prim.abe = r.chance(40);
+             s.prim.fst = r.chance(40);
+@@ -374,6 +424,7 @@
+     bool big = false;
+     bool akernel = false; // ER-278 local
+     bool spread = false;  // ER-278 local
++    bool ownPage = false; // ER-444 local
+     uint32_t runs = 0u;   // ER-279 local
+     uint32_t stack = 0u;  // ER-305 local
+     bool clutHeavy = false; // ER-313 local
+@@ -394,6 +445,7 @@
+         else if (a == "--big") big = true;
+         else if (a == "--akernel") akernel = true;
+         else if (a == "--spread") spread = true;
++        else if (a == "--ownpage") ownPage = true; // ER-444 local
+         else if (a == "--trace-from" && i + 1 < argc) traceFrom = std::strtoull(argv[++i], nullptr, 10);
+         else if (a == "--runs" && i + 1 < argc) runs = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
+         else if (a == "--stack" && i + 1 < argc) stack = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i]))); // ER-305 local
+@@ -402,7 +454,7 @@
+         else if (a == "--every" && i + 1 < argc) every = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
+         else if (a == "--clut") clutHeavy = true; // ER-313 local
+         else if (a == "--zread") zread = true;    // ER-304 local
+-        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N] [--akernel] [--spread] [--runs N] [--stack N] [--clut] [--zread]\n"); return 2; }
++        else { std::fprintf(stderr, "usage: er276_gs_fuzz [--seed N] [--count N] [--er143 0|1] [--mx all|game] [--big] [--hw] [--xfer] [--every N] [--akernel] [--spread] [--runs N] [--stack N] [--clut] [--zread] [--ownpage]\n"); return 2; }
+     }
+ 
+     const size_t kMem = GSMem::MEMORY_SIZE;
+@@ -411,6 +463,7 @@
+     fz.allModes = allModes;
+     fz.big = big;
+     fz.spread = spread;
++    fz.ownPage = ownPage;
+     fz.runs = runs;
+     fz.stack = stack;
+     fz.clut = clutHeavy;
+@@ -639,6 +692,11 @@
+                 fz.lastClutReg = s.texclut;
+                 fz.haveLastClut = true;
+             }
++            if (fz.ownPage && fz.haveOwn && fz.r.chance(40)) // ER-444 local: a CLUT in the page the primitives read and write
++            {
++                tex0.cbp = fz.own.tex0.tbp0 + fz.r.below(32);
++                tex0.cld = 1u;
++            }
+             if (step >= traceFrom)
+                 std::printf("T %llu clut psm %02X cpsm %02X csm %u csa %u cbp %u cld %u cbw %u cou %u cov %u\n",
+                             static_cast<unsigned long long>(step), tex0.psm, tex0.cpsm, tex0.csm, tex0.csa, tex0.cbp, tex0.cld,

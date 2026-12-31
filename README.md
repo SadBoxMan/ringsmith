@@ -123,6 +123,8 @@ hardware-float tile raster (`hf`); both are proven bit-identical to Software (re
 | | `cover` / `ballot` / `old` | the rasters before it (ER-348 / ER-324 / ER-281), the same picture |
 | `PS2X_GS_HW_HOST` (Hardware only) | unset or `new` | the GS thread's faster host code (the default, ER-316) |
 | | `old` | the original host code, the same picture |
+| `PS2X_GS_HW_OWNPAGE` (Hardware only) | unset | a primitive drawing into its own texture page runs in parallel (the default, ER-444) |
+| | `ordered` | on one GPU thread, as before (much slower, the same picture) |
 | `PS2X_VU1_BULK` | unset or `1` | the VU1 programs' packet transfers in bulk (the default, ER-377) |
 | | `0` | one call per VU cycle (the original) |
 | `PS2X_VU1_TIGHT` | unset or `1` | the VU1 programs' tight path (the default, ER-378) |
