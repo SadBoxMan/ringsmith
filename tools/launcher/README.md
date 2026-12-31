@@ -42,6 +42,10 @@ settings; the test names them.
 **Looking at the layout without a visible window:** `ringsmith_launcher.exe --settings <file> --shot <png> <page number>`
 (uses the graphics card for a moment).
 
+**The picture shape** (ER-448) is 4:3 or 16:9 (`[video] wide_view`, the wide view). Other shapes in an older file
+(`aspect = square`, `stretch`) become 4:3; the variable `PS2X_ASPECT` still takes them. HUD position and the 16:9 window
+sizes appear only with 16:9.
+
 **Beside the launcher at run time:** `ringsmith.ini`, `logs\last_run.txt` and `previous_run.txt`, `crashes\crash_*.txt`
 (the newest 20), `cache\shaders.bin` (the graphics driver's compiled shaders), and
 `game\` after a copy from an ISO or disc.

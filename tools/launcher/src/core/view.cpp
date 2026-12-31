@@ -28,7 +28,8 @@ constexpr Words kWords[] = {
     {"Display", "window", "mode", "Window", "Alt+Enter switches while you play.", "PS2X_WINDOW_MODE", false},
     {"Display", "window", "size", "Window size", "", "PS2X_WINDOW_SIZE", false},
     {"Display", "window", "monitor", "Monitor", "", "PS2X_WINDOW_MONITOR", false},
-    {"Display", "video", "aspect", "Picture shape", "", "PS2X_ASPECT", false},
+    {"Display", "video", "wide_view", "Picture shape", "", "PS2X_WIDE", false}, // off = 4:3: settleShape()
+    {"Display", "video", "wide_hud", "HUD position", "", "PS2X_WIDE_HUD", false}, // only with 16:9
     {"Display", "video", "filter", "Scaling", "How the picture is enlarged to the window.", "PS2X_FILTER", false},
     {"Display", "video", "vsync", "Vsync", "Stops tearing in Fullscreen. The game's speed stays the same.", "PS2X_VSYNC", false},
     {"Display", "window", "fps_title", "FPS in the title bar", "", "PS2X_FPS_TITLE", false},
@@ -48,7 +49,8 @@ struct ChoiceWords
 constexpr ChoiceWords kChoices[] = {
     {"renderer", "hardware", "Hardware (recommended)"}, {"renderer", "software", "Software"},
     {"mode", "windowed", "Windowed"}, {"mode", "borderless", "Borderless"}, {"mode", "fullscreen", "Fullscreen"},
-    {"aspect", "4:3", "4:3, as on a TV"}, {"aspect", "square", "Square pixels"}, {"aspect", "stretch", "Fill the window"},
+    {"wide_view", "off", "4:3"}, {"wide_view", "16:9", "16:9"},
+    {"wide_hud", "edges", "At the edges"}, {"wide_hud", "middle", "In the 4:3 middle"},
     {"filter", "crisp", "Crisp"}, {"filter", "smooth", "Smooth"}, {"filter", "sharp", "Sharp (uneven pixels)"},
     {"hw_arith", "hf", "Fast (recommended)"}, {"hw_arith", "sf", "Exact, very slow"},
 };
@@ -101,9 +103,10 @@ std::vector<Page> settingPages(const Settings &s, const std::set<std::string> &s
                                const std::vector<MonitorInfo> &monitors, const std::vector<std::string> &gpus)
 {
     std::vector<Page> pages;
+    const bool wide = supported.contains("PS2X_WIDE") && s.value(*findSetting("video", "wide_view")) == "16:9";
     for (const Words &w : kWords)
     {
-        if (!supported.contains(w.needs))
+        if (!supported.contains(w.needs) || (std::string_view(w.key) == "wide_hud" && !wide))
             continue;
         Row r;
         r.setting = findSetting(w.section, w.key);
@@ -126,9 +129,17 @@ std::vector<Page> settingPages(const Settings &s, const std::set<std::string> &s
                 widest = std::max(widest, m.width);
                 highest = std::max(highest, m.height);
             }
-            for (const auto &[a, b] : {std::pair{640, 480}, {960, 720}, {1280, 960}, {1440, 1080}, {1920, 1440}, {2560, 1920}})
-                if (monitors.empty() || (a < widest && b < highest))
-                    r.options.push_back({std::to_string(a) + "x" + std::to_string(b), ""});
+            // in the picture's shape; the size in use stays on the list when the shape changes
+            using Sizes = std::vector<std::pair<int, int>>;
+            const Sizes tv = {{640, 480}, {960, 720}, {1280, 960}, {1440, 1080}, {1920, 1440}, {2560, 1920}};
+            const Sizes full = {{854, 480}, {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800}};
+            const auto text = [](const std::pair<int, int> &n) { return std::to_string(n.first) + "x" + std::to_string(n.second); };
+            for (const auto &n : wide ? full : tv)
+                if (monitors.empty() || (n.first < widest && n.second < highest))
+                    r.options.push_back({text(n), ""});
+            for (const auto &n : wide ? tv : full)
+                if (text(n) == now)
+                    r.options.push_back({now, ""});
             for (Option &o : r.options)
                 o.label = sizeLabel(o.value);
         }
@@ -160,6 +171,13 @@ std::vector<Page> settingPages(const Settings &s, const std::set<std::string> &s
         pages.back().rows.push_back(std::move(r));
     }
     return pages;
+}
+
+void settleShape(Settings &s)
+{
+    const Setting &aspect = *findSetting("video", "aspect");
+    if (s.value(aspect) != "4:3")
+        s.set(aspect, "4:3");
 }
 
 void resetToFirstRun(Settings &s)

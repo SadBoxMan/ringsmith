@@ -44,6 +44,10 @@ std::vector<Page> settingPages(const Settings &s, const std::set<std::string> &s
 // Graphics cards by number, from the last run's log; empty before the first run.
 std::vector<std::string> gpuNames(std::string_view log);
 
+// The launcher knows two picture shapes (LuciDin, Thu 31 Dec 2026): 4:3 and 16:9, the wide view. Any other shape in
+// the file (square, stretch, none) becomes 4:3, in memory; the next save writes it. PS2X_ASPECT still takes them all.
+void settleShape(Settings &s);
+
 void resetToFirstRun(Settings &s); // every setting but the game's place
 
 // What to say at the top of the window, most important first.

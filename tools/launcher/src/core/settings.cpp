@@ -36,6 +36,8 @@ constexpr Setting kSettings[] = {
     {"window", "fps_title", Type::Switch, "PS2X_FPS_TITLE", "on", "on", ""},
     {"video", "renderer", Type::Choice, "PS2X_GS_RENDERER", "hardware", "hardware", "hardware|software"},
     {"video", "aspect", Type::Choice, "PS2X_ASPECT", "square", "4:3", "4:3|square|stretch"},
+    {"video", "wide_view", Type::Choice, "PS2X_WIDE", "off", "off", "off|16:9"},          // with aspect: the picture shape (view.h)
+    {"video", "wide_hud", Type::Choice, "PS2X_WIDE_HUD", "edges", "edges", "edges|middle"}, // counts only with the wide view
     {"video", "filter", Type::Choice, "PS2X_FILTER", "sharp", "crisp", "sharp|smooth|crisp"},
     {"video", "vsync", Type::Switch, "PS2X_VSYNC", "off", "off", ""},
     {"sound", "enabled", Type::Switch, "PS2X_AUDIO", "off", "on", ""},

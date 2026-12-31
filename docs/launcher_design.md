@@ -155,6 +155,8 @@ fps_title = on
 [video]
 renderer = hardware
 aspect = 4:3
+wide_view = off
+wide_hud = edges
 filter = crisp
 vsync = off
 
@@ -240,7 +242,7 @@ One window, about 760 x 520, usable with mouse, keyboard or pad.
 |  Window          (o) Windowed  ( ) Borderless  ( ) Fullscreen|
 |  Window size     ( 1280 x 960 v )                            |
 |  Monitor         ( 1: 1920 x 1080, main v )                  |
-|  Picture shape   ( 4:3, as on a TV v )                       |
+|  Picture shape   ( 4:3 v )                4:3 or 16:9         |
 |  Scaling         ( Crisp v )                                 |
 |  Vsync           [ ]                                         |
 |  FPS in title    [x]                                         |
@@ -352,6 +354,9 @@ into its own folder, `C:\rs\recomp\launcher_build`.
 | Q3 | Settings file | beside the launcher |
 | Q4 | First start | Windowed, 1280 x 960, 4:3, Crisp, vsync off. **Widescreen is to be pursued** (passed to the dispatcher) |
 | Q5 | Fullscreen | the desktop's resolution |
+| - | Picture shape (Thu 31 Dec 2026, in the Play test) | "The shape should be 4:3 and 16:9": ER-448. 16:9 is the wide view (`PS2X_WIDE`), not a stretched picture; square and stretch stay as variables only |
+| - | Controls page (the same day) | says nothing about mouse and keyboard; a rebind menu comes after the debug tools |
+| - | Theme (the same day) | later: like a menu of the game (cursor, sounds, borders) |
 | Q6 | Esc | asked by ER-419: opens the menu when walking, goes back in menus, **never closes the game** (built by ER-419's first card, `docs/input_design.md`) |
 | Q7 | ISO or disc | the player chooses: run from disc, or extracted. Test the speed first; if the disc is below console speed, extraction is required, with our extractor if needed (4.3, card W3) |
 

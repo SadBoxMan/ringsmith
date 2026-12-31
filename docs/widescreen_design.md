@@ -9,7 +9,8 @@ or general knowledge that no run has tested. `func_...` and `D_...` are the game
 `rt` = `ps2xRuntime\src\lib\ps2_runtime.cpp` in `C:\rs\recomp\game_build`,
 line numbers as of patch 57 (ER-427 is changing that file now).
 
-**State (Wed 16 Dec 2026):** cards WS1 and WS2 are built: ER-445, patch 62, `PS2X_WIDE=16:9` (spike 79); ER-446, patch 65, the 2D (spike 82). WS3 (the tour) and WS4 (the launcher) are open.
+**State (Wed 16 Dec 2026):** cards WS1 and WS2 are built: ER-445, patch 62, `PS2X_WIDE=16:9` (spike 79); ER-446, patch 65, the 2D (spike 82). WS4 is built (ER-448, Thu 31 Dec 2026: the launcher's
+picture shape and HUD position); LuciDin's look at it is still to come, at the start of WS3 (the tour), which is open.
 
 ## 0. Short answer
 

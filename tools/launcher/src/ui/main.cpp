@@ -227,8 +227,12 @@ void settingRow(App &a, const Row &r)
         }
     }
     ImGui::EndDisabled();
+    const Setting &aspect = *findSetting("video", "aspect"); // at 4:3 its variable decides the shape; 16:9 can still be chosen
+    const auto shape = &s == findSetting("video", "wide_view") && now == "off" ? a.settings.overriddenBy(aspect, a.env) : std::nullopt;
     if (outside)
         ImGui::TextDisabled("Set to \"%s\" by %s, outside the launcher", outside->c_str(), s.variable);
+    else if (shape)
+        ImGui::TextDisabled("Set to \"%s\" by %s, outside the launcher", shape->c_str(), aspect.variable);
     else if (!r.help.empty())
     {
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() - a.px(4)); // closer to its own control than to the next
@@ -571,6 +575,7 @@ int wmain(int argc, wchar_t **argv)
     if (!a.settings.given(*findSetting("game", "files")))
         if (const fs::path p = guessGameFolder(a.folders.base); !p.empty())
             a.settings.set(*findSetting("game", "files"), utf8(p));
+    settleShape(a.settings);
     a.gpus = gpuNames(lastLog);
     a.crashes = listCrashes(a.folders);
     a.theme = loadTheme(platform::programFolder() / "theme");

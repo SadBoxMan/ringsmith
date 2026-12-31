@@ -144,7 +144,7 @@ static void fileTests()
             same(s.value(x), x.firstRun, std::string("new file: ") + x.key);
     same(listed(s.variables(kNoEnv)),
          "PS2X_WINDOW_MODE=windowed PS2X_WINDOW_SIZE=1280x960 PS2X_WINDOW_MONITOR=primary PS2X_FPS_TITLE=1 PS2X_GS_RENDERER=hardware "
-         "PS2X_ASPECT=4:3 PS2X_FILTER=crisp PS2X_VSYNC=0 PS2X_AUDIO=1 PS2X_VOLUME=100 PS2X_PAD_START_ANALOG=0 "
+         "PS2X_ASPECT=4:3 PS2X_WIDE=off PS2X_WIDE_HUD=edges PS2X_FILTER=crisp PS2X_VSYNC=0 PS2X_AUDIO=1 PS2X_VOLUME=100 PS2X_PAD_START_ANALOG=0 "
          "PS2X_PAD_ANALOG_TRIGGERS=0 PS2X_PAD_STICK_AS_DPAD=0 PS2X_GS_HW_ARITH=hf ",
          "new file: the variables");
     check(!fs::exists(dir / "ringsmith.ini.tmp"), "no temporary file is left");
@@ -468,7 +468,36 @@ static void viewTests(const fs::path &build)
                 check(now, std::string(r.setting->key) + ": the value in use is on the list");
             }
         }
-    check(rows == allSettings().size() - 2u, "every setting but the game's place is shown when the game knows it");
+    check(rows == allSettings().size() - 4u, "shown when the game knows it: all but the game's place, aspect (part of the shape) and, at 4:3, the HUD's place");
+    same(options(row(pages, "Display", "wide_view")), "off=4:3|16:9=16:9|", "the picture shape: 4:3 and 16:9, nothing else");
+    check(!row(pages, "Display", "aspect") && !row(pages, "Display", "wide_hud"), "no HUD place at 4:3");
+    s.set(S("video", "wide_view"), "16:9");
+    pages = settingPages(s, all, two, {});
+    same(options(row(pages, "Display", "wide_hud")), "edges=At the edges|middle=In the 4:3 middle|", "the HUD's place with 16:9");
+    same(options(row(pages, "Display", "size")), "854x480=854 x 480|1280x720=1280 x 720|1600x900=1600 x 900|1280x960=1280 x 960|", "16:9 window sizes, and the one in use");
+    check(listed(s.variables(kNoEnv)).find("PS2X_ASPECT=4:3 PS2X_WIDE=16:9 PS2X_WIDE_HUD=edges ") != std::string::npos, "what the game gets for 16:9");
+    s.set(S("video", "wide_view"), "off");
+    pages = settingPages(s, all, two, {"Card A"});
+    // shapes the launcher no longer offers, and files from before ER-448
+    for (const char *old : {"[video]\naspect = square\n", "[video]\naspect = stretch\n", "[video]\naspect = 4:3\n", "[video]\nvsync = on\n", ""})
+    {
+        put(dir / "old.ini", old);
+        Settings o;
+        check(o.load(dir / "old.ini") == FileState::Good && startNotices(o, "").empty(), "an older file opens without a word");
+        settleShape(o);
+        same(o.value(S("video", "aspect")) + " " + o.value(S("video", "wide_view")), "4:3 off", "and is 4:3");
+        same(take(dir / "old.ini"), old, "opening writes nothing");
+        check(o.save() && o.load(dir / "old.ini") == FileState::Good && o.value(S("video", "aspect")) == "4:3", "the next save does");
+    }
+    put(dir / "old.ini", "[video]\naspect = square\nwide_view = 16:9\nwide_hud = middle\n");
+    Settings o;
+    o.load(dir / "old.ini");
+    settleShape(o);
+    same(listed(o.variables(kNoEnv)), "PS2X_ASPECT=4:3 PS2X_WIDE=16:9 PS2X_WIDE_HUD=middle ", "a file with the wide view keeps it");
+    const Environment square = [](const char *n) { return std::string_view(n) == "PS2X_ASPECT" ? std::optional<std::string>("square") : std::nullopt; };
+    same(listed(o.variables(square)), "PS2X_WIDE=16:9 PS2X_WIDE_HUD=middle ", "PS2X_ASPECT=square still wins as a variable");
+    const std::set<std::string> before = {"PS2X_GS_RENDERER", "PS2X_ASPECT"};
+    check(settingPages(o, before, two, {})[0].rows.size() == 1u, "a game without the wide view: no shape to choose");
     check(pages.size() == 3u && pages[0].name == "Display" && pages[2].name == "Controls", "the pages");
     same(options(row(pages, "Display", "monitor")), "primary=Main monitor|0,0=1: 1920 x 1080, main|1920,0=2: 1920 x 1080|", "the monitors");
     same(options(row(pages, "Display", "size")), "640x480=640 x 480|960x720=960 x 720|1280x960=1280 x 960|", "window sizes that fit");
