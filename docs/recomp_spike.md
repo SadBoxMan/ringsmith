@@ -9269,9 +9269,14 @@ frame by angle below level):
 60.0 FPS (median of 110 seconds, the `[fps]` lines); the only two seconds below 58 are the save loading, the same in both runs. LuciDin's
 saves in `boot`, `boot2`, `boot3` are unchanged by hash.
 
+**LuciDin's look** (Thu 31 Dec 2026, 21:04 to 21:11; tree 3, Hardware, sound on, 960 x 720, mouse look, `PS2X_LOOK_LIMIT=75`), asked about looking
+straight down from the bridge: **"everything looks smooth"**. The `[fps]` log of the 415 seconds: median 59.9; apart from start and loading (to 120 s)
+13 seconds at 46 to 57 FPS, all between 130 and 160 s. There the game thread took 13 to 15 ms a frame and the GS thread about 11, against 1 to 2 ms
+and about 3 later in the run: the processor's side, which patch 66 does not touch. Where LuciDin stood then is not recorded.
+
 ### 83.5 Not verified / Unconfirmed / Unofficial
 
-- **Not verified**: LuciDin's own look at the bridge; other places that draw with `TEX0` = 0 or into their own texture page (none in the 53
+- **Not verified**: what made those 13 seconds slow; other places that draw with `TEX0` = 0 or into their own texture page (none in the 53
   captures); other graphics cards; trees 1 and 2.
 - **Unconfirmed**: that the black mesh is the chasm; why the game leaves `TEX0` at 0 for it.
 - **Unofficial**: `PS2X_GS_HW_OWNPAGE`, "own page", `--ownpage`, the plants' names.
